@@ -374,7 +374,7 @@ async function renderJob(jobId: string): Promise<void> {
 
     const TOTAL_SLIDES = 26;
     const imagesCount = manifest.images.length;
-    const durationPerImage = 2.0; // 2 seconds per image for the slideshow effect
+    const durationPerImage = 6.0; // 6 seconds per image for the slideshow effect
     
     // We'll capture multiple screenshots per slide if needed to create the slideshow effect,
     // but a simpler approach is to capture all product images and then use them in FFmpeg.
