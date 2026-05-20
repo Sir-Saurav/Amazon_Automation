@@ -13,16 +13,13 @@ const CLOUDFLARE = [
   { name: 'CLOUDFLARE_ACCOUNT_ID', env: 'CLOUDFLARE_ACCOUNT_ID' },
 ];
 
-const REQUIRED_DRIVE = [
-  { name: 'GOOGLE_SERVICE_ACCOUNT_JSON', env: 'GOOGLE_SERVICE_ACCOUNT_JSON' },
-  { name: 'GOOGLE_DRIVE_FOLDER_ID', env: 'GOOGLE_DRIVE_FOLDER_ID' },
-];
-
 const OPTIONAL = [
   { name: 'DEEPSEEK_API_KEY', env: 'DEEPSEEK_API_KEY' },
   { name: 'SAMBANOVA_API_KEY', env: 'SAMBANOVA_API_KEY' },
   { name: 'SCRAPINGBEE_API_KEY', env: 'SCRAPINGBEE_API_KEY' },
   { name: 'PEXELS_API_KEY', env: 'PEXELS_API_KEY' },
+  { name: 'GOOGLE_SERVICE_ACCOUNT_JSON', env: 'GOOGLE_SERVICE_ACCOUNT_JSON' },
+  { name: 'GOOGLE_DRIVE_FOLDER_ID', env: 'GOOGLE_DRIVE_FOLDER_ID' },
 ];
 
 function resolveValue(def) {
@@ -62,18 +59,7 @@ if (cfKey.value) {
   console.log('○ CLOUDFLARE_API_KEY: not set (optional fallback #3)');
 }
 
-console.log('\n=== Google Drive output ===\n');
-for (const def of REQUIRED_DRIVE) {
-  const { value, source } = resolveValue(def);
-  if (!value.trim()) {
-    console.log(`::error::${def.name} — NOT SET`);
-    failed = true;
-  } else {
-    console.log(`✓ ${source}: ${value.length} characters`);
-  }
-}
-
-console.log('\n=== Optional (scraping / stock / extra AI) ===\n');
+console.log('\n=== Optional (scraping / stock / extra AI / drive) ===\n');
 for (const def of OPTIONAL) {
   const val = process.env[def.env] || '';
   if (val.trim()) console.log(`✓ ${def.name}: ${val.length} characters`);
@@ -84,7 +70,7 @@ console.log('○ Scraper: direct Amazon fetch may work without paid scraper keys
 if (failed) {
   console.log('\n--- How to fix ---');
   console.log('Settings → Secrets and variables → Actions → Repository secrets');
-  console.log('Required: GROQ_API_KEY, GEMINI_API_KEY, GOOGLE_SERVICE_ACCOUNT_JSON, GOOGLE_DRIVE_FOLDER_ID');
+  console.log('Required: GROQ_API_KEY, GEMINI_API_KEY');
   console.log('Cloudflare: CLOUDFLARE_API_KEY + CLOUDFLARE_ACCOUNT_ID');
   console.log('Guide: docs/GITHUB-SECRETS-SETUP.md');
   process.exit(1);

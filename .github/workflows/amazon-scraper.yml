@@ -110,8 +110,6 @@ jobs:
           SCRAPFLY_API_KEY: ${{ secrets.SCRAPFLY_API_KEY }}
           CRAWBASE_API_KEY: ${{ secrets.CRAWBASE_API_KEY }}
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
-          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-          GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
         run: |
           set -euo pipefail
           echo "Repository: ${{ github.repository }}"
@@ -170,22 +168,10 @@ jobs:
           echo "Products JSON length: ${#CI_PRODUCTS_JSON}"
           npm run ci:run
 
-      - name: Upload videos and SEO files to Google Drive
-        if: success()
-        timeout-minutes: 15
-        env:
-          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-          GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
-          GITHUB_RUN_ID: ${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          npm run ci:upload
-
-      - name: Upload Drive summary (links only, small)
+      - name: Upload finished videos
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: drive-summary-${{ github.run_id }}
-          path: ci-workspace/drive-upload-summary.json
-          retention-days: 30
-          if-no-files-found: error
+          name: amazon-videos-${{ github.run_id }}
+          path: ci-workspace/*/output/*
+          retention-days: 7
