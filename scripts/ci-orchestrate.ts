@@ -1,0 +1,375 @@
+/**
+ * CI pipeline: scrape → script/TTS/metadata → headless Canvas/WebCodecs render (Playwright).
+ * Run: npm run ci:run
+ * Env: CI_PRODUCTS_JSON, CI_API_BASE, PORT, plus all API keys from .env
+ */
+import 'dotenv/config';
+import fs from 'fs';
+import path from 'path';
+import { spawn, type ChildProcess } from 'child_process';
+import { chromium } from 'playwright';
+import { cleanAmazonImageUrl } from '../src/utils/imageUtils';
+import { generateContentDNA } from '../src/utils/contentDNA';
+import {
+  generateScriptByAngle,
+  generateMetadata,
+  extractFeatures,
+  generateChapters,
+  generateMultipleStockVideoKeywords,
+  type AIProvider,
+} from '../src/utils/aiUtils';
+
+const API_BASE = process.env.CI_API_BASE || `http://127.0.0.1:${process.env.PORT || 4000}`;
+process.env.CI_API_BASE = API_BASE;
+
+const WORKSPACE = path.join(process.cwd(), 'ci-workspace');
+const MAX_PRODUCTS = Number(process.env.CI_MAX_PRODUCTS || 6);
+const RENDER_TIMEOUT_MS = Number(process.env.CI_RENDER_TIMEOUT_MS || 45 * 60 * 1000);
+const ITEM_PREP_TIMEOUT_MS = Number(process.env.CI_ITEM_PREP_TIMEOUT_MS || 12 * 60 * 1000);
+
+const AI_PROVIDER = (process.env.CI_AI_PROVIDER || 'gemini-2.0-flash') as AIProvider;
+const SCRAPER_PROVIDER = process.env.CI_SCRAPER_PROVIDER || 'scrapingbee';
+const CONTENT_TYPE = (process.env.CI_CONTENT_TYPE || 'long') as 'standard' | 'short' | 'long';
+const VIDEO_FORMAT = (process.env.CI_VIDEO_FORMAT || 'landscape') as 'landscape' | 'portrait';
+const CHANNEL_NAME = process.env.CI_CHANNEL_NAME || '';
+const SHOW_STOCK = process.env.CI_SHOW_STOCK_FOOTAGE !== 'false';
+const SHOW_QR = process.env.CI_SHOW_QR_CODE !== 'false';
+const SHOW_SOCIAL = process.env.CI_SHOW_SOCIAL_OVERLAY !== 'false';
+
+interface ProductInput {
+  amazonUrl: string;
+  affiliateLink: string;
+}
+
+function parseProducts(): ProductInput[] {
+  const raw = process.env.CI_PRODUCTS_JSON;
+  if (!raw) {
+    throw new Error('CI_PRODUCTS_JSON is required, e.g. [{"amazonUrl":"...","affiliateLink":"..."}]');
+  }
+  const list = JSON.parse(raw) as ProductInput[];
+  if (!Array.isArray(list) || list.length === 0) {
+    throw new Error('CI_PRODUCTS_JSON must be a non-empty array');
+  }
+  return list.slice(0, MAX_PRODUCTS);
+}
+
+async function waitForServer(timeoutMs = 120_000): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const r = await fetch(`${API_BASE}/api/ping`);
+      if (r.ok) return;
+    } catch {
+      /* retry */
+    }
+    await sleep(1500);
+  }
+  throw new Error(`Server not ready at ${API_BASE} after ${timeoutMs}ms`);
+}
+
+function sleep(ms: number) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function startServer(): ChildProcess {
+  const env = {
+    ...process.env,
+    CI: 'true',
+    OPEN_BROWSER: 'false',
+    NODE_ENV: 'production',
+    DOCKER: 'true',
+    PORT: String(process.env.PORT || 4000),
+  };
+  return spawn('npx', ['tsx', 'server.ts'], {
+    cwd: process.cwd(),
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    shell: true,
+  });
+}
+
+async function apiScrape(url: string) {
+  const res = await fetch(`${API_BASE}/api/scrape`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url, provider: SCRAPER_PROVIDER }),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `Scrape failed ${res.status}`);
+  return data as {
+    productTitle: string;
+    mainImages: { src: string; alt: string }[];
+    relatedImages: { src: string; alt: string }[];
+  };
+}
+
+async function apiTts(text: string, voice: string): Promise<Buffer> {
+  const res = await fetch(`${API_BASE}/api/tts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, voice }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as any).error || `TTS failed ${res.status}`);
+  }
+  return Buffer.from(await res.arrayBuffer());
+}
+
+async function apiStockVideo(keyword: string): Promise<string | undefined> {
+  const res = await fetch(`${API_BASE}/api/stock-video`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keyword }),
+  });
+  const data = await res.json();
+  return data.videoUrl as string | undefined;
+}
+
+async function prepareJob(product: ProductInput, index: number): Promise<string> {
+  const jobId = `job-${Date.now()}-${index}`;
+  const jobDir = path.join(WORKSPACE, jobId);
+  fs.mkdirSync(jobDir, { recursive: true });
+  fs.mkdirSync(path.join(jobDir, 'output'), { recursive: true });
+
+  console.log(`\n[${index + 1}] Scraping ${product.amazonUrl}`);
+  let scrape = await apiScrape(product.amazonUrl);
+
+  if (!scrape.mainImages?.length) {
+    console.warn('No images on first scrape — retrying in 5s…');
+    await sleep(5000);
+    scrape = await apiScrape(product.amazonUrl);
+  }
+
+  const productTitle = scrape.productTitle;
+  const dna = generateContentDNA(productTitle);
+  console.log(`[${index + 1}] DNA: ${dna.videoTheme.name} / ${dna.voice.name}`);
+
+  let script = '';
+  let audioBuffer: Buffer | null = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    script = await generateScriptByAngle(AI_PROVIDER, productTitle, CONTENT_TYPE, dna.scriptAngle, attempt);
+    audioBuffer = await apiTts(script, dna.voice.voice);
+    if (CONTENT_TYPE !== 'long' || audioBuffer.length / 24_000 >= 360) break;
+    console.warn(`[${index + 1}] Script too short (attempt ${attempt}), retrying…`);
+  }
+  if (!audioBuffer) throw new Error('TTS produced no audio');
+
+  const [meta, features] = await Promise.all([
+    generateMetadata(AI_PROVIDER, productTitle, product.affiliateLink, CHANNEL_NAME, undefined, dna.titleFormula),
+    extractFeatures(AI_PROVIDER, productTitle),
+  ]);
+
+  const audioPath = path.join(jobDir, 'audio.mp3');
+  fs.writeFileSync(audioPath, audioBuffer);
+
+  const audioDuration = await probeMp3Duration(audioPath);
+  const chapters = generateChapters({
+    introDuration: 0,
+    outroDuration: 0,
+    audioDuration,
+    contentType: CONTENT_TYPE,
+  });
+
+  let fullText = meta.fullText;
+  if (product.affiliateLink) {
+    fullText = fullText.replace(
+      /^(DESCRIPTION:\n(?:Click here[^\n]*\n)*\n*)/m,
+      `$1${chapters}\n\n`,
+    );
+  } else {
+    fullText = `${chapters}\n\n${fullText}`;
+  }
+
+  let bgVideoUrls: string[] | undefined;
+  if (SHOW_STOCK) {
+    try {
+      const keywords = await generateMultipleStockVideoKeywords(AI_PROVIDER, productTitle, 3);
+      const urls = await Promise.all(keywords.map((k) => apiStockVideo(k)));
+      bgVideoUrls = urls.filter(Boolean) as string[];
+    } catch (e) {
+      console.warn(`[${index + 1}] Stock footage skipped:`, e);
+    }
+  }
+
+  const allImages = [...scrape.mainImages, ...scrape.relatedImages]
+    .map((img) => ({ ...img, src: cleanAmazonImageUrl(img.src) }))
+    .filter((img) => img.src && !img.src.includes('transparent-pixel'));
+
+  const unique = Array.from(new Map(allImages.map((i) => [i.src, i])).values());
+  if (unique.length === 0) throw new Error('No valid images after filtering');
+
+  const manifest = {
+    jobId,
+    productTitle,
+    images: unique.slice(0, 30),
+    audioUrl: `${API_BASE}/api/ci/jobs/${jobId}/audio.mp3`,
+    metadataText: fullText,
+    productFeatures: features,
+    bgVideoUrls: bgVideoUrls?.length ? bgVideoUrls : undefined,
+    settings: {
+      videoFormat: VIDEO_FORMAT,
+      showSocialOverlay: SHOW_SOCIAL,
+      showQRCode: SHOW_QR,
+      channelName: CHANNEL_NAME,
+      affiliateLink: product.affiliateLink,
+      videoThemeIndex: dna.themeIndex,
+      ctaVariant: dna.ctaVariant,
+      overlayLayout: dna.overlayLayout,
+    },
+  };
+
+  fs.writeFileSync(path.join(jobDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
+  fs.writeFileSync(path.join(jobDir, 'status.json'), JSON.stringify({ status: 'prepared' }));
+  console.log(`[${index + 1}] Job prepared: ${jobId} (${unique.length} images)`);
+  return jobId;
+}
+
+async function probeMp3Duration(filePath: string): Promise<number> {
+  return new Promise((resolve) => {
+    const proc = spawn(
+      'ffprobe',
+      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', filePath],
+      { shell: true },
+    );
+    let out = '';
+    proc.stdout?.on('data', (d) => (out += d.toString()));
+    proc.on('close', () => {
+      const n = parseFloat(out.trim());
+      resolve(Number.isFinite(n) && n > 0 ? n : fs.statSync(filePath).size / 24_000);
+    });
+    proc.on('error', () => resolve(fs.statSync(filePath).size / 24_000));
+  });
+}
+
+async function renderJob(jobId: string): Promise<void> {
+  const jobDir = path.join(WORKSPACE, jobId);
+  const outDir = path.join(jobDir, 'output');
+  const url = `${API_BASE}/ci.html?jobId=${jobId}`;
+
+  const browser = await chromium.launch({
+    headless: true,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--use-gl=angle',
+    ],
+  });
+
+  try {
+    const context = await browser.newContext({
+      acceptDownloads: true,
+      viewport: { width: 1920, height: 1080 },
+    });
+    const page = await context.newPage();
+
+    const downloads: Promise<void>[] = [];
+    page.on('download', async (download) => {
+      const name = download.suggestedFilename();
+      const dest = path.join(outDir, name);
+      console.log(`  Download: ${name}`);
+      await download.saveAs(dest);
+    });
+
+    console.log(`  Playwright → ${url}`);
+    await page.goto(url, { waitUntil: 'networkidle', timeout: 120_000 });
+
+    const deadline = Date.now() + RENDER_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      const status = await page.evaluate(() => (window as any).__CI_STATUS__);
+      if (status === 'done') break;
+      if (status === 'error') {
+        const err = await page.evaluate(() => (window as any).__CI_ERROR__);
+        throw new Error(err || 'Render failed in browser');
+      }
+      await sleep(3000);
+    }
+
+    if ((await page.evaluate(() => (window as any).__CI_STATUS__)) !== 'done') {
+      throw new Error('Render timed out');
+    }
+
+    const waitStart = Date.now();
+    while (Date.now() - waitStart < 120_000) {
+      const files = fs.readdirSync(outDir);
+      const hasVideo = files.some((f) => f.endsWith('.mp4') || f.endsWith('.webm'));
+      const hasTxt = files.some((f) => f.endsWith('.txt'));
+      if (hasVideo && hasTxt) break;
+      await sleep(2000);
+    }
+
+    const files = fs.readdirSync(outDir);
+    if (!files.some((f) => f.endsWith('.mp4') || f.endsWith('.webm'))) {
+      throw new Error('No video file in output directory after render');
+    }
+
+    fs.writeFileSync(path.join(jobDir, 'status.json'), JSON.stringify({ status: 'completed', files }));
+  } finally {
+    await browser.close();
+  }
+}
+
+async function main() {
+  const products = parseProducts();
+  fs.mkdirSync(WORKSPACE, { recursive: true });
+
+  console.log(`CI pipeline: ${products.length} product(s), API ${API_BASE}`);
+  console.log('Building frontend…');
+  await runCommand('npm', ['run', 'build']);
+
+  console.log('Starting server…');
+  const server = startServer();
+  server.stdout?.on('data', (d) => process.stdout.write(d));
+  server.stderr?.on('data', (d) => process.stderr.write(d));
+
+  const killServer = () => {
+    try {
+      server.kill('SIGTERM');
+    } catch {
+      /* ignore */
+    }
+  };
+  process.on('exit', killServer);
+  process.on('SIGINT', () => {
+    killServer();
+    process.exit(130);
+  });
+
+  try {
+    await waitForServer();
+
+    const jobIds: string[] = [];
+    for (let i = 0; i < products.length; i++) {
+      const prep = Promise.race([
+        prepareJob(products[i], i),
+        sleep(ITEM_PREP_TIMEOUT_MS).then(() => {
+          throw new Error(`Prep timed out after ${ITEM_PREP_TIMEOUT_MS}ms`);
+        }),
+      ]);
+      jobIds.push(await prep);
+    }
+
+    for (const jobId of jobIds) {
+      console.log(`\nRendering ${jobId}…`);
+      await renderJob(jobId);
+      console.log(`✓ ${jobId} complete`);
+    }
+
+    console.log('\nAll jobs finished. Outputs in ci-workspace/*/output/');
+  } finally {
+    killServer();
+  }
+}
+
+function runCommand(cmd: string, args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const p = spawn(cmd, args, { stdio: 'inherit', shell: true });
+    p.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${cmd} exited ${code}`))));
+  });
+}
+
+main().catch((err) => {
+  console.error('CI pipeline failed:', err);
+  process.exit(1);
+});

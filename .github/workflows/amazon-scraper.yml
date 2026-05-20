@@ -1,0 +1,154 @@
+# Amazon Video Creator — cloud batch pipeline (Canvas/WebCodecs via Playwright)
+# Public repos: unlimited Actions minutes. Renders run on GitHub-hosted Linux runners.
+
+name: Amazon Video Creator
+
+on:
+  workflow_dispatch:
+    inputs:
+      products:
+        description: |
+          One product per line: amazon_url|affiliate_link
+          Example: https://www.amazon.com/dp/B0XXXX|https://amzn.to/xxx
+          Max 6 lines.
+        required: true
+        type: string
+      content_type:
+        description: Script length — long (~7 min), standard, short
+        required: false
+        default: long
+        type: choice
+        options:
+          - long
+          - standard
+          - short
+      video_format:
+        description: Video aspect ratio
+        required: false
+        default: landscape
+        type: choice
+        options:
+          - landscape
+          - portrait
+      channel_name:
+        description: Channel name (optional, for overlays/metadata)
+        required: false
+        type: string
+      ai_provider:
+        description: Preferred AI provider
+        required: false
+        default: gemini-2.0-flash
+        type: choice
+        options:
+          - gemini-2.0-flash
+          - gemini-1.5-flash
+          - groq
+          - deepseek
+          - sambanova
+          - cerebras
+
+env:
+  CI: true
+  NODE_ENV: production
+  OPEN_BROWSER: false
+  DOCKER: true
+  PORT: 4000
+  CI_API_BASE: http://127.0.0.1:4000
+  CI_MAX_PRODUCTS: 6
+  CI_RENDER_TIMEOUT_MS: 2700000
+  CI_ITEM_PREP_TIMEOUT_MS: 720000
+
+jobs:
+  render-videos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Setup Python (Edge TTS)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install Edge TTS
+        run: pip install edge-tts
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        run: npx playwright install chromium --with-deps
+
+      - name: Parse products input
+        id: parse
+        run: |
+          node <<'SCRIPT'
+          const raw = process.env.PRODUCTS_RAW || '';
+          const lines = raw.split(/\r?\n/).map(l => l.trim()).filter(Boolean).slice(0, 6);
+          const products = lines.map((line, i) => {
+            const parts = line.split('|').map(s => s.trim());
+            if (parts.length < 2 || !parts[0].startsWith('http')) {
+              throw new Error(`Line ${i + 1}: use format amazon_url|affiliate_link`);
+            }
+            return { amazonUrl: parts[0], affiliateLink: parts[1] };
+          });
+          if (products.length === 0) throw new Error('No products provided');
+          const fs = require('fs');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `count=${products.length}\n`);
+          fs.writeFileSync('ci-products.json', JSON.stringify(products));
+          SCRIPT
+        env:
+          PRODUCTS_RAW: ${{ github.event.inputs.products }}
+
+      - name: Run CI pipeline
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          SAMBANOVA_API_KEY: ${{ secrets.SAMBANOVA_API_KEY }}
+          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          SCRAPINGBEE_API_KEY: ${{ secrets.SCRAPINGBEE_API_KEY }}
+          SCRAPFLY_API_KEY: ${{ secrets.SCRAPFLY_API_KEY }}
+          CRAWBASE_API_KEY: ${{ secrets.CRAWBASE_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          CI_AI_PROVIDER: ${{ github.event.inputs.ai_provider }}
+          CI_CONTENT_TYPE: ${{ github.event.inputs.content_type }}
+          CI_VIDEO_FORMAT: ${{ github.event.inputs.video_format }}
+          CI_CHANNEL_NAME: ${{ github.event.inputs.channel_name }}
+          CI_SCRAPER_PROVIDER: scrapingbee
+          CI_SHOW_STOCK_FOOTAGE: 'true'
+          CI_SHOW_QR_CODE: 'true'
+          CI_SHOW_SOCIAL_OVERLAY: 'true'
+        run: |
+          export CI_PRODUCTS_JSON="$(cat ci-products.json)"
+          npm run ci:run
+
+      - name: Upload videos and SEO files to Google Drive
+        if: success()
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: npm run ci:upload
+
+      - name: Upload Drive summary (links only, small)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: drive-summary-${{ github.run_id }}
+          path: ci-workspace/drive-upload-summary.json
+          retention-days: 30
+          if-no-files-found: error

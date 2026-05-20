@@ -1,0 +1,2 @@
+# Python deps for GitHub Actions / CI (Edge TTS voice generation)
+edge-tts>=6.1.0

@@ -1,0 +1,33 @@
+# ── Never copy these into the Docker image ──
+node_modules
+dist
+.git
+.gitignore
+
+# Logs and temp files
+*.log
+*.txt
+tmp
+output
+app_launch.log
+build*.txt
+errors*.txt
+
+# Test files
+test-result.txt
+test*.mjs
+test*.mp3
+test*.ts
+verify_fix.js
+tmp_test_audio.mp3
+
+# Windows-specific files
+*.bat
+*.vbs
+create_shortcut.vbs
+start_app.vbs
+desktop_path.txt
+
+# OS files
+.DS_Store
+Thumbs.db
