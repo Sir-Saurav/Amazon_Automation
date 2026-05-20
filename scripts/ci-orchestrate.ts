@@ -303,7 +303,7 @@ async function probeMp3Duration(filePath: string): Promise<number> {
     const proc = spawn(
       'ffprobe',
       ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', filePath],
-      { shell: true },
+      { shell: false },
     );
     let out = '';
     proc.stdout?.on('data', (d) => (out += d.toString()));
@@ -398,7 +398,7 @@ async function renderJob(jobId: string): Promise<void> {
     fs.writeFileSync(slideshowConcatPath, slideshowContent);
 
     // Prepare Background Video (if any)
-    let bgInput = '';
+    let bgArgs: string[] = [];
     let filterComplex = '';
     const hasProductVideos = manifest.productVideoPaths && manifest.productVideoPaths.length > 0;
 
@@ -414,19 +414,19 @@ async function renderJob(jobId: string): Promise<void> {
       
       // FFmpeg command to loop the concatenated product videos to match audio duration
       // and overlay the slideshow frames
-      bgInput = `-f concat -safe 0 -stream_loop -1 -i "${bgConcatPath}"`;
-      filterComplex = `[0:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1[bg];[1:v]scale=1920:1080[fg];[bg][fg]overlay=0:0[v]`;
+      bgArgs = ['-f', 'concat', '-safe', '0', '-stream_loop', '-1', '-i', bgConcatPath];
+      filterComplex = '[0:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1[bg];[1:v]scale=1920:1080[fg];[bg][fg]overlay=0:0[v]';
     } else {
       console.log(`  No product videos found. Using blurred image background fallback.`);
       // In this case, we use the first image as a blurred background or just the slideshow
-      bgInput = `-f lavfi -i color=c=black:s=1920x1080:d=${audioDuration}`;
-      filterComplex = `[1:v]scale=1920:1080[v]`;
+      bgArgs = ['-f', 'lavfi', '-i', `color=c=black:s=1920x1080:d=${audioDuration}`];
+      filterComplex = '[1:v]scale=1920:1080[v]';
     }
 
     await new Promise<void>((resolve, reject) => {
       const ffmpegArgs = [
         '-y',
-        ...bgInput.split(' '),
+        ...bgArgs,
         '-f', 'concat', '-safe', '0', '-i', slideshowConcatPath,
         '-i', audioPath,
         '-filter_complex', filterComplex,
@@ -440,7 +440,8 @@ async function renderJob(jobId: string): Promise<void> {
         videoOut
       ];
 
-      const ffmpeg = spawn('ffmpeg', ffmpegArgs, { shell: true });
+      // Use shell: false (default) to avoid shell escaping issues on Linux
+      const ffmpeg = spawn('ffmpeg', ffmpegArgs, { shell: false });
 
       let errOutput = '';
       ffmpeg.stderr.on('data', (d) => errOutput += d.toString());
