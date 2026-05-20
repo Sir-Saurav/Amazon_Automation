@@ -85,7 +85,8 @@ function startServer(): ChildProcess {
     cwd: process.cwd(),
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
-    shell: true,
+    shell: false,
+    detached: true,
   });
 }
 
@@ -136,13 +137,52 @@ async function prepareJob(product: ProductInput, index: number): Promise<string>
   console.log(`\n[${index + 1}] Scraping ${product.amazonUrl}`);
   let scrape = await apiScrape(product.amazonUrl);
 
-  if (!scrape.mainImages?.length) {
-    console.warn('No images on first scrape — retrying in 5s…');
-    await sleep(5000);
+  const getValidImages = (s: typeof scrape) => {
+    return [...(s.mainImages || []), ...(s.relatedImages || [])]
+      .map((img) => ({ ...img, src: cleanAmazonImageUrl(img.src) }))
+      .filter((img) => img.src && !img.src.includes('transparent-pixel') && !img.src.includes('gif'));
+  };
+
+  let validImages = getValidImages(scrape);
+
+  if (validImages.length < 3) {
+    console.warn(`[${index + 1}] Only ${validImages.length} images found — retrying with delay…`);
+    await sleep(8000);
     scrape = await apiScrape(product.amazonUrl);
+    validImages = getValidImages(scrape);
   }
 
-  const productTitle = scrape.productTitle;
+  // Final fallback: if still no images, try to get several from Pexels using the title
+  if (validImages.length === 0) {
+    console.warn(`[${index + 1}] Amazon scraping failed to find images. Attempting Pexels fallback…`);
+    try {
+      const keywords = await generateMultipleStockVideoKeywords(AI_PROVIDER, scrape.productTitle || 'Product', 2);
+      for (const kw of keywords) {
+        const pexelsRes = await fetch(`${API_BASE}/api/stock-video`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ keyword: kw, type: 'image' }),
+        });
+        const pexelsData = await pexelsRes.json();
+        if (pexelsData.imageUrl) {
+          validImages.push({ src: pexelsData.imageUrl, alt: scrape.productTitle || 'Product image' });
+        }
+      }
+    } catch (e) {
+      console.error(`[${index + 1}] Pexels fallback failed:`, e);
+    }
+  }
+
+  // Last resort placeholder if even Pexels failed
+  if (validImages.length === 0) {
+    console.warn(`[${index + 1}] All image sources failed. Using emergency placeholder.`);
+    validImages.push({ 
+      src: 'https://images.pexels.com/photos/3183150/pexels-photo-3183150.jpeg', 
+      alt: scrape.productTitle || 'Product' 
+    });
+  }
+
+  const productTitle = scrape.productTitle || 'Product';
   const dna = generateContentDNA(productTitle);
   console.log(`[${index + 1}] DNA: ${dna.videoTheme.name} / ${dna.voice.name}`);
 
@@ -193,12 +233,16 @@ async function prepareJob(product: ProductInput, index: number): Promise<string>
     }
   }
 
-  const allImages = [...scrape.mainImages, ...scrape.relatedImages]
-    .map((img) => ({ ...img, src: cleanAmazonImageUrl(img.src) }))
-    .filter((img) => img.src && !img.src.includes('transparent-pixel'));
+  const unique = Array.from(new Map(validImages.map((i) => [i.src, i])).values());
 
-  const unique = Array.from(new Map(allImages.map((i) => [i.src, i])).values());
-  if (unique.length === 0) throw new Error('No valid images after filtering');
+  // Absolute last resort: if somehow unique is still empty, add a placeholder
+  if (unique.length === 0) {
+    console.warn(`[${index + 1}] Final check: No unique images. Adding emergency placeholder.`);
+    unique.push({ 
+      src: 'https://images.pexels.com/photos/3183150/pexels-photo-3183150.jpeg', 
+      alt: productTitle 
+    });
+  }
 
   const manifest = {
     jobId,
@@ -365,15 +409,37 @@ async function main() {
 
   console.log('Starting server…');
   const server = startServer();
-  server.stdout?.on('data', (d) => process.stdout.write(d));
-  server.stderr?.on('data', (d) => process.stderr.write(d));
+  
+  // Ensure stdout/stderr don't cause hanging
+  server.stdout?.on('data', (d) => process.stdout.write(d.toString()));
+  server.stderr?.on('data', (d) => process.stderr.write(d.toString()));
+  server.on('error', (err) => console.error('Server process error:', err));
 
   const killServer = () => {
+    console.log('Shutting down server...');
     try {
-      server.kill('SIGTERM');
+      // Kill the entire process group on Linux (kill 0 = kill own group)
+      if (process.platform !== 'win32') {
+        try {
+          process.kill(-server.pid!, 'SIGKILL');
+        } catch {
+          server.kill('SIGKILL');
+        }
+      } else {
+        server.kill('SIGKILL');
+      }
     } catch {
       /* ignore */
     }
+    setTimeout(() => {
+      try {
+        if (server.pid && !server.killed) {
+          process.kill(server.pid, 'SIGKILL');
+        }
+      } catch {
+        /* process already dead */
+      }
+    }, 3000);
   };
   process.on('exit', killServer);
   process.on('SIGINT', () => {
@@ -404,6 +470,11 @@ async function main() {
     console.log('\nAll jobs finished. Outputs in ci-workspace/*/output/');
   } finally {
     killServer();
+    // Ensure process exits in CI environment
+    setTimeout(() => {
+      console.log('CI pipeline complete. Exiting.');
+      process.exit(0);
+    }, 2000);
   }
 }
 

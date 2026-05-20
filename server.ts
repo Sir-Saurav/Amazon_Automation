@@ -756,13 +756,23 @@ async function startServer() {
 
   app.post('/api/stock-video', async (req, res) => {
     try {
-      const { keyword } = req.body;
+      const { keyword, type = 'video' } = req.body;
       const PEXELS_KEY = process.env.PEXELS_API_KEY;
       
       const FALLBACK_VIDEO = 'https://videos.pexels.com/video-files/3129957/3129957-uhd_2560_1440_30fps.mp4';
+      const FALLBACK_IMAGE = 'https://images.pexels.com/photos/3183150/pexels-photo-3183150.jpeg';
       
       if (!PEXELS_KEY || PEXELS_KEY === 'YOUR_PEXELS_API_KEY') {
-        return res.json({ videoUrl: FALLBACK_VIDEO });
+        return res.json(type === 'video' ? { videoUrl: FALLBACK_VIDEO } : { imageUrl: FALLBACK_IMAGE });
+      }
+
+      if (type === 'image') {
+        const pexelsRes = await axios.get(`https://api.pexels.com/v1/search?query=${keyword || 'product'}&per_page=1&orientation=landscape`, {
+          headers: { Authorization: PEXELS_KEY },
+          timeout: 10000
+        });
+        const photo = pexelsRes.data.photos?.[0];
+        return res.json({ imageUrl: photo?.src?.large2x || FALLBACK_IMAGE });
       }
 
       const pexelsRes = await axios.get(`https://api.pexels.com/videos/search?query=${keyword || 'technology'}&per_page=1&orientation=landscape`, {
@@ -780,8 +790,12 @@ async function startServer() {
 
       res.json({ videoUrl });
     } catch (err: any) {
-      console.error('Stock video fetch error:', err.message);
-      res.json({ videoUrl: 'https://videos.pexels.com/video-files/3129957/3129957-uhd_2560_1440_30fps.mp4' });
+      console.error('Stock fetch error:', err.message);
+      const { type = 'video' } = req.body;
+      res.json(type === 'video' 
+        ? { videoUrl: 'https://videos.pexels.com/video-files/3129957/3129957-uhd_2560_1440_30fps.mp4' }
+        : { imageUrl: 'https://images.pexels.com/photos/3183150/pexels-photo-3183150.jpeg' }
+      );
     }
   });
 

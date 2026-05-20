@@ -1,7 +1,8 @@
 import { useEffect, useRef } from 'react';
 import { drawRichOverlay } from './utils/videoUtils';
-import { VIDEO_THEMES, type CTAVariant, type OverlayLayout } from './utils/contentDNA';
+import { VIDEO_THEMES } from './utils/contentDNA';
 import { generateQRCode } from './utils/qrUtils';
+import type { CTAVariant, OverlayLayout } from './utils/contentDNA';
 
 interface CiManifest {
   jobId: string;
