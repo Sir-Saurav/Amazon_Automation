@@ -1,14 +1,12 @@
-/**
- * Upload ci-workspace/*/output/* to Google Drive using a service account.
- * Requires: GOOGLE_SERVICE_ACCOUNT_JSON, GOOGLE_DRIVE_FOLDER_ID
- * The Drive folder must be shared with the service account email (Editor).
- * 
- * Robustness features:
- * - Hard timeouts on all HTTP calls (30s connect, 5min per chunk)
- * - Retry logic (up to 3 attempts per file)
- * - Real-time progress logging every 30 seconds
- * - Always exits cleanly — never hangs
- */
+// Upload ci-workspace/[job]/output/ to Google Drive using a service account.
+// Requires: GOOGLE_SERVICE_ACCOUNT_JSON, GOOGLE_DRIVE_FOLDER_ID
+// The Drive folder must be shared with the service account email (Editor).
+// 
+// Robustness features:
+// - Hard timeouts on all HTTP calls (30s connect, 5min per chunk)
+// - Retry logic (up to 3 attempts per file)
+// - Real-time progress logging every 30 seconds
+// - Always exits cleanly — never hangs
 import 'dotenv/config';
 import fs from 'fs';
 import path from 'path';
@@ -76,10 +74,12 @@ function collectOutputFiles(): { filePath: string; jobId: string }[] {
 
   const results: { filePath: string; jobId: string }[] = [];
   for (const jobId of fs.readdirSync(WORKSPACE)) {
-    const outDir = path.join(WORKSPACE, jobId, 'output');
-    if (!fs.statSync(path.join(WORKSPACE, jobId)).isDirectory() || !fs.existsSync(outDir)) {
-      continue;
-    }
+    const jobPath = path.join(WORKSPACE, jobId);
+    if (!fs.statSync(jobPath).isDirectory()) continue;
+
+    const outDir = path.join(jobPath, 'output');
+    if (!fs.existsSync(outDir)) continue;
+
     for (const name of fs.readdirSync(outDir)) {
       const filePath = path.join(outDir, name);
       if (fs.statSync(filePath).isFile()) {
@@ -137,6 +137,8 @@ async function createBatchFolder(
         parents: [parentId],
       },
       fields: 'id',
+    }, {
+      timeout: CONNECT_TIMEOUT_MS
     }),
     CONNECT_TIMEOUT_MS,
     `createBatchFolder(${name})`,
@@ -146,7 +148,7 @@ async function createBatchFolder(
 }
 
 async function uploadFileWithRetry(
-  drive: ReturnType< typeof google.drive>,
+  drive: ReturnType<typeof google.drive>,
   filePath: string,
   parentFolderId: string,
 ): Promise<UploadedFile> {
@@ -163,7 +165,6 @@ async function uploadFileWithRetry(
       return result;
     } catch (err: any) {
       lastError = err;
-      const isTimeout = err?.message?.includes('TIMEOUT') || err?.code === 'ETIMEDOUT' || err?.code === 'ECONNRESET';
       console.warn(`  [${attempt}/${MAX_RETRIES}] Upload failed for ${name}: ${err?.message || err}`);
       if (attempt < MAX_RETRIES) {
         const waitTime = attempt * 5;
@@ -191,8 +192,6 @@ async function uploadSingleFile(
     let bytesLogged = 0;
 
     const stream = createReadStream(filePath);
-    
-    // Set timeouts on the file stream to prevent infinite hangs
     stream.on('error', reject);
 
     // Wrap the entire upload in a hard timeout
@@ -208,8 +207,7 @@ async function uploadSingleFile(
         fields: 'id, webViewLink, webContentLink',
       },
       {
-        // Set HTTP-level timeouts via axios config
-        timeout: { connect: CONNECT_TIMEOUT_MS, socket: READ_TIMEOUT_MS },
+        timeout: READ_TIMEOUT_MS,
         onUploadProgress: (evt) => {
           if (!evt.bytesRead || sizeBytes === 0) return;
 
@@ -256,9 +254,7 @@ async function main() {
   const startTime = Date.now();
   const parentFolderId = process.env.GOOGLE_DRIVE_FOLDER_ID?.trim();
   if (!parentFolderId) {
-    throw new Error(
-      'GOOGLE_DRIVE_FOLDER_ID is not set. Use the folder ID from your Drive URL (between /folders/ and the next /).',
-    );
+    throw new Error('GOOGLE_DRIVE_FOLDER_ID is not set.');
   }
 
   console.log('\n════════════════════════════════════════');
@@ -270,35 +266,12 @@ async function main() {
   console.log(`Files to upload: ${files.length}\n`);
 
   const { drive, serviceEmail } = await createDriveClient();
-  console.log(`Service account: ${serviceEmail}`);
-
   const runId = process.env.GITHUB_RUN_ID || `local-${Date.now()}`;
-  const batchName =
-    process.env.GOOGLE_DRIVE_BATCH_NAME ||
-    `amazon-videos-${new Date().toISOString().slice(0, 10)}-run-${runId}`;
+  const batchName = process.env.GOOGLE_DRIVE_BATCH_NAME || `amazon-videos-${new Date().toISOString().slice(0, 10)}-run-${runId}`;
 
-  console.log(`Batch folder:   ${batchName}\n`);
-
-  // Create folder with timeout
-  let batchFolderId: string;
-  try {
-    batchFolderId = await withTimeout(
-      createBatchFolder(drive, parentFolderId, batchName),
-      CONNECT_TIMEOUT_MS,
-      `createBatchFolder(${batchName})`,
-    );
-  } catch (err: any) {
-    const msg = err?.message || String(err);
-    if (msg.includes('404') || msg.includes('notFound') || msg.includes('403')) {
-      throw new Error(
-        `Cannot create folder in Drive. Share the parent folder with "${serviceEmail}" as Editor, ` +
-          `then confirm GOOGLE_DRIVE_FOLDER_ID is correct.\nOriginal error: ${msg}`,
-      );
-    }
-    throw err;
-  }
-
-  console.log(`Created batch folder: https://drive.google.com/drive/folders/${batchFolderId}\n`);
+  const batchFolderId = await createBatchFolder(drive, parentFolderId, batchName);
+  const batchFolderUrl = `https://drive.google.com/drive/folders/${batchFolderId}`;
+  console.log(`Created batch folder: ${batchFolderUrl}\n`);
 
   const uploaded: (UploadedFile & { jobId: string })[] = [];
   const failed: { filePath: string; jobId: string; error: string }[] = [];
@@ -317,7 +290,7 @@ async function main() {
       uploaded.push({ ...result, jobId });
       totalBytes += result.sizeBytes;
       const elapsed = ((Date.now() - fileStart) / 1000).toFixed(1);
-      console.log(`  ✓ Success: ${result.name} — ${formatBytes(result.sizeBytes)} in ${elapsed}s`);
+      console.log(`  ✓ Success: ${result.name} in ${elapsed}s`);
     } catch (err: any) {
       const errMsg = err?.message || String(err);
       failed.push({ filePath, jobId, error: errMsg });
@@ -325,22 +298,17 @@ async function main() {
     }
   }
 
-  // Write summary
   const elapsedTotal = ((Date.now() - startTime) / 1000).toFixed(1);
   const summary = {
     uploadedAt: new Date().toISOString(),
     runId,
     batchName,
     batchFolderId,
-    batchFolderUrl: `https://drive.google.com/drive/folders/${batchFolderId}`,
-    serviceAccount: serviceEmail,
+    batchFolderUrl,
     totalBytes,
-    totalFormatted: formatBytes(totalBytes),
-    filesUploaded: uploaded.length,
-    filesFailed: failed.length,
     totalFiles: files.length,
-    elapsedSeconds: parseFloat(elapsedTotal),
-    files: uploaded,
+    uploadedCount: uploaded.length,
+    failedCount: failed.length,
   };
 
   const summaryPath = path.join(WORKSPACE, 'drive-upload-summary.json');
@@ -348,28 +316,20 @@ async function main() {
 
   console.log('\n════════════════════════════════════════');
   console.log('Upload Summary');
-  console.log(`  Total files: ${files.length}`);
-  console.log(`  Uploaded:    ${uploaded.length}`);
-  console.log(`  Failed:      ${failed.length}`);
-  console.log(`  Total size: ${summary.totalFormatted}`);
-  console.log(`  Duration:    ${elapsedTotal}s`);
-  console.log(`  Folder:      ${summary.batchFolderUrl}`);
+  console.log(`  - Total files:    ${files.length}`);
+  console.log(`  - Success:        ${uploaded.length}`);
+  console.log(`  - Failed:         ${failed.length}`);
+  console.log(`  - Total Size:     ${formatBytes(totalBytes)}`);
+  console.log(`  - Total Time:     ${elapsedTotal}s`);
+  console.log(`  - Summary:        ${uploaded.length} of ${files.length} files uploaded`);
   console.log('════════════════════════════════════════\n');
-
-  if (failed.length > 0) {
-    console.log('Failed files:');
-    for (const f of failed) {
-      console.log(`  ✗ ${f.name} (${f.error})`);
-    }
-    console.log('');
-  }
 
   // GitHub Actions step summary
   if (process.env.GITHUB_STEP_SUMMARY) {
     const lines = [
       '## Google Drive Upload Complete',
       '',
-      `**Batch folder: [Open on Drive](${summary.batchFolderUrl})**`,
+      `**Batch folder: [Open on Drive](${batchFolderUrl})**`,
       '',
       `| File | Size | Status |`,
       `|------|------|--------|`,
@@ -381,17 +341,23 @@ async function main() {
     fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
   }
 
-  console.log('Upload process complete. Exiting cleanly.');
-  process.exit(failed.length > 0 ? 1 : 0);
+  if (failed.length > 0) {
+    console.error('Some uploads failed. Exiting with code 1.');
+    process.exit(1);
+  } else {
+    console.log('✓ All uploads finished successfully. Exiting cleanly.');
+    process.exit(0);
+  }
 }
 
 main().catch((err) => {
-  console.error('\nDrive upload fatal error:', err.message || err);
+  console.error('\nFATAL ERROR during upload:');
+  console.error(err);
   process.exit(1);
 });
 
-// Safety: if main() somehow hangs for >15 minutes after we're done, force exit
+// Safety: force exit after 15 minutes if something hangs
 setTimeout(() => {
-  console.warn('Safety timeout: forcing process.exit(0)');
-  process.exit(0);
+  console.warn('Safety timeout: forcing process.exit(1)');
+  process.exit(1);
 }, 15 * 60 * 1000);
