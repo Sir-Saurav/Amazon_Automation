@@ -246,6 +246,16 @@ async function probeMp3Duration(filePath: string): Promise<number> {
 async function renderJob(jobId: string): Promise<void> {
   const jobDir = path.join(WORKSPACE, jobId);
   const outDir = path.join(jobDir, 'output');
+  const framesDir = path.join(jobDir, 'frames');
+  fs.mkdirSync(framesDir, { recursive: true });
+  
+  const manifestPath = path.join(jobDir, 'manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+  const safeName = manifest.productTitle.replace(/[^a-z0-9]/gi, '_').slice(0, 50);
+  
+  const audioPath = path.join(jobDir, 'audio.mp3');
+  const audioDuration = await probeMp3Duration(audioPath);
+  
   const url = `${API_BASE}/ci.html?jobId=${jobId}`;
 
   const browser = await chromium.launch({
@@ -254,58 +264,92 @@ async function renderJob(jobId: string): Promise<void> {
       '--no-sandbox',
       '--disable-setuid-sandbox',
       '--disable-dev-shm-usage',
-      '--use-gl=angle',
     ],
   });
 
   try {
     const context = await browser.newContext({
-      acceptDownloads: true,
       viewport: { width: 1920, height: 1080 },
     });
     const page = await context.newPage();
 
-    const downloads: Promise<void>[] = [];
-    page.on('download', async (download) => {
-      const name = download.suggestedFilename();
-      const dest = path.join(outDir, name);
-      console.log(`  Download: ${name}`);
-      await download.saveAs(dest);
-    });
-
     console.log(`  Playwright → ${url}`);
     await page.goto(url, { waitUntil: 'networkidle', timeout: 120_000 });
 
-    const deadline = Date.now() + RENDER_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      const status = await page.evaluate(() => (window as any).__CI_STATUS__);
-      if (status === 'done') break;
-      if (status === 'error') {
-        const err = await page.evaluate(() => (window as any).__CI_ERROR__);
-        throw new Error(err || 'Render failed in browser');
-      }
-      await sleep(3000);
+    // Wait for __CI_READY__ with timeout
+    try {
+      await page.waitForFunction(() => (window as any).__CI_READY__ === true, { timeout: 60_000 });
+    } catch (e) {
+      const status = await page.evaluate(() => document.getElementById('status')?.textContent);
+      throw new Error(`Frontend failed to ready: ${status}`);
     }
 
-    if ((await page.evaluate(() => (window as any).__CI_STATUS__)) !== 'done') {
-      throw new Error('Render timed out');
-    }
+    const TOTAL_SLIDES = 26;
+    const durationPerSlide = audioDuration / TOTAL_SLIDES;
+    console.log(`  Dynamic Sync: Audio is ${audioDuration.toFixed(2)}s. Each of ${TOTAL_SLIDES} slides will show for ${durationPerSlide.toFixed(3)}s.`);
 
-    const waitStart = Date.now();
-    while (Date.now() - waitStart < 120_000) {
-      const files = fs.readdirSync(outDir);
-      const hasVideo = files.some((f) => f.endsWith('.mp4') || f.endsWith('.webm'));
-      const hasTxt = files.some((f) => f.endsWith('.txt'));
-      if (hasVideo && hasTxt) break;
-      await sleep(2000);
+    for (let i = 0; i < TOTAL_SLIDES; i++) {
+      process.stdout.write(`  Rendering slide ${i + 1} of ${TOTAL_SLIDES}\r`);
+      const success = await page.evaluate((idx) => (window as any).renderSlide(idx), i);
+      if (!success) throw new Error(`Failed to render slide ${i}`);
+      
+      // Give time for images to draw
+      await sleep(300); 
+      
+      const framePath = path.join(framesDir, `slide_${String(i).padStart(2, '0')}.png`);
+      await page.locator('canvas').screenshot({ path: framePath });
     }
+    console.log(`\n  Screenshots complete.`);
 
-    const files = fs.readdirSync(outDir);
-    if (!files.some((f) => f.endsWith('.mp4') || f.endsWith('.webm'))) {
-      throw new Error('No video file in output directory after render');
+    const videoOut = path.join(outDir, `${safeName}.mp4`);
+    const txtOut = path.join(outDir, `${safeName}.txt`);
+    
+    // Save metadata txt
+    fs.writeFileSync(txtOut, manifest.metadataText);
+
+    console.log(`  FFmpeg → ${videoOut}`);
+    
+    const concatPath = path.join(jobDir, 'ffmpeg_concat.txt');
+    let concatContent = '';
+    for (let i = 0; i < TOTAL_SLIDES; i++) {
+      const framePath = path.join(framesDir, `slide_${String(i).padStart(2, '0')}.png`).replace(/\\/g, '/');
+      concatContent += `file '${framePath}'\nduration ${durationPerSlide}\n`;
     }
+    // Repeat last frame without duration to satisfy ffmpeg concat demuxer end-of-file behavior
+    const lastFramePath = path.join(framesDir, `slide_${String(TOTAL_SLIDES-1).padStart(2, '0')}.png`).replace(/\\/g, '/');
+    concatContent += `file '${lastFramePath}'\n`;
+    
+    fs.writeFileSync(concatPath, concatContent);
 
-    fs.writeFileSync(path.join(jobDir, 'status.json'), JSON.stringify({ status: 'completed', files }));
+    await new Promise<void>((resolve, reject) => {
+      const ffmpeg = spawn('ffmpeg', [
+        '-y',
+        '-f', 'concat',
+        '-safe', '0',
+        '-i', concatPath,
+        '-i', audioPath,
+        '-c:v', 'libx264',
+        '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac',
+        '-shortest',
+        '-preset', 'veryfast',
+        videoOut
+      ], { shell: true });
+
+      let errOutput = '';
+      ffmpeg.stderr.on('data', (d) => errOutput += d.toString());
+
+      ffmpeg.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`FFmpeg exited with code ${code}: ${errOutput}`));
+      });
+    });
+
+    console.log(`  ✓ Video saved: ${path.basename(videoOut)}`);
+    fs.writeFileSync(path.join(jobDir, 'status.json'), JSON.stringify({ status: 'completed', files: [`${safeName}.mp4`, `${safeName}.txt`] }));
+  } catch (err: any) {
+    console.error(`  Render failed: ${err.message}`);
+    throw err;
   } finally {
     await browser.close();
   }

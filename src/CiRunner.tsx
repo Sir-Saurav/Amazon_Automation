@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
-import { renderVideoWebCodecs } from './utils/videoUtils';
-import type { CTAVariant, OverlayLayout } from './utils/contentDNA';
+import { drawRichOverlay } from './utils/videoUtils';
+import { VIDEO_THEMES, type CTAVariant, type OverlayLayout } from './utils/contentDNA';
+import { generateQRCode } from './utils/qrUtils';
 
 interface CiManifest {
   jobId: string;
@@ -28,20 +29,9 @@ function setStatus(msg: string) {
   console.log(`[CI] ${msg}`);
 }
 
-function triggerDownload(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.style.display = 'none';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
-}
-
 export default function CiRunner() {
   const started = useRef(false);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
     if (started.current) return;
@@ -61,49 +51,83 @@ export default function CiRunner() {
         setStatus(`Loading job ${jobId}…`);
         const res = await fetch(`/api/ci/jobs/${jobId}/manifest`);
         if (!res.ok) throw new Error(`Manifest ${res.status}`);
-        const manifest: CiManifest = await res.json();
+        const data: CiManifest = await res.json();
 
-        const proxySrc = (src: string) =>
-          src.startsWith('data:')
-            ? src
-            : `/api/proxy-image?url=${encodeURIComponent(src)}`;
+        // Expose render function for Playwright
+        (window as any).renderSlide = async (slideIndex: number) => {
+          if (!canvasRef.current || !data) return false;
+          const canvas = canvasRef.current;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) return false;
 
-        const images = manifest.images.map((img) => ({
-          ...img,
-          src: proxySrc(img.src),
-        }));
+          const isPortrait = data.settings.videoFormat === 'portrait';
+          canvas.width = isPortrait ? 1080 : 1920;
+          canvas.height = isPortrait ? 1920 : 1080;
 
-        setStatus(`Rendering: ${manifest.productTitle}…`);
+          // Clear
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-        const blob = await renderVideoWebCodecs(
-          images,
-          manifest.audioUrl,
-          null,
-          null,
-          null,
-          (progress, phase) => setStatus(`Render ${progress}% — ${phase}`),
-          manifest.settings.videoFormat,
-          null,
-          manifest.productFeatures,
-          manifest.settings.showSocialOverlay,
-          manifest.settings.channelName,
-          manifest.settings.showQRCode,
-          manifest.settings.affiliateLink,
-          manifest.bgVideoUrls,
-          manifest.settings.videoThemeIndex,
-          manifest.settings.ctaVariant,
-          manifest.settings.overlayLayout,
-        );
+          // Draw Image
+          const imgData = data.images[slideIndex % data.images.length];
+          const img = new Image();
+          img.crossOrigin = "anonymous";
+          img.src = imgData.src.startsWith('data:') 
+            ? imgData.src 
+            : `/api/proxy-image?url=${encodeURIComponent(imgData.src)}`;
+          
+          await new Promise((resolve) => {
+            img.onload = resolve;
+            img.onerror = resolve;
+          });
 
-        if (!blob) throw new Error('Render returned no blob');
+          if (img.complete && img.width > 0) {
+            const scale = Math.max(canvas.width / img.width, canvas.height / img.height);
+            const w = img.width * scale;
+            const h = img.height * scale;
+            ctx.save();
+            ctx.filter = 'blur(20px) brightness(0.3)';
+            ctx.drawImage(img, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+            ctx.restore();
 
-        const safeName = manifest.productTitle.replace(/[^a-z0-9]/gi, '_').slice(0, 50);
-        setStatus('Saving downloads…');
-        triggerDownload(blob, `${safeName}.mp4`);
-        triggerDownload(new Blob([manifest.metadataText], { type: 'text/plain' }), `${safeName}.txt`);
+            const scaleFit = Math.min(canvas.width / img.width, canvas.height / img.height);
+            const wf = img.width * scaleFit;
+            const hf = img.height * scaleFit;
+            ctx.drawImage(img, (canvas.width - wf) / 2, (canvas.height - hf) / 2, wf, hf);
+          }
 
-        (window as any).__CI_STATUS__ = 'done';
-        setStatus('Done');
+          // Draw Overlay
+          const theme = VIDEO_THEMES[data.settings.videoThemeIndex % VIDEO_THEMES.length];
+          drawRichOverlay(
+            ctx,
+            canvas,
+            2, // fixed elapsed time for static screenshot (shows elements fully)
+            4, // timePerSlide
+            data.settings.videoFormat,
+            data.productFeatures,
+            (window as any).__QR_IMAGE__ || null,
+            data.settings.showSocialOverlay,
+            300, // total duration (arbitrary for static)
+            data.settings.channelName,
+            theme,
+            data.settings.ctaVariant,
+            data.settings.overlayLayout
+          );
+
+          return true;
+        };
+
+        // Pre-load QR image into global for renderSlide
+        if (data.settings.showQRCode && data.settings.affiliateLink) {
+           const qrDataUrl = await generateQRCode(data.settings.affiliateLink);
+           const img = new Image();
+           img.src = qrDataUrl;
+           await new Promise((r) => { img.onload = r; img.onerror = r; });
+           (window as any).__QR_IMAGE__ = img;
+        }
+
+        (window as any).__CI_READY__ = true;
+        setStatus('Ready for screenshots');
       } catch (err: any) {
         console.error(err);
         (window as any).__CI_STATUS__ = 'error';
@@ -114,9 +138,13 @@ export default function CiRunner() {
   }, []);
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100 p-8 font-sans">
-      <h1 className="text-xl font-semibold mb-2">CI headless render</h1>
-      <p className="text-zinc-400 text-sm">Playwright drives this page; output is captured via browser download.</p>
+    <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col items-center justify-center font-sans">
+      <div id="status" className="mb-4 text-zinc-400">Initializing...</div>
+      <canvas 
+        ref={canvasRef} 
+        className="bg-black shadow-2xl border border-zinc-800"
+        style={{ maxWidth: '80%', maxHeight: '80vh', objectFit: 'contain' }}
+      />
     </div>
   );
 }

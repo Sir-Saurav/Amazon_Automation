@@ -184,7 +184,7 @@ const drawAutoIntro = (
   drawFilmGrain(ctx, canvas, elapsed);
 };
 
-const drawRichOverlay = (
+export const drawRichOverlay = (
   ctx: CanvasRenderingContext2D, 
   canvas: HTMLCanvasElement, 
   elapsed: number, 
