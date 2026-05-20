@@ -28,9 +28,11 @@ Push this project. Use a **public** repo for unlimited Actions minutes on the fr
 
 ### 2. Add API secrets
 
-In the repo: **Settings → Secrets and variables → Actions → New repository secret**
+**Settings → Secrets and variables → Actions → Repository secrets** (not Environment / Dependabot).
 
-Copy every name from `secrets_template.txt` (Gemini, Groq, scrapers, Pexels, etc.).
+Copy every **name** exactly from `secrets_template.txt`. The first required one is `GEMINI_API_KEY`.
+
+If you get “GEMINI_API_KEY secret is missing” but you added keys, see **[docs/GITHUB-SECRETS-SETUP.md](docs/GITHUB-SECRETS-SETUP.md)** — usually a typo or wrong tab.
 
 ### 3. Set up Google Drive (required for output)
 
