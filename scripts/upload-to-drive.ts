@@ -1,9 +1,10 @@
-// Upload ci-workspace/[job]/output/ to Google Drive using a service account.
+// VERSION: 2026-05-20-V2
+// Upload ci-workspace output files to Google Drive using a service account.
 // Requires: GOOGLE_SERVICE_ACCOUNT_JSON, GOOGLE_DRIVE_FOLDER_ID
 // The Drive folder must be shared with the service account email (Editor).
 // 
 // Robustness features:
-// - Hard timeouts on all HTTP calls (30s connect, 5min per chunk)
+// - Hard timeouts on all HTTP calls
 // - Retry logic (up to 3 attempts per file)
 // - Real-time progress logging every 30 seconds
 // - Always exits cleanly — never hangs
@@ -251,6 +252,7 @@ async function uploadSingleFile(
 }
 
 async function main() {
+  console.log('UPLOAD SCRIPT STARTING (VERSION: 2026-05-20-V2)');
   const startTime = Date.now();
   const parentFolderId = process.env.GOOGLE_DRIVE_FOLDER_ID?.trim();
   if (!parentFolderId) {
