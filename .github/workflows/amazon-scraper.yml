@@ -57,7 +57,7 @@ env:
   # Use Node 24 for GitHub Actions (checkout, setup-node, etc.) — removes deprecation warning
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CI: true
-  NODE_ENV: production
+  # Do NOT set NODE_ENV=production globally — it makes npm ci skip devDependencies
   OPEN_BROWSER: false
   DOCKER: true
   PORT: 4000
@@ -120,12 +120,17 @@ jobs:
           node scripts/check-github-secrets.mjs
 
       - name: Install Node dependencies
-        # NODE_ENV=production omits devDependencies; CI needs tsx, playwright, vite plugins, muxers
-        run: npm ci --include=dev
-        env:
-          NODE_ENV: development
+        run: npm ci
 
-      - name: Install Playwright Chromium
+      - name: Install Playwright npm package (video render)
+        run: |
+          set -euo pipefail
+          # Always ensure the package exists (fixes ERR_MODULE_NOT_FOUND if lockfile was stale)
+          npm install playwright@1.60.0 --no-audit --no-fund
+          node --input-type=module -e "import('playwright').then(() => console.log('playwright npm package OK'))"
+          npm ls playwright
+
+      - name: Install Playwright Chromium browser
         run: npx playwright install chromium --with-deps
 
       - name: Parse Amazon URLs and affiliate links
@@ -137,6 +142,7 @@ jobs:
 
       - name: Run CI pipeline
         env:
+          NODE_ENV: production
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.GEMINI_KEY || secrets.GOOGLE_AI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
