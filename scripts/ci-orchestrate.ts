@@ -102,6 +102,7 @@ async function apiScrape(url: string) {
     productTitle: string;
     mainImages: { src: string; alt: string }[];
     relatedImages: { src: string; alt: string }[];
+    productVideos?: string[];
   };
 }
 
@@ -128,14 +129,40 @@ async function apiStockVideo(keyword: string): Promise<string | undefined> {
   return data.videoUrl as string | undefined;
 }
 
+async function downloadFile(url: string, dest: string): Promise<void> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Download failed: ${res.status} ${url}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  fs.writeFileSync(dest, buf);
+}
+
 async function prepareJob(product: ProductInput, index: number): Promise<string> {
   const jobId = `job-${Date.now()}-${index}`;
   const jobDir = path.join(WORKSPACE, jobId);
   fs.mkdirSync(jobDir, { recursive: true });
   fs.mkdirSync(path.join(jobDir, 'output'), { recursive: true });
+  const clipsDir = path.join(jobDir, 'clips');
+  fs.mkdirSync(clipsDir, { recursive: true });
 
   console.log(`\n[${index + 1}] Scraping ${product.amazonUrl}`);
   let scrape = await apiScrape(product.amazonUrl);
+
+  // Download product videos if found
+  const productVideoPaths: string[] = [];
+  if (scrape.productVideos?.length) {
+    console.log(`[${index + 1}] Found ${scrape.productVideos.length} product video(s). Downloading...`);
+    for (let i = 0; i < scrape.productVideos.length; i++) {
+      const vUrl = scrape.productVideos[i];
+      const vPath = path.join(clipsDir, `product_video_${i}.mp4`);
+      try {
+        await downloadFile(vUrl, vPath);
+        productVideoPaths.push(vPath);
+      } catch (e) {
+        console.warn(`[${index + 1}] Failed to download video ${vUrl}:`, e);
+      }
+    }
+    console.log(`[${index + 1}] Downloaded ${productVideoPaths.length} product video clip(s)`);
+  }
 
   const getValidImages = (s: typeof scrape) => {
     return [...(s.mainImages || []), ...(s.relatedImages || [])]
@@ -252,6 +279,7 @@ async function prepareJob(product: ProductInput, index: number): Promise<string>
     metadataText: fullText,
     productFeatures: features,
     bgVideoUrls: bgVideoUrls?.length ? bgVideoUrls : undefined,
+    productVideoPaths: productVideoPaths.length ? productVideoPaths : undefined,
     settings: {
       videoFormat: VIDEO_FORMAT,
       showSocialOverlay: SHOW_SOCIAL,
@@ -329,56 +357,90 @@ async function renderJob(jobId: string): Promise<void> {
     }
 
     const TOTAL_SLIDES = 26;
-    const durationPerSlide = audioDuration / TOTAL_SLIDES;
-    console.log(`  Dynamic Sync: Audio is ${audioDuration.toFixed(2)}s. Each of ${TOTAL_SLIDES} slides will show for ${durationPerSlide.toFixed(3)}s.`);
-
-    for (let i = 0; i < TOTAL_SLIDES; i++) {
-      process.stdout.write(`  Rendering slide ${i + 1} of ${TOTAL_SLIDES}\r`);
-      const success = await page.evaluate((idx) => (window as any).renderSlide(idx), i);
-      if (!success) throw new Error(`Failed to render slide ${i}`);
-      
-      // Give time for images to draw
-      await sleep(300); 
-      
-      const framePath = path.join(framesDir, `slide_${String(i).padStart(2, '0')}.png`);
-      await page.locator('canvas').screenshot({ path: framePath });
+    const imagesCount = manifest.images.length;
+    const durationPerImage = 2.0; // 2 seconds per image for the slideshow effect
+    
+    // We'll capture multiple screenshots per slide if needed to create the slideshow effect,
+    // but a simpler approach is to capture all product images and then use them in FFmpeg.
+    // The requirement is to cycle through images rapidly (1.5-2s) throughout the video.
+    
+    console.log(`  Capturing ${imagesCount} product images for slideshow...`);
+    for (let i = 0; i < imagesCount; i++) {
+      process.stdout.write(`  Rendering image ${i + 1} of ${imagesCount}\r`);
+      // Use slide index 0 (intro) but vary the image index
+      const success = await page.evaluate(({sIdx, iIdx}) => (window as any).renderSlide(sIdx, iIdx), {sIdx: 0, iIdx: i});
+      if (!success) throw new Error(`Failed to render image ${i}`);
+      await sleep(300);
+      const imagePath = path.join(framesDir, `image_${String(i).padStart(3, '0')}.png`);
+      await page.locator('canvas').screenshot({ path: imagePath, omitBackground: true });
     }
-    console.log(`\n  Screenshots complete.`);
+    console.log(`\n  Image capture complete.`);
 
     const videoOut = path.join(outDir, `${safeName}.mp4`);
     const txtOut = path.join(outDir, `${safeName}.txt`);
-    
-    // Save metadata txt
     fs.writeFileSync(txtOut, manifest.metadataText);
 
+    // Prepare FFmpeg assembly
     console.log(`  FFmpeg → ${videoOut}`);
-    
-    const concatPath = path.join(jobDir, 'ffmpeg_concat.txt');
-    let concatContent = '';
-    for (let i = 0; i < TOTAL_SLIDES; i++) {
-      const framePath = path.join(framesDir, `slide_${String(i).padStart(2, '0')}.png`).replace(/\\/g, '/');
-      concatContent += `file '${framePath}'\nduration ${durationPerSlide}\n`;
+
+    // Create slideshow concat file
+    const slideshowConcatPath = path.join(jobDir, 'slideshow_concat.txt');
+    let slideshowContent = '';
+    const totalImagesNeeded = Math.ceil(audioDuration / durationPerImage) + 1;
+    for (let i = 0; i < totalImagesNeeded; i++) {
+      const imgIdx = i % imagesCount;
+      const imagePath = path.join(framesDir, `image_${String(imgIdx).padStart(3, '0')}.png`).replace(/\\/g, '/');
+      slideshowContent += `file '${imagePath}'\nduration ${durationPerImage}\n`;
     }
-    // Repeat last frame without duration to satisfy ffmpeg concat demuxer end-of-file behavior
-    const lastFramePath = path.join(framesDir, `slide_${String(TOTAL_SLIDES-1).padStart(2, '0')}.png`).replace(/\\/g, '/');
-    concatContent += `file '${lastFramePath}'\n`;
-    
-    fs.writeFileSync(concatPath, concatContent);
+    // Final entry for concat
+    const lastImgPath = path.join(framesDir, `image_${(totalImagesNeeded-1) % imagesCount}.png`).replace(/\\/g, '/');
+    slideshowContent += `file '${lastImgPath}'\n`;
+    fs.writeFileSync(slideshowConcatPath, slideshowContent);
+
+    // Prepare Background Video (if any)
+    let bgInput = '';
+    let filterComplex = '';
+    const hasProductVideos = manifest.productVideoPaths && manifest.productVideoPaths.length > 0;
+
+    if (hasProductVideos) {
+      console.log(`  Using ${manifest.productVideoPaths.length} product video(s) as background.`);
+      // Concat product videos first if multiple
+      const bgConcatPath = path.join(jobDir, 'bg_concat.txt');
+      let bgContent = '';
+      for (const vPath of manifest.productVideoPaths) {
+        bgContent += `file '${vPath.replace(/\\/g, '/')}'\n`;
+      }
+      fs.writeFileSync(bgConcatPath, bgContent);
+      
+      // FFmpeg command to loop the concatenated product videos to match audio duration
+      // and overlay the slideshow frames
+      bgInput = `-f concat -safe 0 -stream_loop -1 -i "${bgConcatPath}"`;
+      filterComplex = `[0:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1[bg];[1:v]scale=1920:1080[fg];[bg][fg]overlay=0:0[v]`;
+    } else {
+      console.log(`  No product videos found. Using blurred image background fallback.`);
+      // In this case, we use the first image as a blurred background or just the slideshow
+      bgInput = `-f lavfi -i color=c=black:s=1920x1080:d=${audioDuration}`;
+      filterComplex = `[1:v]scale=1920:1080[v]`;
+    }
 
     await new Promise<void>((resolve, reject) => {
-      const ffmpeg = spawn('ffmpeg', [
+      const ffmpegArgs = [
         '-y',
-        '-f', 'concat',
-        '-safe', '0',
-        '-i', concatPath,
+        ...bgInput.split(' '),
+        '-f', 'concat', '-safe', '0', '-i', slideshowConcatPath,
         '-i', audioPath,
+        '-filter_complex', filterComplex,
+        '-map', '[v]',
+        '-map', '2:a',
         '-c:v', 'libx264',
         '-pix_fmt', 'yuv420p',
         '-c:a', 'aac',
         '-shortest',
         '-preset', 'veryfast',
         videoOut
-      ], { shell: true });
+      ];
+
+      const ffmpeg = spawn('ffmpeg', ffmpegArgs, { shell: true });
 
       let errOutput = '';
       ffmpeg.stderr.on('data', (d) => errOutput += d.toString());

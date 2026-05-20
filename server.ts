@@ -1081,7 +1081,7 @@ async function startServer() {
         }
       });
 
-      // Related products usually in carousels
+      // RELATED PRODUCTS
       $('.a-carousel img, .sp_desktop_sponsored_products img, #sims-fbt-form img, .a-carousel-card img').each((i, el) => {
         const dynamic = $(el).attr('data-a-dynamic-image');
         const src = $(el).attr('data-old-hires') || dynamic || $(el).attr('src');
@@ -1093,11 +1093,46 @@ async function startServer() {
         }
       });
 
+      // ── EXTRACT PRODUCT VIDEOS ──────────────────────────────────────────────
+      const productVideos: string[] = [];
+      console.log('Extracting product videos from Amazon page...');
+      
+      // Method 1: Look for video URLs in script tags (Amazon often embeds them in JSON)
+      $('script').each((i, el) => {
+        const content = $(el).html() || '';
+        if (content.includes('videoUrl') || content.includes('mp4')) {
+          // Look for patterns like "videoUrl":"https://...mp4"
+          const matches = content.match(/https?:\/\/[^"']+\.(?:mp4|webm|m3u8)[^"']*/g);
+          if (matches) {
+            matches.forEach(m => {
+              if (m.includes('media-amazon.com') && !productVideos.includes(m)) {
+                productVideos.push(m);
+              }
+            });
+          }
+        }
+      });
+
+      // Method 2: Look for video elements or data attributes
+      $('[data-video-url], video source, video').each((i, el) => {
+        const src = $(el).attr('data-video-url') || $(el).attr('src');
+        if (src && isVideoUrl(src) && !productVideos.includes(src)) {
+          productVideos.push(src);
+        }
+      });
+
+      console.log(`Found ${productVideos.length} potential product video(s)`);
+
       // Deduplicate
       const uniqueMain = Array.from(new Map(mainImages.map(item => [item.src, item])).values());
       const uniqueRelated = Array.from(new Map(relatedImages.map(item => [item.src, item])).values());
 
-      res.json({ productTitle: fullContext, mainImages: uniqueMain, relatedImages: uniqueRelated });
+      res.json({ 
+        productTitle: fullContext, 
+        mainImages: uniqueMain, 
+        relatedImages: uniqueRelated,
+        productVideos: productVideos.slice(0, 5) // Return top 5 videos
+      });
     } catch (error: any) {
       console.error('Scraping error:', error.message);
       res.status(500).json({ error: 'Failed to scrape the page. ' + (error.response?.data?.error || error.message) });

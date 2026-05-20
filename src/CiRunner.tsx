@@ -12,6 +12,7 @@ interface CiManifest {
   metadataText: string;
   productFeatures: string[];
   bgVideoUrls?: string[];
+  productVideoPaths?: string[];
   settings: {
     videoFormat: 'landscape' | 'portrait';
     showSocialOverlay: boolean;
@@ -54,8 +55,11 @@ export default function CiRunner() {
         if (!res.ok) throw new Error(`Manifest ${res.status}`);
         const data: CiManifest = await res.json();
 
+        // Check if we have background videos to adjust rendering
+        (window as any).__HAS_VIDEO_BG__ = !!(data.productVideoPaths && data.productVideoPaths.length > 0);
+
         // Expose render function for Playwright
-        (window as any).renderSlide = async (slideIndex: number) => {
+        (window as any).renderSlide = async (slideIndex: number, imageIndex: number = 0) => {
           if (!canvasRef.current || !data) return false;
           const canvas = canvasRef.current;
           const ctx = canvas.getContext('2d');
@@ -65,17 +69,20 @@ export default function CiRunner() {
           canvas.width = isPortrait ? 1080 : 1920;
           canvas.height = isPortrait ? 1920 : 1080;
 
-          // Clear
-          ctx.fillStyle = '#0f172a';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          // Clear with transparency if we have a background video (handled in FFmpeg)
+          // Actually, we'll draw a transparent background so FFmpeg can overlay it.
+          // If we want a solid color background as fallback, we can use it.
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-          // Draw Image
-          const imgData = data.images[slideIndex % data.images.length];
+          // Draw Image (if no background video or as part of the slideshow)
+          // In "overlay mode", we only draw the product image if we want it on top of the video.
+          // For now, let's keep the image drawing but allow transparency.
+          const currentImage = data.images[imageIndex % data.images.length];
           const img = new Image();
           img.crossOrigin = "anonymous";
-          img.src = imgData.src.startsWith('data:') 
-            ? imgData.src 
-            : `/api/proxy-image?url=${encodeURIComponent(imgData.src)}`;
+          img.src = currentImage.src.startsWith('data:') 
+            ? currentImage.src 
+            : `/api/proxy-image?url=${encodeURIComponent(currentImage.src)}`;
           
           await new Promise((resolve) => {
             img.onload = resolve;
@@ -83,18 +90,30 @@ export default function CiRunner() {
           });
 
           if (img.complete && img.width > 0) {
-            const scale = Math.max(canvas.width / img.width, canvas.height / img.height);
-            const w = img.width * scale;
-            const h = img.height * scale;
-            ctx.save();
-            ctx.filter = 'blur(20px) brightness(0.3)';
-            ctx.drawImage(img, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
-            ctx.restore();
-
-            const scaleFit = Math.min(canvas.width / img.width, canvas.height / img.height);
+            const scaleFit = Math.min(canvas.width / img.width, canvas.height / img.height) * 0.8;
             const wf = img.width * scaleFit;
             const hf = img.height * scaleFit;
+            
+            // Background blur/dim effect if NO product videos are present
+            // We'll check if the background is transparent or not.
+            // Since we're in "slideshow mode", we'll always draw the image.
+            // But if we want the blurred background, we can draw it here.
+            if (!(window as any).__HAS_VIDEO_BG__) {
+              const scaleBg = Math.max(canvas.width / img.width, canvas.height / img.height);
+              const wBg = img.width * scaleBg;
+              const hBg = img.height * scaleBg;
+              ctx.save();
+              ctx.filter = 'blur(20px) brightness(0.3)';
+              ctx.drawImage(img, (canvas.width - wBg) / 2, (canvas.height - hBg) / 2, wBg, hBg);
+              ctx.restore();
+            }
+
+            // Draw foreground image with shadow
+            ctx.save();
+            ctx.shadowBlur = 30;
+            ctx.shadowColor = 'rgba(0,0,0,0.5)';
             ctx.drawImage(img, (canvas.width - wf) / 2, (canvas.height - hf) / 2, wf, hf);
+            ctx.restore();
           }
 
           // Draw Overlay
@@ -102,13 +121,13 @@ export default function CiRunner() {
           drawRichOverlay(
             ctx,
             canvas,
-            2, // fixed elapsed time for static screenshot (shows elements fully)
+            2, // fixed elapsed time for static screenshot
             4, // timePerSlide
             data.settings.videoFormat,
             data.productFeatures,
             (window as any).__QR_IMAGE__ || null,
             data.settings.showSocialOverlay,
-            300, // total duration (arbitrary for static)
+            300, // total duration
             data.settings.channelName,
             theme,
             data.settings.ctaVariant,
