@@ -54,7 +54,7 @@ export default function App() {
   }, []);
 
   const [showSettings, setShowSettings] = useState(false);
-  const [aiProvider, setAiProvider] = useState<AIProvider>(() => (localStorage.getItem('aiProvider') as AIProvider) || 'gemini-2.0-flash');
+  const [aiProvider, setAiProvider] = useState<AIProvider>(() => (localStorage.getItem('aiProvider') as AIProvider) || 'groq');
   const [scraperProvider, setScraperProvider] = useState<'scrapingbee' | 'scrapfly' | 'crawbase'>(() => (localStorage.getItem('scraperProvider') as 'scrapingbee' | 'scrapfly' | 'crawbase') || 'scrapingbee');
   // Custom API key is stored per-provider so switching providers never leaks an old key
   const [customScrapeKey, setCustomScrapeKey] = useState(() => localStorage.getItem(`customKey_${localStorage.getItem('scraperProvider') || 'scrapingbee'}`) || '');
@@ -867,16 +867,17 @@ export default function App() {
                       onChange={(e) => setAiProvider(e.target.value as AIProvider)}
                       className="w-full px-4 py-2 bg-zinc-50 border border-zinc-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all"
                     >
-                      <option value="gemini-2.0-flash">Gemini 2.0 Flash (Fastest)</option>
-                      <option value="gemini-1.5-flash">Gemini 1.5 Flash (Legacy)</option>
-                      <option value="gemini-1.5-pro">Gemini 1.5 Pro (Powerful)</option>
-                      <option value="groq">Llama 3.1 8B (via Groq)</option>
-                      <option value="deepseek">DeepSeek-V3 (via DeepSeek)</option>
-                      <option value="sambanova">Llama 3.3 70B (via SambaNova)</option>
-                      <option value="cerebras">Llama 3.1 8B (via Cerebras)</option>
+                      <option value="groq">Groq Llama 3.3 70B (primary — recommended)</option>
+                      <option value="gemini-2.0-flash">Gemini 2.0 Flash (fallback #2)</option>
+                      <option value="cloudflare">Cloudflare Workers AI (fallback #3)</option>
+                      <option value="gemini-1.5-flash">Gemini 1.5 Flash</option>
+                      <option value="gemini-1.5-pro">Gemini 1.5 Pro</option>
+                      <option value="deepseek">DeepSeek (optional)</option>
+                      <option value="sambanova">SambaNova (optional)</option>
+                      <option value="cerebras">Cerebras (optional)</option>
                     </select>
                     <p className="text-xs text-zinc-500 mt-2 mb-4">
-                      <strong>Note:</strong> This securely selects the logic engine used to brainstorm and compose your video scripts and SEO metadata!
+                      <strong>Auto-failover:</strong> Groq → Gemini → Cloudflare. If one fails, the next is tried automatically.
                     </p>
                   </div>
                   <div>
@@ -1041,14 +1042,15 @@ export default function App() {
                       }}
                       className="w-full px-4 py-3 bg-zinc-50 border border-zinc-200 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 outline-none transition-all"
                     >
-                      <option value="gemini-2.0-flash">Gemini 2.0 Flash (via Google)</option>
-                      <option value="gemini-1.5-flash">Gemini 1.5 Flash (via Google)</option>
-                      <option value="gemini-1.5-pro">Gemini 1.5 Pro (via Google)</option>
-                      <option value="groq">Llama 3.1 8B (via Groq)</option>
-                      <option value="deepseek">DeepSeek-V3 (via DeepSeek)</option>
-                      <option value="sambanova">Llama 3.3 70B (via SambaNova)</option>
-                      <option value="cerebras">Llama 3.1 8B (via Cerebras)</option>
+                      <option value="groq">Groq Llama 3.3 70B (primary)</option>
+                      <option value="gemini-2.0-flash">Gemini 2.0 Flash (fallback #2)</option>
+                      <option value="cloudflare">Cloudflare Workers AI (fallback #3)</option>
+                      <option value="gemini-1.5-flash">Gemini 1.5 Flash</option>
+                      <option value="gemini-1.5-pro">Gemini 1.5 Pro</option>
+                      <option value="deepseek">DeepSeek (optional)</option>
+                      <option value="sambanova">SambaNova (optional)</option>
                     </select>
+                    <p className="text-xs text-zinc-500">Auto-failover: Groq → Gemini → Cloudflare if one fails.</p>
                   </div>
 
                   <div className="flex flex-col gap-2 w-full">

@@ -32,22 +32,26 @@ Direct link (replace `YOUR_USER` and `YOUR_REPO`):
 ## Required secret names (copy exactly)
 
 ```
+GROQ_API_KEY
 GEMINI_API_KEY
-SCRAPINGBEE_API_KEY
 GOOGLE_SERVICE_ACCOUNT_JSON
 GOOGLE_DRIVE_FOLDER_ID
 ```
 
-Recommended (fallback AI + stock video):
+Cloudflare (fallback #3 — both required for Cloudflare to work):
 
 ```
-GROQ_API_KEY
+CLOUDFLARE_API_KEY
+CLOUDFLARE_ACCOUNT_ID
+```
+
+Optional (scraping, stock video, extra AI):
+
+```
+SCRAPINGBEE_API_KEY
+PEXELS_API_KEY
 DEEPSEEK_API_KEY
 SAMBANOVA_API_KEY
-CEREBRAS_API_KEY
-SCRAPFLY_API_KEY
-CRAWBASE_API_KEY
-PEXELS_API_KEY
 ```
 
 ## Verify without exposing keys

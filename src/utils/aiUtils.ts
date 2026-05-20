@@ -1,6 +1,14 @@
 import type { ScriptAngle, TitleFormula, VoicePersona } from './contentDNA';
 
-export type AIProvider = 'gemini-2.0-flash' | 'gemini-1.5-flash' | 'gemini-1.5-pro' | 'groq' | 'deepseek' | 'sambanova' | 'cerebras';
+export type AIProvider =
+  | 'groq'
+  | 'gemini-2.0-flash'
+  | 'cloudflare'
+  | 'gemini-1.5-flash'
+  | 'gemini-1.5-pro'
+  | 'deepseek'
+  | 'sambanova'
+  | 'cerebras';
 
 function getApiBase(): string {
   if (typeof process !== 'undefined' && process.env?.CI_API_BASE) {

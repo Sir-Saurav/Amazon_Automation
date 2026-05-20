@@ -41,17 +41,17 @@ on:
         required: false
         type: string
       ai_provider:
-        description: Preferred AI provider
+        description: 'AI start provider (auto-failover: Groq → Gemini → Cloudflare)'
         required: false
-        default: gemini-2.0-flash
+        default: groq
         type: choice
         options:
-          - gemini-2.0-flash
-          - gemini-1.5-flash
           - groq
+          - gemini-2.0-flash
+          - cloudflare
+          - gemini-1.5-flash
           - deepseek
           - sambanova
-          - cerebras
 
 env:
   # Use Node 24 for GitHub Actions (checkout, setup-node, etc.) — removes deprecation warning
@@ -101,9 +101,11 @@ jobs:
           GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
           GOOGLE_AI_API_KEY: ${{ secrets.GOOGLE_AI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_API_KEY }}
+          CLOUDAFRE_API_KEY: ${{ secrets.CLOUDAFRE_API_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           SAMBANOVA_API_KEY: ${{ secrets.SAMBANOVA_API_KEY }}
-          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
           SCRAPINGBEE_API_KEY: ${{ secrets.SCRAPINGBEE_API_KEY }}
           SCRAPFLY_API_KEY: ${{ secrets.SCRAPFLY_API_KEY }}
           CRAWBASE_API_KEY: ${{ secrets.CRAWBASE_API_KEY }}
@@ -145,9 +147,11 @@ jobs:
           NODE_ENV: production
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.GEMINI_KEY || secrets.GOOGLE_AI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_API_KEY }}
+          CLOUDAFRE_API_KEY: ${{ secrets.CLOUDAFRE_API_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           SAMBANOVA_API_KEY: ${{ secrets.SAMBANOVA_API_KEY }}
-          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
           SCRAPINGBEE_API_KEY: ${{ secrets.SCRAPINGBEE_API_KEY }}
           SCRAPFLY_API_KEY: ${{ secrets.SCRAPFLY_API_KEY }}
           CRAWBASE_API_KEY: ${{ secrets.CRAWBASE_API_KEY }}

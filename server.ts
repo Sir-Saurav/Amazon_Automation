@@ -427,6 +427,143 @@ function isProviderAvailable(name: string): boolean {
   return elapsed > 15_000;
 }
 
+// ── AI providers: Groq → Gemini → Cloudflare, then optional fallbacks ─────────
+type AiProviderConfig = {
+  name: string;
+  url: string;
+  key: string;
+  model: string;
+  maxTokens: number;
+};
+
+/** Failover order when a provider errors (matches user preference). */
+const AI_PROVIDER_PRIORITY = [
+  'groq',
+  'gemini-2.0-flash',
+  'cloudflare',
+  'gemini-1.5-flash',
+  'deepseek',
+  'sambanova',
+  'cerebras',
+  'gemini-1.5-pro',
+  'gemini-2.0-flash-lite',
+] as const;
+
+function getCloudflareApiKey(): string {
+  return (
+    process.env.CLOUDFLARE_API_KEY ||
+    process.env.CLOUDAFRE_API_KEY ||
+    process.env.CLOUDAFLARE_API_KEY ||
+    ''
+  );
+}
+
+function buildAiProviders(): AiProviderConfig[] {
+  const geminiUrl = 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
+  const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID || '';
+  const cfKey = getCloudflareApiKey();
+  const cfModel =
+    process.env.CLOUDFLARE_AI_MODEL || '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+
+  const list: AiProviderConfig[] = [
+    {
+      name: 'groq',
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      key: process.env.GROQ_API_KEY || '',
+      model: 'llama-3.3-70b-versatile',
+      maxTokens: 2048,
+    },
+    {
+      name: 'gemini-2.0-flash',
+      url: geminiUrl,
+      key: process.env.GEMINI_API_KEY || '',
+      model: 'gemini-2.0-flash',
+      maxTokens: 8192,
+    },
+    {
+      name: 'gemini-2.0-flash-lite',
+      url: geminiUrl,
+      key: process.env.GEMINI_API_KEY || '',
+      model: 'gemini-2.0-flash-lite',
+      maxTokens: 8192,
+    },
+    {
+      name: 'gemini-1.5-flash',
+      url: geminiUrl,
+      key: process.env.GEMINI_API_KEY || '',
+      model: 'gemini-1.5-flash-latest',
+      maxTokens: 8192,
+    },
+    {
+      name: 'gemini-1.5-pro',
+      url: geminiUrl,
+      key: process.env.GEMINI_API_KEY || '',
+      model: 'gemini-1.5-pro-latest',
+      maxTokens: 8192,
+    },
+    {
+      name: 'deepseek',
+      url: 'https://api.deepseek.com/chat/completions',
+      key: process.env.DEEPSEEK_API_KEY || '',
+      model: 'deepseek-chat',
+      maxTokens: 8192,
+    },
+    {
+      name: 'sambanova',
+      url: 'https://api.sambanova.ai/v1/chat/completions',
+      key: process.env.SAMBANOVA_API_KEY || '',
+      model: 'Meta-Llama-3.3-70B-Instruct',
+      maxTokens: 8192,
+    },
+    {
+      name: 'cerebras',
+      url: 'https://api.cerebras.ai/v1/chat/completions',
+      key: process.env.CEREBRAS_API_KEY || '',
+      model: 'llama3.1-8b',
+      maxTokens: 8192,
+    },
+  ];
+
+  if (cfAccountId && cfKey) {
+    list.splice(2, 0, {
+      name: 'cloudflare',
+      url: `https://api.cloudflare.com/client/v4/accounts/${cfAccountId}/ai/v1/chat/completions`,
+      key: cfKey,
+      model: cfModel,
+      maxTokens: 8192,
+    });
+  } else if (cfKey && !cfAccountId) {
+    console.warn(
+      'AI: CLOUDFLARE_API_KEY is set but CLOUDFLARE_ACCOUNT_ID is missing — Cloudflare Workers AI disabled.',
+    );
+  }
+
+  return list.filter((p) => p.key && p.key !== 'YOUR_API_KEY' && !p.key.includes('YOUR_'));
+}
+
+function orderAiProviders(
+  requested: string | undefined,
+  providers: AiProviderConfig[],
+): AiProviderConfig[] {
+  const ordered: AiProviderConfig[] = [];
+
+  if (requested) {
+    const match = providers.find((p) => p.name === requested || p.model === requested);
+    if (match) ordered.push(match);
+  }
+
+  for (const name of AI_PROVIDER_PRIORITY) {
+    const p = providers.find((x) => x.name === name);
+    if (p && !ordered.some((o) => o.name === p.name)) ordered.push(p);
+  }
+
+  for (const p of providers) {
+    if (!ordered.some((o) => o.name === p.name)) ordered.push(p);
+  }
+
+  return ordered;
+}
+
 const CI_WORKSPACE = path.join(process.cwd(), 'ci-workspace');
 
 async function startServer() {
@@ -975,37 +1112,17 @@ async function startServer() {
       return res.status(400).json({ error: 'Prompt is required' });
     }
 
-    type ProviderConfig = { name: string; url: string; key: string; model: string };
-    const geminiUrl = 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions';
-    
-    // Corrected Gemini model identifiers for the v1beta endpoint to avoid 404s
-    const providers: ProviderConfig[] = [
-      { name: 'gemini-2.0-flash', url: geminiUrl, key: process.env.GEMINI_API_KEY || '', model: 'gemini-2.0-flash' },
-      { name: 'gemini-2.0-flash-lite', url: geminiUrl, key: process.env.GEMINI_API_KEY || '', model: 'gemini-2.0-flash-lite' },
-      { name: 'gemini-1.5-flash', url: geminiUrl, key: process.env.GEMINI_API_KEY || '', model: 'gemini-1.5-flash-latest' },
-      { name: 'gemini-1.5-pro',   url: geminiUrl, key: process.env.GEMINI_API_KEY || '', model: 'gemini-1.5-pro-latest' },
-      { name: 'groq',             url: 'https://api.groq.com/openai/v1/chat/completions', key: process.env.GROQ_API_KEY || '', model: 'llama-3.3-70b-versatile' },
-      { name: 'deepseek',         url: 'https://api.deepseek.com/chat/completions', key: process.env.DEEPSEEK_API_KEY || '', model: 'deepseek-chat' },
-      { name: 'sambanova',        url: 'https://api.sambanova.ai/v1/chat/completions', key: process.env.SAMBANOVA_API_KEY || '', model: 'Meta-Llama-3.3-70B-Instruct' },
-      { name: 'cerebras',         url: 'https://api.cerebras.ai/v1/chat/completions', key: process.env.CEREBRAS_API_KEY || '', model: 'llama3.1-8b' },
-    ].filter(p => p.key && p.key !== 'YOUR_API_KEY');
-
-    // Priority queue: Requested first, then flash models (cheapest/fastest), then pro
-    let ordered: ProviderConfig[] = [];
-    
-    const requested = providers.find(p => p.name === provider || p.model === provider);
-    if (requested) ordered.push(requested);
-    
-    // Add others, avoiding duplicates
-    providers.forEach(p => {
-      if (!ordered.find(o => o.name === p.name)) {
-        ordered.push(p);
-      }
-    });
+    const providers = buildAiProviders();
+    const ordered = orderAiProviders(provider, providers);
 
     if (ordered.length === 0) {
-      return res.status(500).json({ error: 'No AI provider API keys are configured on the server.' });
+      return res.status(500).json({
+        error:
+          'No AI provider API keys configured. Set GROQ_API_KEY, GEMINI_API_KEY, and/or CLOUDFLARE_API_KEY + CLOUDFLARE_ACCOUNT_ID.',
+      });
     }
+
+    console.log(`AI failover chain: ${ordered.map((p) => p.name).join(' → ')}`);
 
     let errors: string[] = [];
     for (const p of ordered) {
@@ -1017,15 +1134,11 @@ async function startServer() {
       }
       try {
         console.log(`AI Attempt with ${p.name} (${p.model})...`);
-        // Use 8192 tokens so titles and descriptions are never truncated mid-sentence.
-        // Groq free-tier is capped at 6K TPM, so we cap max_tokens there to avoid 413.
-        // Most other free-tier providers support up to 8192; they silently clamp if lower.
-        const maxToks = p.name === 'groq' ? 2048 : 8192;
         const apiRes = await axios.post(p.url, {
           model: p.model,
           messages: [{ role: 'user', content: prompt }],
           temperature: 0.7,
-          max_tokens: maxToks
+          max_tokens: p.maxTokens,
         }, {
           headers: {
             'Authorization': `Bearer ${p.key}`,

@@ -27,7 +27,7 @@ const MAX_PRODUCTS = Number(process.env.CI_MAX_PRODUCTS || 6);
 const RENDER_TIMEOUT_MS = Number(process.env.CI_RENDER_TIMEOUT_MS || 45 * 60 * 1000);
 const ITEM_PREP_TIMEOUT_MS = Number(process.env.CI_ITEM_PREP_TIMEOUT_MS || 12 * 60 * 1000);
 
-const AI_PROVIDER = (process.env.CI_AI_PROVIDER || 'gemini-2.0-flash') as AIProvider;
+const AI_PROVIDER = (process.env.CI_AI_PROVIDER || 'groq') as AIProvider;
 const SCRAPER_PROVIDER = process.env.CI_SCRAPER_PROVIDER || 'scrapingbee';
 const CONTENT_TYPE = (process.env.CI_CONTENT_TYPE || 'long') as 'standard' | 'short' | 'long';
 const VIDEO_FORMAT = (process.env.CI_VIDEO_FORMAT || 'landscape') as 'landscape' | 'portrait';
