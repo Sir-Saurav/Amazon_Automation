@@ -250,6 +250,12 @@ async function convertToStereoMp3(monoBuffer: Buffer): Promise<Buffer> {
 // almost always succeeds well within this window on a normal connection.
 const EDGE_TTS_PROCESS_TIMEOUT_MS = 25_000; // 25 seconds per voice attempt
 
+/** Ubuntu CI runners only provide `python3`; Windows uses `python`. */
+function getPythonCommand(): string {
+  if (process.env.PYTHON) return process.env.PYTHON;
+  return process.platform === 'win32' ? 'python' : 'python3';
+}
+
 async function _edgeTTSRequest(text: string, voice: string): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     // Use Python edge-tts CLI — far more reliable than msedge-tts Node package.
@@ -265,7 +271,7 @@ async function _edgeTTSRequest(text: string, voice: string): Promise<Buffer> {
 
     // Do NOT pass { timeout } — it is ignored by Node.js on Windows.
     // Instead we set up a manual kill timer below.
-    const proc = spawn('python', args);
+    const proc = spawn(getPythonCommand(), args);
     const stderr: string[] = [];
     let settled = false;
 
@@ -316,7 +322,7 @@ async function _edgeTTSRequest(text: string, voice: string): Promise<Buffer> {
       if (settled) return;
       settled = true;
       fs.unlink(tmpFile, () => {});
-      reject(new Error(`Edge TTS: failed to spawn python — ${err.message}`));
+      reject(new Error(`Edge TTS: failed to spawn ${getPythonCommand()} — ${err.message}`));
     });
   });
 }

@@ -6,11 +6,17 @@ name: Amazon Video Creator
 on:
   workflow_dispatch:
     inputs:
-      products:
+      amazon_urls:
         description: |
-          One product per line: amazon_url|affiliate_link
-          Example: https://www.amazon.com/dp/B0XXXX|https://amzn.to/xxx
-          Max 6 lines.
+          Amazon product page URL(s) — one per line (max 6).
+          Example: https://www.amazon.com/dp/B0XXXXXXXX
+        required: true
+        type: string
+      affiliate_links:
+        description: |
+          YOUR affiliate / amzn.to link(s) — one per line, same order as Amazon URLs (max 6).
+          Required for QR code on the video, description, and SEO file.
+          Example: https://amzn.to/xxxxxxx
         required: true
         type: string
       content_type:
@@ -48,11 +54,14 @@ on:
           - cerebras
 
 env:
+  # Use Node 24 for GitHub Actions (checkout, setup-node, etc.) — removes deprecation warning
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CI: true
   NODE_ENV: production
   OPEN_BROWSER: false
   DOCKER: true
   PORT: 4000
+  PYTHON: python3
   CI_API_BASE: http://127.0.0.1:4000
   CI_MAX_PRODUCTS: 6
   CI_RENDER_TIMEOUT_MS: 2700000
@@ -84,7 +93,32 @@ jobs:
           sudo apt-get install -y ffmpeg
 
       - name: Install Edge TTS
-        run: pip install edge-tts
+        run: python3 -m pip install --upgrade pip edge-tts
+
+      - name: Preflight (catch setup issues early)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
+        run: |
+          set -euo pipefail
+          echo "Node: $(node -v)"
+          echo "Python: $(python3 --version)"
+          python3 -m edge_tts --version 2>/dev/null || python3 -c "import edge_tts; print('edge_tts import OK')"
+          ffmpeg -version | head -n 1
+          if [ -z "${GEMINI_API_KEY:-}" ]; then
+            echo "::error::GEMINI_API_KEY secret is missing. Add it under Settings → Secrets → Actions."
+            exit 1
+          fi
+          if [ -z "${GOOGLE_SERVICE_ACCOUNT_JSON:-}" ]; then
+            echo "::error::GOOGLE_SERVICE_ACCOUNT_JSON secret is missing. See docs/GOOGLE-DRIVE-SETUP.md"
+            exit 1
+          fi
+          if [ -z "${GOOGLE_DRIVE_FOLDER_ID:-}" ]; then
+            echo "::error::GOOGLE_DRIVE_FOLDER_ID secret is missing. See docs/GOOGLE-DRIVE-SETUP.md"
+            exit 1
+          fi
+          echo "Preflight OK"
 
       - name: Install Node dependencies
         run: npm ci
@@ -92,26 +126,12 @@ jobs:
       - name: Install Playwright Chromium
         run: npx playwright install chromium --with-deps
 
-      - name: Parse products input
+      - name: Parse Amazon URLs and affiliate links
         id: parse
-        run: |
-          node <<'SCRIPT'
-          const raw = process.env.PRODUCTS_RAW || '';
-          const lines = raw.split(/\r?\n/).map(l => l.trim()).filter(Boolean).slice(0, 6);
-          const products = lines.map((line, i) => {
-            const parts = line.split('|').map(s => s.trim());
-            if (parts.length < 2 || !parts[0].startsWith('http')) {
-              throw new Error(`Line ${i + 1}: use format amazon_url|affiliate_link`);
-            }
-            return { amazonUrl: parts[0], affiliateLink: parts[1] };
-          });
-          if (products.length === 0) throw new Error('No products provided');
-          const fs = require('fs');
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, `count=${products.length}\n`);
-          fs.writeFileSync('ci-products.json', JSON.stringify(products));
-          SCRIPT
+        run: node scripts/parse-workflow-products.mjs
         env:
-          PRODUCTS_RAW: ${{ github.event.inputs.products }}
+          AMAZON_URLS: ${{ github.event.inputs.amazon_urls }}
+          AFFILIATE_LINKS: ${{ github.event.inputs.affiliate_links }}
 
       - name: Run CI pipeline
         env:
@@ -133,7 +153,9 @@ jobs:
           CI_SHOW_QR_CODE: 'true'
           CI_SHOW_SOCIAL_OVERLAY: 'true'
         run: |
+          set -euo pipefail
           export CI_PRODUCTS_JSON="$(cat ci-products.json)"
+          echo "Products JSON length: ${#CI_PRODUCTS_JSON}"
           npm run ci:run
 
       - name: Upload videos and SEO files to Google Drive
@@ -142,7 +164,9 @@ jobs:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
           GITHUB_RUN_ID: ${{ github.run_id }}
-        run: npm run ci:upload
+        run: |
+          set -euo pipefail
+          npm run ci:upload
 
       - name: Upload Drive summary (links only, small)
         if: success()

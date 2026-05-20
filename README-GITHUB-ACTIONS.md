@@ -51,11 +51,19 @@ Follow **[docs/GOOGLE-DRIVE-SETUP.md](docs/GOOGLE-DRIVE-SETUP.md)**:
 ## Trigger a run
 
 1. Open **Actions → Amazon Video Creator → Run workflow**.
-2. **products** — one line per product (max 6):
+2. Fill in **two fields** (same as the local app — one row per product):
 
+   **amazon_urls** (one per line):
    ```
-   https://www.amazon.com/dp/B0XXXXXXXX|https://amzn.to/your-affiliate-link
+   https://www.amazon.com/dp/B0XXXXXXXX
    ```
+
+   **affiliate_links** (one per line, same order — used for QR code + description):
+   ```
+   https://amzn.to/your-affiliate-link
+   ```
+
+   For 6 products, add 6 Amazon URLs and 6 matching affiliate links.
 
 3. Choose **content_type** `long` for ~6–7 minute videos.
 4. When the run finishes, open the **Summary** tab for a link to the Drive batch folder.
@@ -103,12 +111,28 @@ npm run ci:upload
 
 ## Troubleshooting
 
+### “Node.js 20 actions are deprecated” (warning only)
+
+That annotation is a **warning** about GitHub’s bundled action runtime, not the cause of `exit code 1`. The workflow sets `FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true` to address it.
+
+**To find the real error:** open the failed run → expand these steps in order:
+
+1. **Preflight** — missing secrets or Python/edge-tts
+2. **Parse Amazon URLs and affiliate links** — missing affiliate line or count mismatch
+3. **Run CI pipeline** — scrape, TTS, or render failure (scroll to the last red lines)
+4. **Upload videos… to Google Drive** — Drive permissions or JSON secret
+
+### Common failures
+
 | Issue | Fix |
 |-------|-----|
-| Drive `403` / folder not found | Share parent folder with service account **Editor**; verify folder ID. |
-| TTS fails | Workflow installs `edge-tts`; check Actions log. |
-| Render timeout | Increase `CI_RENDER_TIMEOUT_MS` in workflow (default 45 min/video). |
-| Scrape empty | Retry; ScrapingBee may rate-limit. |
+| `GEMINI_API_KEY secret is missing` | Add all secrets from `secrets_template.txt` |
+| `Edge TTS: failed to spawn python` | Fixed in latest code (`python3` on Linux); pull and re-run |
+| Affiliate link count mismatch | Same number of lines in **amazon_urls** and **affiliate_links** |
+| `Affiliate link(s) are required` | Fill **affiliate_links** — needed for QR code and commissions |
+| Drive `403` / folder not found | Share parent folder with service account **Editor**; verify folder ID |
+| Render timeout | Increase `CI_RENDER_TIMEOUT_MS` in workflow (default 45 min/video) |
+| Scrape empty | Retry; ScrapingBee may rate-limit |
 
 ## Files
 

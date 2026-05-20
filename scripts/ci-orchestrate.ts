@@ -78,6 +78,7 @@ function startServer(): ChildProcess {
     OPEN_BROWSER: 'false',
     NODE_ENV: 'production',
     DOCKER: 'true',
+    PYTHON: process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
     PORT: String(process.env.PORT || 4000),
   };
   return spawn('npx', ['tsx', 'server.ts'], {
