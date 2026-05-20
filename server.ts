@@ -1097,31 +1097,55 @@ async function startServer() {
       const productVideos: string[] = [];
       console.log('Extracting product videos from Amazon page...');
       
-      // Method 1: Look for video URLs in script tags (Amazon often embeds them in JSON)
+      // Method 1: Look for video URLs in script tags
       $('script').each((i, el) => {
         const content = $(el).html() || '';
         if (content.includes('videoUrl') || content.includes('mp4')) {
-          // Look for patterns like "videoUrl":"https://...mp4"
-          const matches = content.match(/https?:\/\/[^"']+\.(?:mp4|webm|m3u8)[^"']*/g);
-          if (matches) {
-            matches.forEach(m => {
-              if (m.includes('media-amazon.com') && !productVideos.includes(m)) {
-                productVideos.push(m);
+          // Priority 1: Direct MP4 links
+          const mp4Matches = content.match(/https?:\/\/[^"']+\.mp4[^"']*/g);
+          if (mp4Matches) {
+            mp4Matches.forEach(m => {
+              const clean = m.split(/[?#]/)[0]; // strip params
+              if (clean.includes('media-amazon.com') && !productVideos.includes(clean)) {
+                productVideos.push(clean);
               }
             });
+          }
+          
+          // Priority 2: Other video formats if no MP4 found yet
+          if (productVideos.length < 3) {
+            const otherMatches = content.match(/https?:\/\/[^"']+\.(?:webm|m3u8)[^"']*/g);
+            if (otherMatches) {
+              otherMatches.forEach(m => {
+                const clean = m.split(/[?#]/)[0];
+                if (clean.includes('media-amazon.com') && !productVideos.includes(clean)) {
+                  productVideos.push(clean);
+                }
+              });
+            }
           }
         }
       });
 
-      // Method 2: Look for video elements or data attributes
+      // Method 2: Look for video elements
       $('[data-video-url], video source, video').each((i, el) => {
         const src = $(el).attr('data-video-url') || $(el).attr('src');
-        if (src && isVideoUrl(src) && !productVideos.includes(src)) {
-          productVideos.push(src);
+        if (src && isVideoUrl(src)) {
+          const clean = src.split(/[?#]/)[0];
+          if (!productVideos.includes(clean)) {
+            productVideos.push(clean);
+          }
         }
       });
 
-      console.log(`Found ${productVideos.length} potential product video(s)`);
+      // Final sort: Prioritize MP4
+      const sortedVideos = productVideos.sort((a, b) => {
+        if (a.endsWith('.mp4') && !b.endsWith('.mp4')) return -1;
+        if (!a.endsWith('.mp4') && b.endsWith('.mp4')) return 1;
+        return 0;
+      });
+
+      console.log(`Found ${sortedVideos.length} potential product video(s)`);
 
       // Deduplicate
       const uniqueMain = Array.from(new Map(mainImages.map(item => [item.src, item])).values());
@@ -1131,7 +1155,7 @@ async function startServer() {
         productTitle: fullContext, 
         mainImages: uniqueMain, 
         relatedImages: uniqueRelated,
-        productVideos: productVideos.slice(0, 5) // Return top 5 videos
+        productVideos: sortedVideos.slice(0, 5) // Return top 5 videos
       });
     } catch (error: any) {
       console.error('Scraping error:', error.message);

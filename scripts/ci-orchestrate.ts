@@ -133,7 +133,17 @@ async function downloadFile(url: string, dest: string): Promise<void> {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`Download failed: ${res.status} ${url}`);
   const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 1000) throw new Error(`File too small (${buf.length} bytes): ${url}`);
   fs.writeFileSync(dest, buf);
+}
+
+async function validateVideo(vPath: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    // Check if file is a valid video and has a moov atom (for mp4)
+    const proc = spawn('ffprobe', ['-v', 'error', '-show_format', '-show_streams', vPath], { shell: false });
+    proc.on('close', (code) => resolve(code === 0));
+    proc.on('error', () => resolve(false));
+  });
 }
 
 async function prepareJob(product: ProductInput, index: number): Promise<string> {
@@ -156,12 +166,18 @@ async function prepareJob(product: ProductInput, index: number): Promise<string>
       const vPath = path.join(clipsDir, `product_video_${i}.mp4`);
       try {
         await downloadFile(vUrl, vPath);
-        productVideoPaths.push(vPath);
+        const isValid = await validateVideo(vPath);
+        if (isValid) {
+          productVideoPaths.push(vPath);
+        } else {
+          console.warn(`[${index + 1}] Video ${vUrl} is invalid or corrupted (moov atom missing). Skipping.`);
+          fs.unlinkSync(vPath); // remove bad file
+        }
       } catch (e) {
         console.warn(`[${index + 1}] Failed to download video ${vUrl}:`, e);
       }
     }
-    console.log(`[${index + 1}] Downloaded ${productVideoPaths.length} product video clip(s)`);
+    console.log(`[${index + 1}] Downloaded and validated ${productVideoPaths.length} product video clip(s)`);
   }
 
   const getValidImages = (s: typeof scrape) => {
@@ -407,15 +423,25 @@ async function renderJob(jobId: string): Promise<void> {
       // Concat product videos first if multiple
       const bgConcatPath = path.join(jobDir, 'bg_concat.txt');
       let bgContent = '';
+      let validBgCount = 0;
       for (const vPath of manifest.productVideoPaths) {
-        bgContent += `file '${vPath.replace(/\\/g, '/')}'\n`;
+        if (fs.existsSync(vPath) && fs.statSync(vPath).size > 1000) {
+          bgContent += `file '${vPath.replace(/\\/g, '/')}'\n`;
+          validBgCount++;
+        }
       }
-      fs.writeFileSync(bgConcatPath, bgContent);
       
-      // FFmpeg command to loop the concatenated product videos to match audio duration
-      // and overlay the slideshow frames
-      bgArgs = ['-f', 'concat', '-safe', '0', '-stream_loop', '-1', '-i', bgConcatPath];
-      filterComplex = '[0:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1[bg];[1:v]scale=1920:1080[fg];[bg][fg]overlay=0:0[v]';
+      if (validBgCount > 0) {
+        fs.writeFileSync(bgConcatPath, bgContent);
+        // FFmpeg command to loop the concatenated product videos to match audio duration
+        // and overlay the slideshow frames
+        bgArgs = ['-f', 'concat', '-safe', '0', '-stream_loop', '-1', '-i', bgConcatPath];
+        filterComplex = '[0:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1[bg];[1:v]scale=1920:1080[fg];[bg][fg]overlay=0:0[v]';
+      } else {
+        console.warn('  All product videos were invalid. Falling back to blurred background.');
+        bgArgs = ['-f', 'lavfi', '-i', `color=c=black:s=1920x1080:d=${audioDuration}`];
+        filterComplex = '[1:v]scale=1920:1080[v]';
+      }
     } else {
       console.log(`  No product videos found. Using blurred image background fallback.`);
       // In this case, we use the first image as a blurred background or just the slideshow
