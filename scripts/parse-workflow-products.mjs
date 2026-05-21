@@ -1,61 +1,34 @@
 /**
  * Merges GitHub Actions workflow inputs into ci-products.json
- * Supports:
- *   - amazon_urls + affiliate_links (one per line, recommended)
- *   - legacy: products field with amazon_url|affiliate_link per line
+ * Supports 6 separate amazon_link/affiliate_link pairs.
  */
 import fs from 'fs';
 
-function lines(raw) {
-  return (raw || '')
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .slice(0, 6);
-}
+const products = [];
 
-const amazonUrls = lines(process.env.AMAZON_URLS);
-const affiliateLinks = lines(process.env.AFFILIATE_LINKS);
-const legacyProducts = lines(process.env.PRODUCTS_LEGACY);
+for (let i = 1; i <= 6; i++) {
+  const amazonUrl = process.env[`AMAZON_LINK_${i}`]?.trim();
+  const affiliateLink = process.env[`AFFILIATE_LINK_${i}`]?.trim();
 
-let products = [];
-
-if (amazonUrls.length > 0 && affiliateLinks.length > 0) {
-  if (amazonUrls.length !== affiliateLinks.length) {
-    throw new Error(
-      `Line count mismatch: ${amazonUrls.length} Amazon URL(s) but ${affiliateLinks.length} affiliate link(s). ` +
-        'Add one affiliate link per product, on the same line number as each Amazon URL.',
-    );
-  }
-  products = amazonUrls.map((amazonUrl, i) => {
-    const affiliateLink = affiliateLinks[i];
+  if (amazonUrl && affiliateLink) {
     if (!amazonUrl.startsWith('http')) {
-      throw new Error(`Amazon URL line ${i + 1} must start with http(s)://`);
+      throw new Error(`Product ${i}: Amazon URL must start with http(s)://`);
     }
     if (!affiliateLink.startsWith('http')) {
-      throw new Error(`Affiliate link line ${i + 1} must start with http(s):// — required for QR code and earnings.`);
+      throw new Error(`Product ${i}: Affiliate link must start with http(s)://`);
     }
-    return { amazonUrl, affiliateLink };
-  });
-} else if (legacyProducts.length > 0) {
-  products = legacyProducts.map((line, i) => {
-    const parts = line.split('|').map((s) => s.trim());
-    if (parts.length < 2 || !parts[0].startsWith('http') || !parts[1].startsWith('http')) {
-      throw new Error(`Line ${i + 1}: use amazon_url|affiliate_link or use separate amazon_urls + affiliate_links fields.`);
+    products.push({ amazonUrl, affiliateLink });
+  } else if (amazonUrl || affiliateLink) {
+    // One is present, the other is not
+    if (i === 1 && !amazonUrl) {
+      throw new Error('At least Product 1 Amazon Link is required.');
     }
-    return { amazonUrl: parts[0], affiliateLink: parts[1] };
-  });
-} else if (amazonUrls.length > 0 && affiliateLinks.length === 0) {
-  throw new Error(
-    'Affiliate link(s) are required. Fill in the "affiliate_links" field (one per line). ' +
-      'These are used for the on-video QR code and YouTube description.',
-  );
-} else {
-  throw new Error('No products provided. Fill in amazon_urls and affiliate_links (one line each per product).');
+    console.warn(`⚠️ Warning: Product ${i} skipped because it's missing either an Amazon link or an affiliate link.`);
+  }
 }
 
 if (products.length === 0) {
-  throw new Error('No products parsed.');
+  throw new Error('At least one product (Amazon Link + Affiliate Link) is required.');
 }
 
 fs.writeFileSync('ci-products.json', JSON.stringify(products, null, 2));
@@ -66,8 +39,9 @@ if (out) {
 }
 
 console.log(`Parsed ${products.length} product(s):`);
-for (const p of products) {
+for (let i = 0; i < products.length; i++) {
+  const p = products[i];
   const shortAff = p.affiliateLink.length > 48 ? p.affiliateLink.slice(0, 45) + '...' : p.affiliateLink;
-  console.log(`  • ${p.amazonUrl}`);
+  console.log(`  • Product ${i + 1}: ${p.amazonUrl}`);
   console.log(`    affiliate: ${shortAff}`);
 }

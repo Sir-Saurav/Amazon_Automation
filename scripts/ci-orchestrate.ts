@@ -331,7 +331,7 @@ async function probeMp3Duration(filePath: string): Promise<number> {
   });
 }
 
-async function renderJob(jobId: string): Promise<void> {
+async function renderJob(jobId: string, productIndex: number): Promise<void> {
   const jobDir = path.join(WORKSPACE, jobId);
   const outDir = path.join(jobDir, 'output');
   const framesDir = path.join(jobDir, 'frames');
@@ -340,6 +340,7 @@ async function renderJob(jobId: string): Promise<void> {
   const manifestPath = path.join(jobDir, 'manifest.json');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
   const safeName = manifest.productTitle.replace(/[^a-z0-9]/gi, '_').slice(0, 50);
+  const outputBaseName = `Product${productIndex + 1}_${safeName}`;
   
   const audioPath = path.join(jobDir, 'audio.mp3');
   const audioDuration = await probeMp3Duration(audioPath);
@@ -358,6 +359,7 @@ async function renderJob(jobId: string): Promise<void> {
   try {
     const context = await browser.newContext({
       viewport: { width: 1920, height: 1080 },
+      deviceScaleFactor: 2, // Force 2x resolution for screenshots
     });
     const page = await context.newPage();
 
@@ -374,26 +376,26 @@ async function renderJob(jobId: string): Promise<void> {
 
     const TOTAL_SLIDES = 26;
     const imagesCount = manifest.images.length;
-    const durationPerImage = 6.0; // 6 seconds per image for the slideshow effect
+    const durationPerImage = 2.0; // 2 seconds per image as requested
     
-    // We'll capture multiple screenshots per slide if needed to create the slideshow effect,
-    // but a simpler approach is to capture all product images and then use them in FFmpeg.
-    // The requirement is to cycle through images rapidly (1.5-2s) throughout the video.
-    
-    console.log(`  Capturing ${imagesCount} product images for slideshow...`);
+    console.log(`  Capturing ${imagesCount} product images at 2x resolution...`);
     for (let i = 0; i < imagesCount; i++) {
       process.stdout.write(`  Rendering image ${i + 1} of ${imagesCount}\r`);
-      // Use slide index 0 (intro) but vary the image index
       const success = await page.evaluate(({sIdx, iIdx}) => (window as any).renderSlide(sIdx, iIdx), {sIdx: 0, iIdx: i});
       if (!success) throw new Error(`Failed to render image ${i}`);
       await sleep(300);
       const imagePath = path.join(framesDir, `image_${String(i).padStart(3, '0')}.png`);
-      await page.locator('canvas').screenshot({ path: imagePath, omitBackground: true });
+      // 2x scale for crisp images as requested
+      await page.locator('canvas').screenshot({ 
+        path: imagePath, 
+        omitBackground: true,
+        scale: 'device' // This uses the devicePixelRatio which is 2 for high-dpi (Playwright defaults to 1.0 but we can set it)
+      });
     }
     console.log(`\n  Image capture complete.`);
 
-    const videoOut = path.join(outDir, `${safeName}.mp4`);
-    const txtOut = path.join(outDir, `${safeName}.txt`);
+    const videoOut = path.join(outDir, `${outputBaseName}.mp4`);
+    const txtOut = path.join(outDir, `${outputBaseName}.txt`);
     fs.writeFileSync(txtOut, manifest.metadataText);
 
     // Prepare FFmpeg assembly
@@ -436,20 +438,21 @@ async function renderJob(jobId: string): Promise<void> {
         // FFmpeg command to loop the concatenated product videos to match audio duration
         // and overlay the slideshow frames
         bgArgs = ['-f', 'concat', '-safe', '0', '-stream_loop', '-1', '-i', bgConcatPath];
-        filterComplex = '[0:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1[bg];[1:v]scale=1920:1080[fg];[bg][fg]overlay=0:0[v]';
+        // Apply Ken Burns zoom to foreground images
+        filterComplex = '[0:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1[bg];[1:v]zoompan=z=\'min(zoom+0.001,1.3)\':d=50:x=\'iw/2-(iw/zoom/2)\':y=\'ih/2-(ih/zoom/2)\':s=1920x1080[fg];[bg][fg]overlay=0:0[v]';
       } else {
-        console.warn('  All product videos were invalid. Falling back to blurred background.');
+        console.warn('  All product videos were invalid. Falling back to black background.');
         bgArgs = ['-f', 'lavfi', '-i', `color=c=black:s=1920x1080:d=${audioDuration}`];
-        filterComplex = '[1:v]scale=1920:1080[v]';
+        filterComplex = '[1:v]zoompan=z=\'min(zoom+0.001,1.3)\':d=50:x=\'iw/2-(iw/zoom/2)\':y=\'ih/2-(ih/zoom/2)\':s=1920x1080[v]';
       }
     } else {
-      console.log(`  No product videos found. Using blurred image background fallback.`);
-      // In this case, we use the first image as a blurred background or just the slideshow
+      console.log(`  No product videos found. Using black background fallback.`);
       bgArgs = ['-f', 'lavfi', '-i', `color=c=black:s=1920x1080:d=${audioDuration}`];
-      filterComplex = '[1:v]scale=1920:1080[v]';
+      filterComplex = '[1:v]zoompan=z=\'min(zoom+0.001,1.3)\':d=50:x=\'iw/2-(iw/zoom/2)\':y=\'ih/2-(ih/zoom/2)\':s=1920x1080[v]';
     }
 
     await new Promise<void>((resolve, reject) => {
+      // MAJOR IMPROVEMENT 2: High Quality FFmpeg Settings
       const ffmpegArgs = [
         '-y',
         ...bgArgs,
@@ -459,14 +462,18 @@ async function renderJob(jobId: string): Promise<void> {
         '-map', '[v]',
         '-map', '2:a',
         '-c:v', 'libx264',
+        '-preset', 'slow',
+        '-crf', '18',
         '-pix_fmt', 'yuv420p',
         '-c:a', 'aac',
+        '-b:a', '192k',
+        '-ar', '44100',
         '-shortest',
-        '-preset', 'veryfast',
+        '-movflags', '+faststart',
         videoOut
       ];
 
-      // Use shell: false (default) to avoid shell escaping issues on Linux
+      console.log(`  Executing high-quality FFmpeg encode (CRF 18, slow preset)...`);
       const ffmpeg = spawn('ffmpeg', ffmpegArgs, { shell: false });
 
       let errOutput = '';
@@ -539,21 +546,26 @@ async function main() {
   try {
     await waitForServer();
 
-    const jobIds: string[] = [];
     for (let i = 0; i < products.length; i++) {
-      const prep = Promise.race([
-        prepareJob(products[i], i),
-        sleep(ITEM_PREP_TIMEOUT_MS).then(() => {
-          throw new Error(`Prep timed out after ${ITEM_PREP_TIMEOUT_MS}ms`);
-        }),
-      ]);
-      jobIds.push(await prep);
-    }
+      console.log(`\n════════════════════════════════════════`);
+      console.log(`  Starting Product ${i + 1} of ${products.length}...`);
+      console.log(`════════════════════════════════════════`);
 
-    for (const jobId of jobIds) {
-      console.log(`\nRendering ${jobId}…`);
-      await renderJob(jobId);
-      console.log(`✓ ${jobId} complete`);
+      try {
+        const jobId = await Promise.race([
+          prepareJob(products[i], i),
+          sleep(ITEM_PREP_TIMEOUT_MS).then(() => {
+            throw new Error(`Prep timed out after ${ITEM_PREP_TIMEOUT_MS}ms`);
+          }),
+        ]);
+
+        console.log(`\nRendering ${jobId}…`);
+        await renderJob(jobId, i);
+        console.log(`✓ Product ${i + 1} complete: ${jobId}`);
+      } catch (err: any) {
+        console.error(`❌ Failed to process Product ${i + 1}: ${err.message}`);
+        // Continue to next product instead of failing entire pipeline
+      }
     }
 
     console.log('\nAll jobs finished. Outputs in ci-workspace/*/output/');

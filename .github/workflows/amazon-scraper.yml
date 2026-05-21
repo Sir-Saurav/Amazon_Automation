@@ -6,40 +6,68 @@ name: Amazon Video Creator
 on:
   workflow_dispatch:
     inputs:
-      amazon_urls:
-        description: |
-          Amazon product page URL(s) — one per line (max 6).
-          Example: https://www.amazon.com/dp/B0XXXXXXXX
+      amazon_link_1:
+        description: 'Product 1 — Amazon Link'
         required: true
         type: string
-      affiliate_links:
-        description: |
-          YOUR affiliate / amzn.to link(s) — one per line, same order as Amazon URLs (max 6).
-          Required for QR code on the video, description, and SEO file.
-          Example: https://amzn.to/xxxxxxx
+      affiliate_link_1:
+        description: 'Product 1 — Affiliate Link'
         required: true
         type: string
-      content_type:
-        description: Script length — long (~7 min), standard, short
+
+      amazon_link_2:
+        description: 'Product 2 — Amazon Link (optional)'
         required: false
-        default: long
+        type: string
+      affiliate_link_2:
+        description: 'Product 2 — Affiliate Link (optional)'
+        required: false
+        type: string
+
+      amazon_link_3:
+        description: 'Product 3 — Amazon Link (optional)'
+        required: false
+        type: string
+      affiliate_link_3:
+        description: 'Product 3 — Affiliate Link (optional)'
+        required: false
+        type: string
+
+      amazon_link_4:
+        description: 'Product 4 — Amazon Link (optional)'
+        required: false
+        type: string
+      affiliate_link_4:
+        description: 'Product 4 — Affiliate Link (optional)'
+        required: false
+        type: string
+
+      amazon_link_5:
+        description: 'Product 5 — Amazon Link (optional)'
+        required: false
+        type: string
+      affiliate_link_5:
+        description: 'Product 5 — Affiliate Link (optional)'
+        required: false
+        type: string
+
+      amazon_link_6:
+        description: 'Product 6 — Amazon Link (optional)'
+        required: false
+        type: string
+      affiliate_link_6:
+        description: 'Product 6 — Affiliate Link (optional)'
+        required: false
+        type: string
+
+      content_type:
+        description: 'Video length: long (6-7 min) or short (2-3 min)'
+        required: false
+        default: 'long'
         type: choice
         options:
           - long
-          - standard
           - short
-      video_format:
-        description: Video aspect ratio
-        required: false
-        default: landscape
-        type: choice
-        options:
-          - landscape
-          - portrait
-      channel_name:
-        description: Channel name (optional, for overlays/metadata)
-        required: false
-        type: string
       ai_provider:
         description: 'AI start provider (auto-failover: Groq → Gemini → Cloudflare)'
         required: false
@@ -137,8 +165,18 @@ jobs:
         id: parse
         run: node scripts/parse-workflow-products.mjs
         env:
-          AMAZON_URLS: ${{ github.event.inputs.amazon_urls }}
-          AFFILIATE_LINKS: ${{ github.event.inputs.affiliate_links }}
+          AMAZON_LINK_1: ${{ github.event.inputs.amazon_link_1 }}
+          AFFILIATE_LINK_1: ${{ github.event.inputs.affiliate_link_1 }}
+          AMAZON_LINK_2: ${{ github.event.inputs.amazon_link_2 }}
+          AFFILIATE_LINK_2: ${{ github.event.inputs.affiliate_link_2 }}
+          AMAZON_LINK_3: ${{ github.event.inputs.amazon_link_3 }}
+          AFFILIATE_LINK_3: ${{ github.event.inputs.affiliate_link_3 }}
+          AMAZON_LINK_4: ${{ github.event.inputs.amazon_link_4 }}
+          AFFILIATE_LINK_4: ${{ github.event.inputs.affiliate_link_4 }}
+          AMAZON_LINK_5: ${{ github.event.inputs.amazon_link_5 }}
+          AFFILIATE_LINK_5: ${{ github.event.inputs.affiliate_link_5 }}
+          AMAZON_LINK_6: ${{ github.event.inputs.amazon_link_6 }}
+          AFFILIATE_LINK_6: ${{ github.event.inputs.affiliate_link_6 }}
 
       - name: Run CI pipeline
         env:

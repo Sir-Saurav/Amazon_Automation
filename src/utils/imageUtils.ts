@@ -28,6 +28,7 @@ export const cleanAmazonImageUrl = (url: string): string => {
     highRes = highRes.replace(/_(SX|SY|CR|SR|AC_UL|AC_SL|SL)[0-9,.]+/gi, '');
 
     // Step 3: Inject ._SL1500_ for Amazon CDN URLs to request max resolution.
+    // As requested, we use _SL1500_ (or remove size codes) for highest resolution.
     const isAmazonCdn =
         highRes.includes('media-amazon.com') ||
         highRes.includes('images-amazon.com') ||
