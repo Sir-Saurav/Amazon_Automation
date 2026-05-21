@@ -430,7 +430,10 @@ async function renderJob(jobId: string, productIndex: number): Promise<void> {
     });
 
     console.log(`  ✓ Video saved: ${path.basename(videoOut)}`);
-    fs.writeFileSync(path.join(jobDir, 'status.json'), JSON.stringify({ status: 'completed', files: [`${safeName}.mp4`, `${safeName}.txt`] }));
+    fs.writeFileSync(path.join(jobDir, 'status.json'), JSON.stringify({ 
+      status: 'completed', 
+      files: [path.basename(videoOut), path.basename(txtOut)] 
+    }));
   } catch (err: any) {
     console.error(`  Render failed: ${err.message}`);
     throw err;

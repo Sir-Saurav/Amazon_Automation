@@ -207,9 +207,11 @@ jobs:
           npm run ci:run
 
       - name: Upload finished videos
-        if: success()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: amazon-videos-${{ github.run_id }}
-          path: ci-workspace/*/output/*
+          path: |
+            ci-workspace/product-*/output/*.mp4
+            ci-workspace/product-*/output/*.txt
           retention-days: 7
