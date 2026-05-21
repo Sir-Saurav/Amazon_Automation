@@ -147,39 +147,23 @@ async function validateVideo(vPath: string): Promise<boolean> {
 }
 
 async function prepareJob(product: ProductInput, index: number): Promise<string> {
-  const jobId = `job-${Date.now()}-${index}`;
+  const jobId = `product-${index + 1}`;
   const jobDir = path.join(WORKSPACE, jobId);
+  
+  // Completely clear existing directory for this product to ensure total isolation
+  if (fs.existsSync(jobDir)) {
+    fs.rmSync(jobDir, { recursive: true, force: true });
+  }
+  
   fs.mkdirSync(jobDir, { recursive: true });
   fs.mkdirSync(path.join(jobDir, 'output'), { recursive: true });
-  const clipsDir = path.join(jobDir, 'clips');
-  fs.mkdirSync(clipsDir, { recursive: true });
+  fs.mkdirSync(path.join(jobDir, 'clips'), { recursive: true });
+  fs.mkdirSync(path.join(jobDir, 'frames'), { recursive: true });
 
-  console.log(`\n[${index + 1}] Scraping ${product.amazonUrl}`);
+  console.log(`\n[Product ${index + 1}] Scraping ${product.amazonUrl}`);
   let scrape = await apiScrape(product.amazonUrl);
 
-  // Download product videos if found
-  const productVideoPaths: string[] = [];
-  if (scrape.productVideos?.length) {
-    console.log(`[${index + 1}] Found ${scrape.productVideos.length} product video(s). Downloading...`);
-    for (let i = 0; i < scrape.productVideos.length; i++) {
-      const vUrl = scrape.productVideos[i];
-      const vPath = path.join(clipsDir, `product_video_${i}.mp4`);
-      try {
-        await downloadFile(vUrl, vPath);
-        const isValid = await validateVideo(vPath);
-        if (isValid) {
-          productVideoPaths.push(vPath);
-        } else {
-          console.warn(`[${index + 1}] Video ${vUrl} is invalid or corrupted (moov atom missing). Skipping.`);
-          fs.unlinkSync(vPath); // remove bad file
-        }
-      } catch (e) {
-        console.warn(`[${index + 1}] Failed to download video ${vUrl}:`, e);
-      }
-    }
-    console.log(`[${index + 1}] Downloaded and validated ${productVideoPaths.length} product video clip(s)`);
-  }
-
+  // Download product images only
   const getValidImages = (s: typeof scrape) => {
     return [...(s.mainImages || []), ...(s.relatedImages || [])]
       .map((img) => ({ ...img, src: cleanAmazonImageUrl(img.src) }))
@@ -294,8 +278,6 @@ async function prepareJob(product: ProductInput, index: number): Promise<string>
     audioUrl: `${API_BASE}/api/ci/jobs/${jobId}/audio.mp3`,
     metadataText: fullText,
     productFeatures: features,
-    bgVideoUrls: bgVideoUrls?.length ? bgVideoUrls : undefined,
-    productVideoPaths: productVideoPaths.length ? productVideoPaths : undefined,
     settings: {
       videoFormat: VIDEO_FORMAT,
       showSocialOverlay: SHOW_SOCIAL,
@@ -401,79 +383,41 @@ async function renderJob(jobId: string, productIndex: number): Promise<void> {
     // Prepare FFmpeg assembly
     console.log(`  FFmpeg → ${videoOut}`);
 
-    // Create slideshow concat file
-    const slideshowConcatPath = path.join(jobDir, 'slideshow_concat.txt');
-    let slideshowContent = '';
+    // Create frames.txt for concat demuxer
+    const framesTxtPath = path.join(jobDir, 'frames.txt');
+    let framesContent = '';
     const totalImagesNeeded = Math.ceil(audioDuration / durationPerImage) + 1;
+    
     for (let i = 0; i < totalImagesNeeded; i++) {
       const imgIdx = i % imagesCount;
       const imagePath = path.join(framesDir, `image_${String(imgIdx).padStart(3, '0')}.png`).replace(/\\/g, '/');
-      slideshowContent += `file '${imagePath}'\nduration ${durationPerImage}\n`;
+      framesContent += `file '${imagePath}'\nduration ${durationPerImage}\n`;
     }
-    // Final entry for concat
+    // Final entry for concat (FFmpeg requirement: last file needs duration or repeated file)
     const lastImgPath = path.join(framesDir, `image_${(totalImagesNeeded-1) % imagesCount}.png`).replace(/\\/g, '/');
-    slideshowContent += `file '${lastImgPath}'\n`;
-    fs.writeFileSync(slideshowConcatPath, slideshowContent);
-
-    // Prepare Background Video (if any)
-    let bgArgs: string[] = [];
-    let filterComplex = '';
-    const hasProductVideos = manifest.productVideoPaths && manifest.productVideoPaths.length > 0;
-
-    if (hasProductVideos) {
-      console.log(`  Using ${manifest.productVideoPaths.length} product video(s) as background.`);
-      // Concat product videos first if multiple
-      const bgConcatPath = path.join(jobDir, 'bg_concat.txt');
-      let bgContent = '';
-      let validBgCount = 0;
-      for (const vPath of manifest.productVideoPaths) {
-        if (fs.existsSync(vPath) && fs.statSync(vPath).size > 1000) {
-          bgContent += `file '${vPath.replace(/\\/g, '/')}'\n`;
-          validBgCount++;
-        }
-      }
-      
-      if (validBgCount > 0) {
-        fs.writeFileSync(bgConcatPath, bgContent);
-        // FFmpeg command to loop the concatenated product videos to match audio duration
-        // and overlay the slideshow frames
-        bgArgs = ['-f', 'concat', '-safe', '0', '-stream_loop', '-1', '-i', bgConcatPath];
-        // Apply Ken Burns zoom to foreground images
-        filterComplex = '[0:v]scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080,setsar=1[bg];[1:v]zoompan=z=\'min(zoom+0.001,1.3)\':d=50:x=\'iw/2-(iw/zoom/2)\':y=\'ih/2-(ih/zoom/2)\':s=1920x1080[fg];[bg][fg]overlay=0:0[v]';
-      } else {
-        console.warn('  All product videos were invalid. Falling back to black background.');
-        bgArgs = ['-f', 'lavfi', '-i', `color=c=black:s=1920x1080:d=${audioDuration}`];
-        filterComplex = '[1:v]zoompan=z=\'min(zoom+0.001,1.3)\':d=50:x=\'iw/2-(iw/zoom/2)\':y=\'ih/2-(ih/zoom/2)\':s=1920x1080[v]';
-      }
-    } else {
-      console.log(`  No product videos found. Using black background fallback.`);
-      bgArgs = ['-f', 'lavfi', '-i', `color=c=black:s=1920x1080:d=${audioDuration}`];
-      filterComplex = '[1:v]zoompan=z=\'min(zoom+0.001,1.3)\':d=50:x=\'iw/2-(iw/zoom/2)\':y=\'ih/2-(ih/zoom/2)\':s=1920x1080[v]';
-    }
+    framesContent += `file '${lastImgPath}'\n`;
+    fs.writeFileSync(framesTxtPath, framesContent);
 
     await new Promise<void>((resolve, reject) => {
-      // MAJOR IMPROVEMENT 2: High Quality FFmpeg Settings
+      // FIX 1: Simplest possible FFmpeg command (No filters, no zoompan, no xfade)
       const ffmpegArgs = [
         '-y',
-        ...bgArgs,
-        '-f', 'concat', '-safe', '0', '-i', slideshowConcatPath,
+        '-f', 'concat',
+        '-safe', '0',
+        '-i', framesTxtPath,
         '-i', audioPath,
-        '-filter_complex', filterComplex,
-        '-map', '[v]',
-        '-map', '2:a',
         '-c:v', 'libx264',
-        '-preset', 'slow',
         '-crf', '18',
+        '-preset', 'fast',
         '-pix_fmt', 'yuv420p',
         '-c:a', 'aac',
         '-b:a', '192k',
-        '-ar', '44100',
         '-shortest',
         '-movflags', '+faststart',
         videoOut
       ];
 
-      console.log(`  Executing high-quality FFmpeg encode (CRF 18, slow preset)...`);
+      console.log(`  Executing simple FFmpeg encode (No filters)...`);
       const ffmpeg = spawn('ffmpeg', ffmpegArgs, { shell: false });
 
       let errOutput = '';
