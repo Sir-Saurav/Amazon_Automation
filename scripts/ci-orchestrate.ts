@@ -358,7 +358,7 @@ async function renderJob(jobId: string, productIndex: number): Promise<void> {
 
     const TOTAL_SLIDES = 26;
     const imagesCount = manifest.images.length;
-    const durationPerImage = 2.0; // 2 seconds per image as requested
+    const durationPerImage = 6.0; // 2 seconds per image as requested
     
     console.log(`  Capturing ${imagesCount} product images at 2x resolution...`);
     for (let i = 0; i < imagesCount; i++) {
