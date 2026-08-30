@@ -1,12 +1,15 @@
 import QRCode from 'qrcode';
+import { getOptimizedAffiliateLink } from './deepLinkUtils';
 
 /**
  * Generates a QR code data URL from a string.
- * Optimized for canvas rendering with minimal padding.
+ * Automatically wraps Amazon affiliate links with smart mobile deep-linking
+ * unless direct link is explicitly requested.
  */
-export const generateQRCode = async (text: string): Promise<string> => {
+export const generateQRCode = async (text: string, enableSmartDeepLink: boolean = true): Promise<string> => {
   try {
-    return await QRCode.toDataURL(text, {
+    const targetUrl = enableSmartDeepLink ? getOptimizedAffiliateLink(text, true) : text;
+    return await QRCode.toDataURL(targetUrl, {
       margin: 2,
       scale: 10,
       color: {

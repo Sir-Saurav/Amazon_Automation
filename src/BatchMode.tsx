@@ -161,13 +161,11 @@ export default function BatchMode({ scrapingBeeKey, aiProvider, scraperProvider,
   const [concurrency, setConcurrency] = useState(() => {
     const saved = localStorage.getItem('batch_concurrency');
     if (saved) return parseInt(saved, 10);
-    // Dynamic default: 4 or hardware concurrency (clamped to 2-8 for safety by default)
-    const hc = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
-    return Math.min(8, Math.max(2, hc));
+    return 2;
   });
 
   const handleConcurrencyChange = (val: number) => {
-    const n = Math.max(1, Math.min(32, val));
+    const n = Math.max(1, Math.min(3, val));
     setConcurrency(n);
     localStorage.setItem('batch_concurrency', n.toString());
     setGlobalConcurrency(n);
@@ -345,10 +343,9 @@ export default function BatchMode({ scrapingBeeKey, aiProvider, scraperProvider,
           
           let ttsRes: Response | null = null;
           for (let ttsAttempt = 0; ttsAttempt < 1; ttsAttempt++) {
-            // AbortController: bail after 130 s if the server hasn't responded.
-            // Server route timeout is 120 s, so this client guard is a safety net.
+            // AbortController: bail after 360 s (6 minutes) if the server hasn't responded.
             const ttsAbort = new AbortController();
-            const ttsAbortTimer = setTimeout(() => ttsAbort.abort(), 130_000);
+            const ttsAbortTimer = setTimeout(() => ttsAbort.abort(), 360_000);
             try {
               ttsRes = await fetch('/api/tts', {
                 method: 'POST',
@@ -361,7 +358,7 @@ export default function BatchMode({ scrapingBeeKey, aiProvider, scraperProvider,
               });
             } catch (fetchErr: any) {
               if (fetchErr.name === 'AbortError') {
-                throw new Error('TTS request timed out after 130 seconds. Please check your connection and try again.');
+                throw new Error('TTS request timed out after 360 seconds. Please check your connection and try again.');
               }
               throw fetchErr;
             } finally {
@@ -402,7 +399,9 @@ export default function BatchMode({ scrapingBeeKey, aiProvider, scraperProvider,
 
       
       let bgVideoUrls: string[] | undefined = undefined;
-      if (group.showStockFootage || group.useStockFootageOnly) {
+      if (scrapeData.productVideos && scrapeData.productVideos.length > 0) {
+        bgVideoUrls = scrapeData.productVideos;
+      } else if (group.showStockFootage || group.useStockFootageOnly) {
         try {
           const { generateMultipleStockVideoKeywords, generateStockVideoKeywords } = await import('./utils/aiUtils');
           
@@ -489,22 +488,6 @@ export default function BatchMode({ scrapingBeeKey, aiProvider, scraperProvider,
       // 4. Render Video
       updateItem(group.id, item.id, { status: 'rendering', progress: 0, phase: 'preparing' });
       
-      let directStream: any = undefined;
-      let videoWritable: any = undefined;
-      let ext = 'mp4';
-      if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('video/webm')) {
-        ext = 'webm'; // Fallback logic, renderVideoBlob will choose appropriate one.
-      }
-      
-      let txtFileHandle: any;
-      const safeTitle = (scrapeData.productTitle || 'item').replace(/[^a-z0-9]/gi, '_').substring(0, 50);
-      if (groupDirHandle) {
-        const videoFileHandle = await groupDirHandle.getFileHandle(`${customPrefix}${safeTitle}.${ext}`, { create: true });
-        videoWritable = await videoFileHandle.createWritable();
-        directStream = videoWritable;
-        txtFileHandle = await groupDirHandle.getFileHandle(`${customPrefix}${safeTitle}.txt`, { create: true });
-      }
-
       const renderFn = group.exportMethod === 'cpu' ? renderVideoWebCodecs : renderVideoBlob;
       const videoBlob = await renderFn(
         group.useStockFootageOnly ? [] : allImages, 
@@ -516,7 +499,7 @@ export default function BatchMode({ scrapingBeeKey, aiProvider, scraperProvider,
           updateItem(group.id, item.id, { progress, phase });
         }, 
         videoFormat, 
-        directStream, 
+        null, // Render in-memory to guarantee exact MP4 container validation & correct file extension
         productFeatures, 
         group.showSocialOverlay, 
         group.channelName, 
@@ -528,28 +511,33 @@ export default function BatchMode({ scrapingBeeKey, aiProvider, scraperProvider,
         dna.overlayLayout
       );
 
+      if (!videoBlob) {
+        throw new Error("Render pipeline completed without producing a valid video blob");
+      }
+
+      const ext = videoBlob.type.includes('mp4') ? 'mp4' : 'webm';
+      const safeTitle = (scrapeData.productTitle || 'item').replace(/[^a-z0-9]/gi, '_').substring(0, 50);
+
       // 5. Save
       updateItem(group.id, item.id, { status: 'saving' });
       if (groupDirHandle) {
-        if (videoWritable) {
-           if (videoBlob) {
-             await videoWritable.write(videoBlob);
-           }
-           await videoWritable.close(); // Ensure the stream is flushed to disk
-        }
+        const videoFileHandle = await groupDirHandle.getFileHandle(`${customPrefix}${safeTitle}.${ext}`, { create: true });
+        const videoWritable = await videoFileHandle.createWritable();
+        await videoWritable.write(videoBlob);
+        await videoWritable.close(); // Ensure the stream is flushed to disk
+
+        const txtFileHandle = await groupDirHandle.getFileHandle(`${customPrefix}${safeTitle}.txt`, { create: true });
         const txtWritable = await txtFileHandle.createWritable();
         await txtWritable.write(fullTextExport);
         await txtWritable.close();
 
-
-      } else if (videoBlob) {
+      } else {
         // Fallback if no directory handler
         const prefix = multiGroupMode ? `${group.name}_` : '';
-        const blobExt = videoBlob.type.includes('mp4') ? 'mp4' : 'webm';
-        downloadFile(videoBlob, `${prefix}${safeTitle}.${blobExt}`);
+        downloadFile(videoBlob, `${prefix}${safeTitle}.${ext}`);
         downloadFile(fullTextExport, `${prefix}${safeTitle}.txt`);
-
       }
+
 
       updateItem(group.id, item.id, { status: 'completed' });
 

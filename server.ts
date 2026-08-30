@@ -4,38 +4,32 @@ import { createServer as createViteServer } from 'vite';
 import axios from 'axios';
 import * as cheerio from 'cheerio';
 import path from 'path';
-import { exec, spawn } from 'child_process';
+import { exec, spawn, spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
+import ffmpegPath from 'ffmpeg-static';
 
 
 // ═══════════════════════════════════════════════════════════════════════════
-// EDGE TTS — SOLE VOICE ENGINE
-// Uses the Microsoft Edge Read-Aloud API via the edge_tts Python CLI.
-// Voice priority (user-curated, best natural sound):
-//   1. Ryan (en-GB-RyanNeural)               — Rich, natural British male
-//   2. Liam (en-US-LiamNeural)               — Warm, conversational US male
-//   3. Andrew Multilingual (en-US-AndrewMultilingualNeural) — Expressive US male
-//   4. Steffan (en-US-SteffanNeural)         — Upbeat, clear US male
-//   5. Andrew (en-US-AndrewNeural)           — Authoritative US male
-//   6. Brian Multilingual (en-US-BrianMultilingualNeural)   — Smooth US male
-// Rules:
-//   • No empty text
-//   • Ryan (#1) is ALWAYS tried first — no exceptions
-//   • Try each voice in ranked order — move to next on failure
-//   • Hard error only when ALL voices are exhausted
-//   • No Google TTS, no robotic/female voices, no other TTS provider
+// EDGE TTS — NATURAL AI VOICE SYNTHESIS ENGINE
+// Uses Microsoft Edge Read-Aloud Neural TTS via Python CLI.
+// Priority 1: en-GB-RyanNeural (Rich, natural, conversational British male)
 // ═══════════════════════════════════════════════════════════════════════════
 
-// ── Priority voices (user-curated for maximum naturalness) ───────────────────
-const EDGE_TTS_VOICES = [
-  'en-GB-RyanNeural',                    // ✓ Priority 1 — Rich, natural British male
-  'en-US-LiamNeural',                    // ✓ Priority 2 — Warm, conversational US male
-  'en-US-AndrewMultilingualNeural',      // ✓ Priority 3 — Expressive multilingual US male
-  'en-US-SteffanNeural',                 // ✓ Priority 4 — Upbeat, clear US male
-  'en-US-AndrewNeural',                  // ✓ Priority 5 — Authoritative US male
-  'en-US-BrianMultilingualNeural',       // ✓ Priority 6 — Smooth multilingual US male
+export const CURATED_VOICES = [
+  { id: 'en-GB-RyanNeural', name: 'Ryan (British Male — Rich, Engaging & Natural)', gender: 'Male', region: 'UK' },
+  { id: 'en-US-LiamNeural', name: 'Liam (US Male — Warm & Conversational)', gender: 'Male', region: 'US' },
+  { id: 'en-US-AndrewMultilingualNeural', name: 'Andrew (US Male — Expressive & Multilingual)', gender: 'Male', region: 'US' },
+  { id: 'en-US-SteffanNeural', name: 'Steffan (US Male — Upbeat & Clear Reviewer)', gender: 'Male', region: 'US' },
+  { id: 'en-US-AndrewNeural', name: 'Andrew Standard (US Male — Authoritative Tech)', gender: 'Male', region: 'US' },
+  { id: 'en-US-BrianMultilingualNeural', name: 'Brian (US Male — Smooth Tech & Modern)', gender: 'Male', region: 'US' },
+  { id: 'en-US-AvaNeural', name: 'Ava (US Female — Professional & Crisp)', gender: 'Female', region: 'US' },
+  { id: 'en-US-EmmaNeural', name: 'Emma (US Female — Friendly & Enthusiastic)', gender: 'Female', region: 'US' },
+  { id: 'en-GB-SoniaNeural', name: 'Sonia (British Female — Elegant & Polished)', gender: 'Female', region: 'UK' },
+  { id: 'en-US-GuyNeural', name: 'Guy (US Male — Energetic Commercial)', gender: 'Male', region: 'US' },
 ];
+
+const EDGE_TTS_VOICES = CURATED_VOICES.map(v => v.id);
 
 // ── Per-session TTS voice circuit-breaker ────────────────────────────────────
 // If a voice fails during this server session it is skipped immediately on the
@@ -117,7 +111,7 @@ async function concatenateMp3Chunks(chunks: Buffer[]): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     // -f concat -safe 0 -i list.txt -c copy  →  stream-copy, no re-encode, very fast
     const args = ['-y', '-f', 'concat', '-safe', '0', '-i', listFile, '-c', 'copy', outFile];
-    const proc = spawn('ffmpeg', args);
+    const proc = spawn(getFfmpegCommand(), args);
     const stderr: string[] = [];
     let settled = false;
 
@@ -192,7 +186,7 @@ async function convertToStereoMp3(monoBuffer: Buffer): Promise<Buffer> {
     ];
 
     // Hard timeout: ffmpeg should never take more than 15s for a voice clip
-    const proc = spawn('ffmpeg', ffmpegArgs);
+    const proc = spawn(getFfmpegCommand(), ffmpegArgs);
     const stderr: string[] = [];
     let settled = false;
 
@@ -248,12 +242,48 @@ async function convertToStereoMp3(monoBuffer: Buffer): Promise<Buffer> {
 // entire pipeline for 1.5 minutes before trying the next voice. With 25s, a
 // bad voice is detected and skipped in under half a minute, and Eric (Priority 1)
 // almost always succeeds well within this window on a normal connection.
-const EDGE_TTS_PROCESS_TIMEOUT_MS = 25_000; // 25 seconds per voice attempt
+const EDGE_TTS_PROCESS_TIMEOUT_MS = 45_000; // 45 seconds per voice attempt
 
-/** Ubuntu CI runners only provide `python3`; Windows uses `python`. */
-function getPythonCommand(): string {
-  if (process.env.PYTHON) return process.env.PYTHON;
-  return process.platform === 'win32' ? 'python' : 'python3';
+function getFfmpegCommand(): string {
+  if (process.env.FFMPEG_PATH) return process.env.FFMPEG_PATH;
+  if (ffmpegPath && fs.existsSync(ffmpegPath)) return ffmpegPath;
+  return 'ffmpeg';
+}
+
+let _cachedPythonInvocation: { command: string; prefix: string[] } | null = null;
+
+function getPythonInvocation(): { command: string; prefix: string[] } {
+  if (_cachedPythonInvocation) return _cachedPythonInvocation;
+
+  if (process.env.PYTHON) {
+    _cachedPythonInvocation = { command: process.env.PYTHON, prefix: [] };
+    return _cachedPythonInvocation;
+  }
+
+  const candidates: { command: string; prefix: string[] }[] = process.platform === 'win32'
+    ? [
+        { command: 'python', prefix: [] },
+        { command: 'py', prefix: ['-3'] },
+        { command: 'python3', prefix: [] },
+      ]
+    : [
+        { command: 'python3', prefix: [] },
+        { command: 'python', prefix: [] },
+      ];
+
+  for (const cand of candidates) {
+    try {
+      const res = spawnSync(cand.command, [...cand.prefix, '--version'], { timeout: 3000, windowsHide: true });
+      if (res.status === 0) {
+        console.log(`✓ Python engine detected: ${cand.command} ${cand.prefix.join(' ')}`);
+        _cachedPythonInvocation = cand;
+        return cand;
+      }
+    } catch {}
+  }
+
+  _cachedPythonInvocation = process.platform === 'win32' ? { command: 'python', prefix: [] } : { command: 'python3', prefix: [] };
+  return _cachedPythonInvocation;
 }
 
 async function _edgeTTSRequest(text: string, voice: string): Promise<Buffer> {
@@ -262,7 +292,9 @@ async function _edgeTTSRequest(text: string, voice: string): Promise<Buffer> {
     // Writes mono MP3 to a temp file then reads it back as a Buffer.
     const tmpFile = path.join(os.tmpdir(), `tts_${Date.now()}_${Math.random().toString(36).slice(2)}.mp3`);
 
+    const python = getPythonInvocation();
     const args = [
+      ...python.prefix,
       '-m', 'edge_tts',
       '--voice', voice,
       '--text', text,
@@ -271,7 +303,7 @@ async function _edgeTTSRequest(text: string, voice: string): Promise<Buffer> {
 
     // Do NOT pass { timeout } — it is ignored by Node.js on Windows.
     // Instead we set up a manual kill timer below.
-    const proc = spawn(getPythonCommand(), args);
+    const proc = spawn(python.command, args);
     const stderr: string[] = [];
     let settled = false;
 
@@ -322,7 +354,7 @@ async function _edgeTTSRequest(text: string, voice: string): Promise<Buffer> {
       if (settled) return;
       settled = true;
       fs.unlink(tmpFile, () => {});
-      reject(new Error(`Edge TTS: failed to spawn ${getPythonCommand()} — ${err.message}`));
+      reject(new Error(`Edge TTS: failed to spawn ${python.command} — ${err.message}`));
     });
   });
 }
@@ -427,25 +459,28 @@ function isProviderAvailable(name: string): boolean {
   return elapsed > 15_000;
 }
 
-// ── AI providers: Groq → Gemini → Cloudflare, then optional fallbacks ─────────
+// ── AI providers: Gemini → Cerebras → Mistral → OpenRouter → Groq → Ollama ─────────
 type AiProviderConfig = {
   name: string;
   url: string;
   key: string;
   model: string;
   maxTokens: number;
+  extraHeaders?: Record<string, string>;
 };
 
 /** Failover order when a provider errors (matches user preference). */
 const AI_PROVIDER_PRIORITY = [
-  'groq',
   'gemini-2.0-flash',
-  'cloudflare',
   'gemini-1.5-flash',
+  'cerebras',
+  'mistral',
+  'openrouter',
+  'groq',
+  'gemini-1.5-pro',
   'deepseek',
   'sambanova',
-  'cerebras',
-  'gemini-1.5-pro',
+  'cloudflare',
   'gemini-2.0-flash-lite',
 ] as const;
 
@@ -467,24 +502,10 @@ function buildAiProviders(): AiProviderConfig[] {
 
   const list: AiProviderConfig[] = [
     {
-      name: 'groq',
-      url: 'https://api.groq.com/openai/v1/chat/completions',
-      key: process.env.GROQ_API_KEY || '',
-      model: 'llama-3.3-70b-versatile',
-      maxTokens: 2048,
-    },
-    {
       name: 'gemini-2.0-flash',
       url: geminiUrl,
       key: process.env.GEMINI_API_KEY || '',
       model: 'gemini-2.0-flash',
-      maxTokens: 8192,
-    },
-    {
-      name: 'gemini-2.0-flash-lite',
-      url: geminiUrl,
-      key: process.env.GEMINI_API_KEY || '',
-      model: 'gemini-2.0-flash-lite',
       maxTokens: 8192,
     },
     {
@@ -502,6 +523,45 @@ function buildAiProviders(): AiProviderConfig[] {
       maxTokens: 8192,
     },
     {
+      name: 'gemini-2.0-flash-lite',
+      url: geminiUrl,
+      key: process.env.GEMINI_API_KEY || '',
+      model: 'gemini-2.0-flash-lite',
+      maxTokens: 8192,
+    },
+    {
+      name: 'cerebras',
+      url: 'https://api.cerebras.ai/v1/chat/completions',
+      key: process.env.CEREBRAS_API_KEY || '',
+      model: process.env.CEREBRAS_MODEL || 'llama-3.3-70b',
+      maxTokens: 8192,
+    },
+    {
+      name: 'mistral',
+      url: 'https://api.mistral.ai/v1/chat/completions',
+      key: process.env.MISTRAL_API_KEY || '',
+      model: process.env.MISTRAL_MODEL || 'mistral-small-latest',
+      maxTokens: 8192,
+    },
+    {
+      name: 'openrouter',
+      url: 'https://openrouter.ai/api/v1/chat/completions',
+      key: process.env.OPENROUTER_API_KEY || '',
+      model: process.env.OPENROUTER_MODEL || 'google/gemini-2.0-flash-001',
+      maxTokens: 8192,
+      extraHeaders: {
+        'HTTP-Referer': 'http://localhost:4000',
+        'X-Title': 'Amazon Machine',
+      },
+    },
+    {
+      name: 'groq',
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+      key: process.env.GROQ_API_KEY || '',
+      model: 'llama-3.3-70b-versatile',
+      maxTokens: 2048,
+    },
+    {
       name: 'deepseek',
       url: 'https://api.deepseek.com/chat/completions',
       key: process.env.DEEPSEEK_API_KEY || '',
@@ -515,17 +575,10 @@ function buildAiProviders(): AiProviderConfig[] {
       model: 'Meta-Llama-3.3-70B-Instruct',
       maxTokens: 8192,
     },
-    {
-      name: 'cerebras',
-      url: 'https://api.cerebras.ai/v1/chat/completions',
-      key: process.env.CEREBRAS_API_KEY || '',
-      model: 'llama3.1-8b',
-      maxTokens: 8192,
-    },
   ];
 
   if (cfAccountId && cfKey) {
-    list.splice(2, 0, {
+    list.push({
       name: 'cloudflare',
       url: `https://api.cloudflare.com/client/v4/accounts/${cfAccountId}/ai/v1/chat/completions`,
       key: cfKey,
@@ -566,6 +619,13 @@ function orderAiProviders(
 
 const CI_WORKSPACE = path.join(process.cwd(), 'ci-workspace');
 
+function getSafeCiJobPath(jobId: string): string | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(jobId)) return null;
+  const root = path.resolve(CI_WORKSPACE);
+  const jobPath = path.resolve(root, jobId);
+  return jobPath.startsWith(`${root}${path.sep}`) ? jobPath : null;
+}
+
 async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 4000;
@@ -583,6 +643,34 @@ async function startServer() {
   app.get('/api/ping', (req, res) => {
     res.json({ status: 'ok', timestamp: Date.now() });
   });
+
+  app.get('/api/health', async (_req, res) => {
+    const python = getPythonInvocation();
+    let edgeTtsOk = false;
+    try {
+      const probe = spawnSync(python.command, [...python.prefix, '-m', 'edge_tts', '--version'], { timeout: 3500, windowsHide: true });
+      edgeTtsOk = probe.status === 0;
+    } catch {
+      edgeTtsOk = false;
+    }
+
+    const availableAiProviders = buildAiProviders().map(provider => provider.name);
+    res.json({
+      status: (availableAiProviders.length > 0 && edgeTtsOk) ? 'ok' : 'degraded',
+      aiProviders: availableAiProviders,
+      python: `${python.command} ${python.prefix.join(' ')}`.trim(),
+      edgeTts: edgeTtsOk,
+      ffmpeg: getFfmpegCommand(),
+      platform: process.platform,
+      arch: process.arch,
+      totalMemoryGb: Math.round(os.totalmem() / (1024 * 1024 * 1024)),
+      freeMemoryGb: Math.round(os.freemem() / (1024 * 1024 * 1024)),
+    });
+  });
+
+  app.get('/api/tts/voices', (_req, res) => {
+    res.json({ voices: CURATED_VOICES });
+  });
   // ── /api/tts — Edge TTS with chunked generation + voice fallback ──────────
   // Contract:
   //   • POST { "text": "...", "voice": "en-GB-RyanNeural" (optional) }
@@ -593,10 +681,9 @@ async function startServer() {
   //   • Returns audio/mpeg (MP3) binary
   //   • Hard 500 error only if ALL voices fail on ALL chunks
   //
-  // ROUTE-LEVEL TIMEOUT: 180 seconds.
-  // A 6000-char script → ~5 chunks × ~8s avg = ~40s + concat overhead.
-  // 180s gives comfortable headroom for slow API days without infinite hangs.
-  const TTS_ROUTE_TIMEOUT_MS = 180_000;
+  // ROUTE-LEVEL TIMEOUT: 360 seconds (6 minutes).
+  // Accommodates extended long-form 6000-char scripts with multiple chunks and concat overhead.
+  const TTS_ROUTE_TIMEOUT_MS = 360_000;
 
   app.post('/api/tts', async (req, res) => {
     // Set the socket timeout for this specific request to prevent indefinite hangs.
@@ -606,7 +693,7 @@ async function startServer() {
     const routeTimer = setTimeout(() => {
       if (!res.headersSent) {
         console.error('TTS: Route-level timeout reached — sending 504');
-        res.status(504).json({ error: 'Edge TTS timed out after 180 seconds. The Microsoft TTS servers may be unreachable. Try again.' });
+        res.status(504).json({ error: 'Edge TTS timed out after 360 seconds. The Microsoft TTS servers may be unreachable. Try again.' });
       }
     }, TTS_ROUTE_TIMEOUT_MS);
 
@@ -659,12 +746,24 @@ async function startServer() {
         imageUrl = 'https:' + imageUrl;
       }
       
-      if (!imageUrl.startsWith('http')) {
+      if (imageUrl.startsWith('http://')) {
+        return res.status(400).send('Only HTTPS image URLs are supported');
+      }
+      if (!imageUrl.startsWith('https://')) {
         if (imageUrl.startsWith('/')) {
             imageUrl = 'https://www.amazon.com' + imageUrl;
         } else {
             return res.status(400).send('Invalid URL or missing scheme');
         }
+      }
+
+      const parsedImageUrl = new URL(imageUrl);
+      const allowedImageHosts = [
+        'amazon.com', 'amazon.co.uk', 'amazon.ca', 'amazon.in', 'amazon.de',
+        'media-amazon.com', 'images-amazon.com', 'ssl-images-amazon.com',
+      ];
+      if (!allowedImageHosts.some(host => parsedImageUrl.hostname === host || parsedImageUrl.hostname.endsWith(`.${host}`))) {
+        return res.status(403).send('Image host is not allowed');
       }
 
       // ── HIGH-QUALITY UPGRADE ──────────────────────────────────────────────────
@@ -799,6 +898,313 @@ async function startServer() {
     }
   });
 
+  // ── SMART AMAZON DEEP LINK & REDIRECT ENDPOINT ───────────────────────────
+  // Handles /open and /r
+  // Routes mobile devices to the native Amazon App (via Android Intent / iOS URL scheme)
+  // and desktop laptops/PCs directly to standard web browser.
+  const handleSmartRedirect = async (req: express.Request, res: express.Response) => {
+    try {
+      let rawUrl = (req.query.url as string) || '';
+      let asin = (req.query.asin as string) || '';
+      let tag = (req.query.tag as string) || '';
+      let domain = (req.query.domain as string) || 'amazon.com';
+
+      // If a raw URL was passed, try extracting ASIN and tag, and expand shortlinks if necessary
+      if (rawUrl) {
+        if (!rawUrl.startsWith('http://') && !rawUrl.startsWith('https://')) {
+          rawUrl = 'https://' + rawUrl;
+        }
+
+        // Expand shortlinks (amzn.to, a.co, etc.) to get full destination
+        if (/amzn\.to|a\.co|tinyurl|bit\.ly/i.test(rawUrl)) {
+          try {
+            const headRes = await axios.get(rawUrl, {
+              maxRedirects: 5,
+              timeout: 6000,
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+              }
+            });
+            if (headRes.request?.res?.responseUrl) {
+              rawUrl = headRes.request.res.responseUrl;
+            }
+          } catch (expandErr: any) {
+            // Keep rawUrl
+          }
+        }
+
+        if (!asin) {
+          const asinMatch = rawUrl.match(/(?:dp|gp\/product|d|product|asin)\/([A-Z0-9]{10})/i) 
+            || rawUrl.match(/(?:\/|^)([A-Z0-9]{10})(?:\/|\?|$)/i)
+            || rawUrl.match(/[?&]asin=([A-Z0-9]{10})/i);
+          if (asinMatch && asinMatch[1].length === 10) {
+            asin = asinMatch[1].toUpperCase();
+          }
+        }
+
+        if (!tag) {
+          const tagMatch = rawUrl.match(/[?&]tag=([a-zA-Z0-9_.-]+)/i);
+          if (tagMatch) tag = tagMatch[1];
+        }
+
+        const domMatch = rawUrl.match(/amazon\.([a-z.]+)/i);
+        if (domMatch) domain = `amazon.${domMatch[1]}`;
+      }
+
+      const effectiveDomain = domain || 'amazon.com';
+      const tagQuery = tag ? `?tag=${encodeURIComponent(tag)}` : '';
+      const desktopUrl = asin 
+        ? `https://www.${effectiveDomain}/dp/${asin}${tagQuery}`
+        : (rawUrl || `https://www.${effectiveDomain}`);
+
+      const userAgent = (req.headers['user-agent'] || '').toLowerCase();
+      const isAndroid = /android/i.test(userAgent);
+      const isIOS = /iphone|ipad|ipod/i.test(userAgent);
+      const isMobile = isAndroid || isIOS || /mobile/i.test(userAgent);
+
+      // Desktop / PC / Mac / Linux: Immediate redirect to standard browser
+      if (!isMobile) {
+        return res.redirect(302, desktopUrl);
+      }
+
+      // Mobile device: serve smart launch page that launches Amazon App with fallback
+      const androidIntentUrl = asin 
+        ? `intent://www.${effectiveDomain}/dp/${asin}/${tagQuery}#Intent;scheme=https;package=com.amazon.mShop.android.shopping;S.browser_fallback_url=${encodeURIComponent(desktopUrl)};end;`
+        : `intent://${desktopUrl.replace(/^https?:\/\//, '')}#Intent;scheme=https;package=com.amazon.mShop.android.shopping;S.browser_fallback_url=${encodeURIComponent(desktopUrl)};end;`;
+
+      const iosSchemeUrl = asin
+        ? `com.amazon.mobile.shopping.web://www.${effectiveDomain}/dp/${asin}${tagQuery}`
+        : `com.amazon.mobile.shopping.web://${desktopUrl.replace(/^https?:\/\//, '')}`;
+
+      const primaryAppUrl = isAndroid ? androidIntentUrl : iosSchemeUrl;
+
+      const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Opening in Amazon...</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: #0f172a;
+      color: #f8fafc;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      background: rgba(30, 41, 59, 0.85);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      backdrop-filter: blur(16px);
+      border-radius: 24px;
+      padding: 32px 24px;
+      max-width: 400px;
+      width: 100%;
+      text-align: center;
+      box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
+    }
+    .logo-container {
+      width: 72px;
+      height: 72px;
+      background: linear-gradient(135deg, #ff9900, #ff6600);
+      border-radius: 20px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin: 0 auto 20px;
+      box-shadow: 0 10px 25px -5px rgba(255, 153, 0, 0.4);
+    }
+    .logo-container svg {
+      width: 42px;
+      height: 42px;
+      fill: #ffffff;
+    }
+    h1 {
+      font-size: 20px;
+      font-weight: 700;
+      margin-bottom: 8px;
+      color: #ffffff;
+    }
+    p {
+      font-size: 14px;
+      color: #94a3b8;
+      margin-bottom: 24px;
+      line-height: 1.5;
+    }
+    .spinner {
+      width: 32px;
+      height: 32px;
+      border: 3px solid rgba(255, 153, 0, 0.2);
+      border-top-color: #ff9900;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+      margin: 0 auto 20px;
+    }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+    .btn {
+      display: block;
+      width: 100%;
+      padding: 14px 20px;
+      background: linear-gradient(135deg, #ff9900, #f59e0b);
+      color: #0f172a;
+      font-weight: 700;
+      font-size: 15px;
+      text-decoration: none;
+      border-radius: 14px;
+      margin-bottom: 12px;
+      box-shadow: 0 4px 12px rgba(255, 153, 0, 0.3);
+      transition: transform 0.15s ease;
+    }
+    .btn:active {
+      transform: scale(0.98);
+    }
+    .btn-secondary {
+      display: block;
+      width: 100%;
+      padding: 12px 20px;
+      background: rgba(255, 255, 255, 0.06);
+      color: #cbd5e1;
+      font-weight: 600;
+      font-size: 13px;
+      text-decoration: none;
+      border-radius: 12px;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      background: rgba(34, 197, 94, 0.15);
+      color: #4ade80;
+      border-radius: 20px;
+      font-size: 11px;
+      font-weight: 600;
+      margin-bottom: 16px;
+      border: 1px solid rgba(34, 197, 94, 0.3);
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo-container">
+      <svg viewBox="0 0 24 24">
+        <path d="M15.9 14.9c-.3.4-.9.6-1.5.3-1.6-.9-3.8-1.4-6.3-1.4-1.7 0-3.3.3-4.5.8-.5.2-1.1 0-1.3-.5-.2-.5 0-1.1.5-1.3 1.5-.6 3.3-1 5.3-1 2.8 0 5.2.5 7.1 1.6.5.3.6.9.4 1.5zm2.5-3.3c-.4.5-1.1.7-1.7.3-2.1-1.3-4.8-1.9-8-1.9-2.1 0-4.1.3-5.6 1-.6.3-1.3.1-1.6-.5-.3-.6-.1-1.3.5-1.6 1.8-.8 4.1-1.2 6.7-1.2 3.6 0 6.6.7 9 2.1.6.4.7 1.2.3 1.8zM20.8 7.6c-.5.6-1.3.8-2 .4-2.7-1.6-6.1-2.4-10.1-2.4-2.6 0-5.1.4-7 1.2-.7.3-1.6 0-1.9-.7-.3-.7 0-1.6.7-1.9 2.3-1 5.1-1.5 8.2-1.5 4.5 0 8.3.9 11.4 2.8.7.4.9 1.3.7 2.1z"/>
+      </svg>
+    </div>
+    <div class="badge">✓ PRIME DEEP LINK VERIFIED</div>
+    <h1>Launching Amazon App</h1>
+    <p>Opening product directly in your Amazon app for the fastest checkout...</p>
+    <div class="spinner"></div>
+    <a id="appBtn" href="${primaryAppUrl}" class="btn">Open in Amazon App</a>
+    <a id="browserBtn" href="${desktopUrl}" class="btn-secondary">Continue in Browser</a>
+  </div>
+
+  <script>
+    (function() {
+      var appUrl = ${JSON.stringify(primaryAppUrl)};
+      var fallbackUrl = ${JSON.stringify(desktopUrl)};
+      var isAndroid = ${JSON.stringify(isAndroid)};
+      var isIOS = ${JSON.stringify(isIOS)};
+
+      // Attempt immediate app launch
+      try {
+        if (isAndroid) {
+          window.location.href = appUrl;
+        } else if (isIOS) {
+          window.location = appUrl;
+        } else {
+          window.location.href = appUrl;
+        }
+      } catch (e) {}
+
+      // Fallback timer if app is not installed
+      var timer = setTimeout(function() {
+        if (!document.hidden) {
+          window.location.replace(fallbackUrl);
+        }
+      }, 1400);
+
+      document.addEventListener('visibilitychange', function() {
+        if (document.hidden) {
+          clearTimeout(timer);
+        }
+      });
+    })();
+  </script>
+</body>
+</html>`;
+
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(html);
+    } catch (err: any) {
+      console.error('Smart redirect error:', err);
+      res.redirect(302, 'https://www.amazon.com');
+    }
+  };
+
+  app.get('/open', handleSmartRedirect);
+  app.get('/r', handleSmartRedirect);
+
+  app.post('/api/resolve-link', async (req, res) => {
+    try {
+      const { url } = req.body;
+      if (!url) return res.status(400).json({ error: 'URL is required' });
+
+      let resolvedUrl = url;
+      if (/amzn\.to|a\.co|tinyurl|bit\.ly/i.test(url)) {
+        try {
+          const headRes = await axios.get(url, {
+            maxRedirects: 5,
+            timeout: 6000,
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+            }
+          });
+          if (headRes.request?.res?.responseUrl) {
+            resolvedUrl = headRes.request.res.responseUrl;
+          }
+        } catch (e) {}
+      }
+
+      let asin: string | null = null;
+      let tag: string | null = null;
+      let domain = 'amazon.com';
+
+      const asinMatch = resolvedUrl.match(/(?:dp|gp\/product|d|product|asin)\/([A-Z0-9]{10})/i) 
+        || resolvedUrl.match(/(?:\/|^)([A-Z0-9]{10})(?:\/|\?|$)/i)
+        || resolvedUrl.match(/[?&]asin=([A-Z0-9]{10})/i);
+      if (asinMatch && asinMatch[1].length === 10) {
+        asin = asinMatch[1].toUpperCase();
+      }
+
+      const tagMatch = resolvedUrl.match(/[?&]tag=([a-zA-Z0-9_.-]+)/i);
+      if (tagMatch) tag = tagMatch[1];
+
+      const domMatch = resolvedUrl.match(/amazon\.([a-z.]+)/i);
+      if (domMatch) domain = `amazon.${domMatch[1]}`;
+
+      const origin = `${req.protocol}://${req.get('host')}`;
+      const smartRedirectUrl = asin 
+        ? `${origin}/open?asin=${asin}${tag ? `&tag=${encodeURIComponent(tag)}` : ''}${domain !== 'amazon.com' ? `&domain=${domain}` : ''}`
+        : `${origin}/open?url=${encodeURIComponent(url)}`;
+
+      res.json({
+        asin,
+        tag,
+        domain,
+        resolvedUrl,
+        smartRedirectUrl
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+
   app.post('/api/scrape', async (req, res) => {
     let { url, apiKey: customApiKey, scraperProvider = 'scrapingbee' } = req.body;
     if (!url) {
@@ -807,6 +1213,20 @@ async function startServer() {
 
     if (!url.startsWith('http://') && !url.startsWith('https://')) {
       url = 'https://' + url;
+    }
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(url);
+    } catch {
+      return res.status(400).json({ error: 'A valid Amazon product URL is required' });
+    }
+    const amazonHost = parsedUrl.hostname.toLowerCase().replace(/^www\./, '');
+    if (parsedUrl.protocol !== 'https:' || (!amazonHost.startsWith('amazon.') && !amazonHost.endsWith('.amazon.com'))) {
+      return res.status(400).json({ error: 'Only HTTPS Amazon product URLs are supported' });
+    }
+    if (!new Set(['scrapingbee', 'scrapfly', 'crawbase']).has(scraperProvider)) {
+      scraperProvider = 'scrapingbee';
     }
 
     try {
@@ -971,16 +1391,62 @@ async function startServer() {
                     || 'Amazon Product';
       }
       
-      const productDescription = $('#feature-bullets').text().trim() 
+      let productDescription = $('#feature-bullets').text().trim() 
                               || $('#productDescription').text().trim() 
                               || $('meta[name="description"]').attr('content')?.trim() 
                               || '';
-      
-      // Combine heavily truncated description into title so the AI has rich product context even if the title is generic
+
+      // ── Scrape Key Feature Bullets ──
+      const featureBullets: string[] = [];
+      $('#feature-bullets li span.a-list-item, #featurebullets_feature_div li span.a-list-item').each((_, el) => {
+        const t = $(el).text().trim();
+        if (t && t.length > 5 && !t.toLowerCase().includes('make sure this fits')) {
+          featureBullets.push(t.replace(/\s+/g, ' '));
+        }
+      });
+
+      // ── Scrape Technical Specifications Table ──
+      const specsList: string[] = [];
+      $('#productDetails_techSpec_section_1 tr, #prodDetails table tr, table.techSpecRow tr, #technicalSpecifications_section_1 tr').each((_, el) => {
+        const key = $(el).find('th').text().trim().replace(/\s+/g, ' ');
+        const val = $(el).find('td').text().trim().replace(/\s+/g, ' ');
+        if (key && val && key.length < 40 && val.length < 100) {
+          specsList.push(`${key}: ${val}`);
+        }
+      });
+
+      // ── Scrape Real Customer Review Sentiment & Feedback ──
+      let reviewsSummary = '';
+      const aiSummary = $('#cr-summarization-attributes-list, [data-hook="cr-insights-widget"], #cr-summarization-attributes-section, .cr-product-aspect-list').text().trim().replace(/\s+/g, ' ');
+      if (aiSummary) {
+        reviewsSummary = aiSummary.substring(0, 400);
+      }
+
+      const userReviewSnippets: string[] = [];
+      $('[data-hook="review-body"] span, .review-text-content span').each((_, el) => {
+        const text = $(el).text().trim().replace(/\s+/g, ' ');
+        if (text && text.length > 25 && !text.includes('The media could not be loaded')) {
+          userReviewSnippets.push(text.substring(0, 200));
+        }
+      });
+
+      // Combine title, highlights, hardware specs, and real customer sentiment for rich AI context
       let fullContext = productTitle;
-      if (productDescription) {
-        const cleanDesc = productDescription.replace(/\s+/g, ' ').substring(0, 500);
-        fullContext = `${productTitle}. Product Details: ${cleanDesc}`;
+      if (featureBullets.length > 0) {
+        fullContext += `. Key Highlights: ${featureBullets.slice(0, 4).join('; ')}`;
+      } else if (productDescription) {
+        const cleanDesc = productDescription.replace(/\s+/g, ' ').substring(0, 400);
+        fullContext += `. Product Details: ${cleanDesc}`;
+      }
+
+      if (specsList.length > 0) {
+        fullContext += `. Hardware Specs: ${specsList.slice(0, 6).join(', ')}`;
+      }
+
+      if (reviewsSummary) {
+        fullContext += `. What Real Buyers Say: ${reviewsSummary}`;
+      } else if (userReviewSnippets.length > 0) {
+        fullContext += `. Verified Owner Feedback: ${userReviewSnippets.slice(0, 2).join(' | ')}`;
       }
 
       const getHighResUrl = (url: string): string => {
@@ -1054,30 +1520,91 @@ async function startServer() {
         return src;
       };
 
-      // Amazon main images usually in #altImages or #imgTagWrapperId (Product Pages)
-      // Also check #main-image-container for some categories and A+ content
+      // ── JSON-LD Structured Data Parsing ──
+      $('script[type="application/ld+json"]').each((_, el) => {
+        try {
+          const raw = $(el).html();
+          if (!raw) return;
+          const json = JSON.parse(raw);
+          const dataArr = Array.isArray(json) ? json : [json];
+          for (const item of dataArr) {
+            if (item && typeof item === 'object') {
+              if (item.name && (!productTitle || productTitle === 'Amazon Product')) {
+                productTitle = String(item.name).trim();
+              }
+              if (item.description && !productDescription) {
+                productDescription = String(item.description).trim();
+              }
+              if (item.image) {
+                const imgList = Array.isArray(item.image) ? item.image : [item.image];
+                imgList.forEach((img: any) => {
+                  const u = typeof img === 'string' ? img : img?.url;
+                  if (u && typeof u === 'string' && u.startsWith('http')) {
+                    mainImages.push({ src: getHighResUrl(u), alt: productTitle });
+                  }
+                });
+              }
+            }
+          }
+        } catch {}
+      });
+
+      // ── Scrape Main Images, A+ Brand Content & Customer Review Photos ──
       const selectors = [
         '#altImages img', 
         '#imgTagWrapperId img', 
         '.imgTagWrapper img', 
         '#main-image-container img',
+        '#landingImage',
+        // A+ Brand Enhanced Content & Lifestyle Imagery
         '.aplus-v2 img',
-        '#landingImage'
+        '.aplus-module img',
+        '#aplus img',
+        '#dpx-aplus-product-description_feature_div img',
+        '.premium-aplus img',
+        // Customer Review Images & Verified Purchaser Photos
+        'div[data-hook="cr-media-desktop"] img',
+        'div#cr-media-desktop-view img',
+        'div.review-image-tile img',
+        'div.cr-media-gallery img',
+        'div#review-image-gallery img',
+        'div[data-hook="review-media-gallery"] img',
+        'div.review-image-container img',
+        'a[data-hook="review-image-thumbnail"] img',
+        'div#cm-cr-dp-review-list img',
+        '#customer-reviews-image-gallery img'
       ].join(', ');
 
       $(selectors).each((i, el) => {
-        // Skip video thumbnail images
+        // Skip video thumbnail play icons
         if (isVideoThumbnail(el)) return;
 
         const dynamic = $(el).attr('data-a-dynamic-image');
         const src = $(el).attr('data-old-hires') || dynamic || $(el).attr('src');
         const alt = $(el).attr('alt') || '';
         
-        if (src && !src.includes('transparent-pixel') && !isVideoUrl(src)) {
+        if (src && !src.includes('transparent-pixel') && !src.includes('sprite') && !src.includes('icon') && !isVideoUrl(src)) {
             let finalSrc = getBestImageFromDynamic(src);
             if (finalSrc && finalSrc.trim()) {
               mainImages.push({ src: getHighResUrl(finalSrc), alt });
             }
+        }
+      });
+
+      // ── Scrape High-Res Image URLs Embedded in Page Scripts & JSON Blobs ──
+      $('script').each((_, el) => {
+        const scriptContent = $(el).html() || '';
+        if (scriptContent.includes('media-amazon.com') || scriptContent.includes('images-amazon.com')) {
+          // Look for Amazon CDN image IDs
+          const imgMatches = scriptContent.match(/https?:\/\/[^"'\s\\]+?(?:media-amazon|images-amazon)\.com\/images\/I\/[^"'\s\\]+?\.(?:jpg|jpeg|png|webp)/gi);
+          if (imgMatches) {
+            imgMatches.forEach(m => {
+              const clean = m.replace(/\\u002F/g, '/').replace(/\\/g, '').split(/[?#]/)[0];
+              if (!clean.includes('sprite') && !clean.includes('icon') && !clean.includes('play-icon') && !clean.includes('badge') && !clean.includes('transparent-pixel')) {
+                mainImages.push({ src: getHighResUrl(clean), alt: productTitle });
+              }
+            });
+          }
         }
       });
 
@@ -1093,45 +1620,43 @@ async function startServer() {
         }
       });
 
-      // ── EXTRACT PRODUCT VIDEOS ──────────────────────────────────────────────
+      // ── EXTRACT PRODUCT VIDEOS (Customer Review Videos & Seller Demos) ─────
       const productVideos: string[] = [];
-      console.log('Extracting product videos from Amazon page...');
+      console.log('Extracting product and reviewer videos from Amazon page...');
       
-      // Method 1: Look for video URLs in script tags
+      // Method 1: Look for video URLs (MP4 / M3U8) in script tags and JSON payloads
       $('script').each((i, el) => {
         const content = $(el).html() || '';
-        if (content.includes('videoUrl') || content.includes('mp4')) {
+        if (content.includes('media-amazon.com') && (content.includes('.mp4') || content.includes('videoUrl') || content.includes('streamingUrl') || content.includes('.m3u8'))) {
           // Priority 1: Direct MP4 links
-          const mp4Matches = content.match(/https?:\/\/[^"']+\.mp4[^"']*/g);
+          const mp4Matches = content.match(/https?:\/\/[^"'\s\\]+?\.mp4[^"'\s\\]*/gi);
           if (mp4Matches) {
             mp4Matches.forEach(m => {
-              const clean = m.split(/[?#]/)[0]; // strip params
+              const clean = m.replace(/\\u002F/g, '/').replace(/\\/g, '').split(/[?#]/)[0];
               if (clean.includes('media-amazon.com') && !productVideos.includes(clean)) {
                 productVideos.push(clean);
               }
             });
           }
           
-          // Priority 2: Other video formats if no MP4 found yet
-          if (productVideos.length < 3) {
-            const otherMatches = content.match(/https?:\/\/[^"']+\.(?:webm|m3u8)[^"']*/g);
-            if (otherMatches) {
-              otherMatches.forEach(m => {
-                const clean = m.split(/[?#]/)[0];
-                if (clean.includes('media-amazon.com') && !productVideos.includes(clean)) {
-                  productVideos.push(clean);
-                }
-              });
-            }
+          // Priority 2: Streaming M3U8 video playlists
+          const m3u8Matches = content.match(/https?:\/\/[^"'\s\\]+?\.m3u8[^"'\s\\]*/gi);
+          if (m3u8Matches) {
+            m3u8Matches.forEach(m => {
+              const clean = m.replace(/\\u002F/g, '/').replace(/\\/g, '').split(/[?#]/)[0];
+              if (clean.includes('media-amazon.com') && !productVideos.includes(clean)) {
+                productVideos.push(clean);
+              }
+            });
           }
         }
       });
 
-      // Method 2: Look for video elements
-      $('[data-video-url], video source, video').each((i, el) => {
-        const src = $(el).attr('data-video-url') || $(el).attr('src');
+      // Method 2: Look for video elements and data attributes
+      $('[data-video-url], [data-video-manifest], [data-video], video source, video').each((i, el) => {
+        const src = $(el).attr('data-video-url') || $(el).attr('data-video-manifest') || $(el).attr('src') || $(el).attr('data-video');
         if (src && isVideoUrl(src)) {
-          const clean = src.split(/[?#]/)[0];
+          const clean = src.replace(/\\u002F/g, '/').replace(/\\/g, '').split(/[?#]/)[0];
           if (!productVideos.includes(clean)) {
             productVideos.push(clean);
           }
@@ -1145,7 +1670,7 @@ async function startServer() {
         return 0;
       });
 
-      console.log(`Found ${sortedVideos.length} potential product video(s)`);
+      console.log(`Found ${sortedVideos.length} potential product video(s) and ${mainImages.length} raw images`);
 
       // Deduplicate
       const uniqueMain = Array.from(new Map(mainImages.map(item => [item.src, item])).values());
@@ -1155,7 +1680,7 @@ async function startServer() {
         productTitle: fullContext, 
         mainImages: uniqueMain, 
         relatedImages: uniqueRelated,
-        productVideos: sortedVideos.slice(0, 5) // Return top 5 videos
+        productVideos: sortedVideos.slice(0, 10) // Return up to 10 product videos
       });
     } catch (error: any) {
       console.error('Scraping error:', error.message);
@@ -1184,6 +1709,10 @@ async function startServer() {
       clearTimeout(routeTimer);
       return res.status(400).json({ error: 'Prompt is required' });
     }
+    if (typeof prompt !== 'string' || prompt.length > 30_000) {
+      clearTimeout(routeTimer);
+      return res.status(413).json({ error: 'Prompt must be a string of 30,000 characters or fewer' });
+    }
 
     const providers = buildAiProviders();
     const ordered = orderAiProviders(provider, providers);
@@ -1191,7 +1720,7 @@ async function startServer() {
     if (ordered.length === 0) {
       return res.status(500).json({
         error:
-          'No AI provider API keys configured. Set GROQ_API_KEY, GEMINI_API_KEY, and/or CLOUDFLARE_API_KEY + CLOUDFLARE_ACCOUNT_ID.',
+          'No AI provider API keys found! Please open your .env file in your editor, add your GEMINI_API_KEY, CEREBRAS_API_KEY, MISTRAL_API_KEY, or OPENROUTER_API_KEY, and press Ctrl+S to save the file.',
       });
     }
 
@@ -1215,7 +1744,8 @@ async function startServer() {
         }, {
           headers: {
             'Authorization': `Bearer ${p.key}`,
-            'Content-Type': 'application/json'
+            'Content-Type': 'application/json',
+            ...(p.extraHeaders || {})
           },
           timeout: 25000, // 25s per provider — fast failover; client abort guard is 60s
         });
@@ -1246,9 +1776,41 @@ async function startServer() {
     res.status(502).json({ error: `All AI providers failed. Summary of errors: ${errors.join(' | ')}` });
   });
 
+  // ── TechLens Website Integration ───────────────────────────────────────────
+  // POST /api/notify-techlens  → fires webhook to techlens.store after YouTube upload
+  // Call this from App.tsx or CI pipeline right after a successful YouTube upload.
+  // Body: { youtubeId, title, channelName, productAsin? }
+  app.post('/api/notify-techlens', async (req, res) => {
+    const { youtubeId, title, channelName, productAsin } = req.body;
+    const webhookUrl = process.env.TECHLENS_WEBHOOK_URL || 'https://techlens.store/api/webhook/video';
+    const webhookSecret = process.env.TECHLENS_WEBHOOK_SECRET;
+
+    if (!webhookUrl || !webhookSecret) {
+      return res.status(400).json({ error: 'TECHLENS_WEBHOOK_URL or TECHLENS_WEBHOOK_SECRET not set in .env' });
+    }
+    if (!youtubeId || !title || !channelName) {
+      return res.status(400).json({ error: 'youtubeId, title, and channelName are required' });
+    }
+
+    try {
+      const response = await axios.post(webhookUrl, {
+        youtubeId, title, channelName, productAsin, webhookSecret,
+      }, { timeout: 15_000 });
+      console.log(`[TechLens] ✓ Webhook sent for "${title}" (${youtubeId}) → ${response.data?.videoId}`);
+      return res.json({ success: true, message: `Video synced to TechLens: ${title}` });
+    } catch (err: any) {
+      const msg = err.response?.data?.error || err.message;
+      console.error(`[TechLens] ✗ Webhook failed: ${msg}`);
+      return res.status(500).json({ error: `TechLens webhook failed: ${msg}` });
+    }
+  });
+
   // ── CI job file serving (headless render pipeline) ─────────────────────────
+
   app.get('/api/ci/jobs/:jobId/manifest', (req, res) => {
-    const manifestPath = path.join(CI_WORKSPACE, req.params.jobId, 'manifest.json');
+    const jobPath = getSafeCiJobPath(req.params.jobId);
+    if (!jobPath) return res.status(400).json({ error: 'Invalid job id' });
+    const manifestPath = path.join(jobPath, 'manifest.json');
     if (!fs.existsSync(manifestPath)) {
       return res.status(404).json({ error: 'Job not found' });
     }
@@ -1256,7 +1818,9 @@ async function startServer() {
   });
 
   app.get('/api/ci/jobs/:jobId/audio.mp3', (req, res) => {
-    const audioPath = path.join(CI_WORKSPACE, req.params.jobId, 'audio.mp3');
+    const jobPath = getSafeCiJobPath(req.params.jobId);
+    if (!jobPath) return res.status(400).send('Invalid job id');
+    const audioPath = path.join(jobPath, 'audio.mp3');
     if (!fs.existsSync(audioPath)) {
       return res.status(404).send('Audio not found');
     }
@@ -1265,12 +1829,109 @@ async function startServer() {
   });
 
   app.get('/api/ci/jobs/:jobId/status', (req, res) => {
-    const statusPath = path.join(CI_WORKSPACE, req.params.jobId, 'status.json');
+    const jobPath = getSafeCiJobPath(req.params.jobId);
+    if (!jobPath) return res.status(400).json({ error: 'Invalid job id' });
+    const statusPath = path.join(jobPath, 'status.json');
     if (!fs.existsSync(statusPath)) {
       return res.json({ status: 'pending' });
     }
     res.sendFile(statusPath);
   });
+
+  // ── Universal Amazon Smart Deep-Link Redirect Gateway ──────────────────────
+  // Intelligently routes:
+  // • Android mobile/tablet: launches Amazon Shopping app package directly via Android Intent
+  // • iOS mobile/tablet (iPhone/iPad): opens Amazon app scheme with seamless web fallback
+  // • Desktop / Laptop: 302 redirects to Amazon desktop store in standard browser
+  app.get('/open', (req, res) => {
+    const rawAsin = (req.query.asin as string || '').trim().toUpperCase();
+    const rawTag = (req.query.tag as string || '').trim();
+    const rawDomain = (req.query.domain as string || 'amazon.com').trim().toLowerCase().replace(/^www\./, '');
+    const rawUrl = (req.query.url as string || '').trim();
+
+    const domain = rawDomain.startsWith('amazon.') ? rawDomain : 'amazon.com';
+    let asin = rawAsin;
+    let tag = rawTag;
+
+    // If raw URL is passed, extract ASIN and tag
+    if (!asin && rawUrl) {
+      const match = rawUrl.match(/(?:dp|gp\/product|d|product|asin)\/([A-Z0-9]{10})/i) ||
+                    rawUrl.match(/(?:\/|^)([A-Z0-9]{10})(?:\/|\?|$)/i);
+      if (match) asin = match[1].toUpperCase();
+      const tagMatch = rawUrl.match(/[?&]tag=([a-zA-Z0-9_.-]+)/i);
+      if (tagMatch) tag = tagMatch[1];
+    }
+
+    const tagParam = tag ? `?tag=${encodeURIComponent(tag)}` : '';
+    const desktopUrl = asin
+      ? `https://www.${domain}/dp/${asin}${tagParam}`
+      : (rawUrl || `https://www.${domain}`);
+
+    const userAgent = (req.headers['user-agent'] || '').toLowerCase();
+    const isAndroid = /android/i.test(userAgent);
+    const isIOS = /iphone|ipad|ipod/i.test(userAgent);
+
+    if (isAndroid && asin) {
+      // Android Intent scheme targeting official Amazon Shopping app
+      const intentUrl = `intent://www.${domain}/dp/${asin}/${tagParam}#Intent;scheme=https;package=com.amazon.mShop.android.shopping;S.browser_fallback_url=${encodeURIComponent(desktopUrl)};end;`;
+      
+      return res.send(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Opening Amazon App...</title>
+  <meta http-equiv="refresh" content="0;url=${intentUrl}">
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #fff; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; text-align: center; }
+    .btn { display: inline-block; background: #f59e0b; color: #000; font-weight: 700; padding: 14px 28px; border-radius: 9999px; text-decoration: none; margin-top: 20px; font-size: 16px; box-shadow: 0 4px 14px rgba(245,158,11,0.4); }
+  </style>
+</head>
+<body>
+  <h2>Redirecting to Amazon App...</h2>
+  <p>If the app does not open automatically, tap below:</p>
+  <a class="btn" href="${intentUrl}">Open in Amazon App</a>
+  <p style="margin-top: 15px; font-size: 13px; opacity: 0.7;"><a href="${desktopUrl}" style="color: #93c5fd;">Open in Web Browser</a></p>
+  <script>
+    window.location.href = ${JSON.stringify(intentUrl)};
+    setTimeout(function() { window.location.href = ${JSON.stringify(desktopUrl)}; }, 2500);
+  </script>
+</body>
+</html>`);
+    }
+
+    if (isIOS && asin) {
+      // iOS app URL scheme
+      const iosAppUrl = `com.amazon.mobile.shopping.web://www.${domain}/dp/${asin}${tagParam}`;
+      
+      return res.send(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Opening Amazon App...</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0f172a; color: #fff; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 20px; text-align: center; }
+    .btn { display: inline-block; background: #f59e0b; color: #000; font-weight: 700; padding: 14px 28px; border-radius: 9999px; text-decoration: none; margin-top: 20px; font-size: 16px; box-shadow: 0 4px 14px rgba(245,158,11,0.4); }
+  </style>
+</head>
+<body>
+  <h2>Redirecting to Amazon App...</h2>
+  <p>If the app does not open automatically, tap below:</p>
+  <a class="btn" href="${iosAppUrl}">Open in Amazon App</a>
+  <p style="margin-top: 15px; font-size: 13px; opacity: 0.7;"><a href="${desktopUrl}" style="color: #93c5fd;">Open in Web Browser</a></p>
+  <script>
+    window.location.href = ${JSON.stringify(iosAppUrl)};
+    setTimeout(function() { window.location.href = ${JSON.stringify(desktopUrl)}; }, 1500);
+  </script>
+</body>
+</html>`);
+    }
+
+    // Standard Desktop / Laptop Browser: direct 302 redirect
+    return res.redirect(302, desktopUrl);
+  });
+
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -1299,7 +1960,9 @@ async function startServer() {
 
     if (!isCI && process.env.OPEN_BROWSER !== 'false') {
       console.log('Opening browser...');
-      const command = process.platform === 'win32' ? `start "" "${url}"` : `open "${url}"`;
+      const command = process.platform === 'win32'
+        ? `powershell -Command "Start-Process '${url}'"`
+        : `open "${url}"`;
       exec(command, { windowsHide: true });
     }
   });
@@ -1307,10 +1970,11 @@ async function startServer() {
   server.on('error', (e: any) => {
     if (e.code === 'EADDRINUSE') {
       console.log('Server is already running. Opening browser...');
-      if (process.env.NODE_ENV === 'production') {
-        const url = `http://localhost:${PORT}`;
-        exec(`start "" "${url}"`, { windowsHide: true });
-      }
+      const url = `http://127.0.0.1:${PORT}`;
+      const command = process.platform === 'win32'
+        ? `powershell -Command "Start-Process '${url}'"`
+        : `open "${url}"`;
+      exec(command, { windowsHide: true });
       setTimeout(() => process.exit(0), 1000);
     } else {
       console.error(e);

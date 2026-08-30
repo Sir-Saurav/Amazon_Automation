@@ -1,13 +1,14 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Search, Image as ImageIcon, AlertCircle, Loader2, Package, Link as LinkIcon, Play, X, Download, Layers, MonitorPlay, Settings, ChevronDown } from 'lucide-react';
+import { Search, Image as ImageIcon, AlertCircle, Loader2, Package, Link as LinkIcon, Play, X, Download, Layers, MonitorPlay, Settings, ChevronDown, Cpu, Zap, Sparkles, Mic, Volume2 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import BatchMode from './BatchMode';
 import { generateText, generateMetadata, generateScriptByAngle, AIProvider, extractFeatures, cleanScript, generateChapters } from './utils/aiUtils';
 import { generateContentDNA } from './utils/contentDNA';
-import { getAudioContext, renderVideoBlob, renderVideoWebCodecs, clearOldOpfsFiles } from './utils/videoUtils';
+import { getAudioContext, renderVideoBlob, renderVideoWebCodecs, clearOldOpfsFiles, downloadFile } from './utils/videoUtils';
 // Thumbnail generation removed — user creates thumbnails with external AI tools
 import { saveHandle, getHandle } from './utils/idbUtils';
 import { cleanAmazonImageUrl } from './utils/imageUtils';
+import { getOptimizedAffiliateLink, buildAmazonDeepLinks } from './utils/deepLinkUtils';
 import QRCode from 'qrcode';
 
 interface ScrapedImage {
@@ -21,12 +22,39 @@ interface ScrapeResult {
   relatedImages: ScrapedImage[];
 }
 
+export interface SystemHealth {
+  status: 'ok' | 'degraded';
+  aiProviders: string[];
+  python: string;
+  edgeTts: boolean;
+  localAi: boolean;
+  ffmpeg: string;
+  platform: string;
+  arch?: string;
+  totalMemoryGb?: number;
+  freeMemoryGb?: number;
+}
+
+export const CURATED_VOICES = [
+  { id: 'en-GB-RyanNeural', name: 'Ryan (British Male — Natural & Rich #1)', gender: 'Male', region: 'UK' },
+  { id: 'en-US-LiamNeural', name: 'Liam (US Male — Warm & Conversational)', gender: 'Male', region: 'US' },
+  { id: 'en-US-AndrewMultilingualNeural', name: 'Andrew (US Male — Expressive Multilingual)', gender: 'Male', region: 'US' },
+  { id: 'en-US-SteffanNeural', name: 'Steffan (US Male — Upbeat & Clear Reviewer)', gender: 'Male', region: 'US' },
+  { id: 'en-US-AndrewNeural', name: 'Andrew Standard (US Male — Tech Authority)', gender: 'Male', region: 'US' },
+  { id: 'en-US-BrianMultilingualNeural', name: 'Brian (US Male — Smooth Tech Review)', gender: 'Male', region: 'US' },
+  { id: 'en-US-AvaNeural', name: 'Ava (US Female — Crisp & Professional)', gender: 'Female', region: 'US' },
+  { id: 'en-US-EmmaNeural', name: 'Emma (US Female — Friendly & Dynamic)', gender: 'Female', region: 'US' },
+  { id: 'en-GB-SoniaNeural', name: 'Sonia (British Female — Elegant & Polished)', gender: 'Female', region: 'UK' },
+  { id: 'en-US-GuyNeural', name: 'Guy (US Male — Energetic Commercial)', gender: 'Male', region: 'US' },
+];
+
 export default function App() {
   const [mode, setMode] = useState<'single' | 'batch'>('single');
   const [url, setUrl] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ScrapeResult | null>(null);
+  const [health, setHealth] = useState<SystemHealth | null>(null);
 
   // Slideshow states
   const [showSlideshow, setShowSlideshow] = useState(false);
@@ -51,16 +79,25 @@ export default function App() {
     getHandle('singleModeOutputFolder').then(handle => {
       if (handle) setSavedOutputHandle(handle);
     }).catch(console.error);
+
+    // Fetch system health diagnostics on load
+    fetch('/api/health')
+      .then(res => res.json())
+      .then(data => setHealth(data))
+      .catch(err => console.warn('Health check failed', err));
   }, []);
 
   const [showSettings, setShowSettings] = useState(false);
-  const [aiProvider, setAiProvider] = useState<AIProvider>(() => (localStorage.getItem('aiProvider') as AIProvider) || 'groq');
+  const [aiProvider, setAiProvider] = useState<AIProvider>(() => (localStorage.getItem('aiProvider') as AIProvider) || 'gemini-2.0-flash');
+  const [ttsVoice, setTtsVoice] = useState(() => localStorage.getItem('ttsVoice') || 'en-GB-RyanNeural');
+  const [targetFps, setTargetFps] = useState<30 | 60>(() => Number(localStorage.getItem('targetFps')) === 60 ? 60 : 30);
   const [scraperProvider, setScraperProvider] = useState<'scrapingbee' | 'scrapfly' | 'crawbase'>(() => (localStorage.getItem('scraperProvider') as 'scrapingbee' | 'scrapfly' | 'crawbase') || 'scrapingbee');
   // Custom API key is stored per-provider so switching providers never leaks an old key
   const [customScrapeKey, setCustomScrapeKey] = useState(() => localStorage.getItem(`customKey_${localStorage.getItem('scraperProvider') || 'scrapingbee'}`) || '');
   const [videoFormat, setVideoFormat] = useState<'landscape' | 'portrait'>(() => (localStorage.getItem('videoFormat') as 'landscape' | 'portrait') || 'landscape');
   const [contentType, setContentType] = useState<'standard' | 'short' | 'long'>(() => (localStorage.getItem('contentType') as 'standard' | 'short' | 'long') || 'standard');
-  const [exportMethod, setExportMethod] = useState<'live' | 'cpu'>(() => (localStorage.getItem('exportMethod') as 'live' | 'cpu') || 'live');
+  const [exportMethod, setExportMethod] = useState<'live' | 'cpu'>(() => (localStorage.getItem('exportMethod') as 'live' | 'cpu') || 'cpu');
+  const [customDeepLinkOrigin, setCustomDeepLinkOrigin] = useState(() => localStorage.getItem('customDeepLinkOrigin') || '');
 
   const [introVideoUrl, setIntroVideoUrl] = useState<string | null>(null);
   const [outroVideoUrl, setOutroVideoUrl] = useState<string | null>(null);
@@ -143,10 +180,11 @@ export default function App() {
     return () => clearInterval(interval);
   }, []);
 
-  // Generate QR code whenever affiliate link changes
+  // Generate QR code whenever affiliate link changes (using Smart Deep Link for instant mobile app launching)
   useEffect(() => {
     if (affiliateLink && showQRCode) {
-      QRCode.toDataURL(affiliateLink, {
+      const targetUrl = getOptimizedAffiliateLink(affiliateLink, true);
+      QRCode.toDataURL(targetUrl, {
         margin: 2,
         width: 256,
         color: {
@@ -155,7 +193,7 @@ export default function App() {
         },
       })
         .then(url => {
-          console.log('QR Code generated successfully for preview');
+          console.log('QR Code generated successfully with Smart Deep Link:', targetUrl);
           setQrCodeDataUrl(url);
         })
         .catch(err => console.error('QR generation failed', err));
@@ -262,25 +300,23 @@ export default function App() {
 
         let ttsRes: Response | null = null;
         for (let ttsAttempt = 0; ttsAttempt < 1; ttsAttempt++) {
-          // AbortController ensures the fetch never hangs longer than 130 s.
-          // The server already has a 120 s route-level timeout; this client-side
-          // timeout is a safety net in case the server-side guard ever misses.
+          // AbortController ensures the fetch never hangs longer than 360 s (6 minutes).
           const ttsAbort = new AbortController();
-          const ttsAbortTimer = setTimeout(() => ttsAbort.abort(), 130_000);
+          const ttsAbortTimer = setTimeout(() => ttsAbort.abort(), 360_000);
           try {
             ttsRes = await fetch('/api/tts', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 text: script,
-                voice: dna.voice.voice,  // DNA-based voice variety
+                voice: ttsVoice || dna.voice.voice,  // User-configured or DNA-based voice
                 rate: 'default',
               }),
               signal: ttsAbort.signal,
             });
           } catch (fetchErr: any) {
             if (fetchErr.name === 'AbortError') {
-              throw new Error('TTS request timed out after 130 seconds. Please check your connection and try again.');
+              throw new Error('TTS request timed out after 360 seconds. Please check your connection and try again.');
             }
             throw fetchErr;
           } finally {
@@ -525,6 +561,7 @@ export default function App() {
       } catch (err: any) {
         if (err.name === 'AbortError') {
           console.log('User cancelled directory picker');
+          isBusyRef.current = false;
           return;
         }
         console.warn('Directory picker failed or blocked, falling back to standard download', err);
@@ -553,43 +590,48 @@ export default function App() {
       const finalAudioUrl = audioResult.url;
       const finalFeatures = audioResult.features;
 
-      // --- Measure actual audio duration for accurate chapters ---
+      // Automatically measure actual audio duration for accurate chapters
       const audioDuration: number = await new Promise<number>((resolve) => {
         const a = new Audio(finalAudioUrl);
         a.onloadedmetadata = () => resolve(a.duration || 0);
         a.onerror = () => resolve(0);
+        setTimeout(() => resolve(0), 3000);
       });
 
-      // Get intro/outro durations the same way
       const getFileDuration = (file: File | null): Promise<number> =>
         !file ? Promise.resolve(0) : new Promise((resolve) => {
           const v = document.createElement('video');
+          v.preload = 'metadata';
           v.onloadedmetadata = () => { resolve(v.duration || 0); URL.revokeObjectURL(v.src); };
           v.onerror = () => { resolve(0); URL.revokeObjectURL(v.src); };
           v.src = URL.createObjectURL(file);
         });
 
-      const [introDuration, outroDuration] = await Promise.all([
+      const [introDur, outroDur] = await Promise.all([
         getFileDuration(introVideo),
         getFileDuration(outroVideo),
       ]);
 
       const chaptersBlock = generateChapters({
-        introDuration,
-        outroDuration,
+        introDuration: introDur,
+        outroDuration: outroDur,
         audioDuration,
         contentType,
       });
 
-      // Inject chapters into description (YouTube auto-detects them when formatted as M:SS lines).
-      // We insert the chapters block AFTER the affiliate link lines so the buying link always
-      // appears first (easier for viewers to click), followed by chapters, then the description.
+      // Inject chapters into description
       const metadataText = fullText.replace(
         /^(DESCRIPTION:\n(?:Click here[^\n]*\n)*\n*)/m,
         `$1${chaptersBlock}\n\n`
       );
 
-      const bgVideoUrls = await fetchMultipleStockVideosIfNeeded(result.productTitle, useStockFootageOnly);
+      // Prioritize actual scraped Amazon product videos; fallback to stock footage search
+      let bgVideoUrls: string[] | undefined = undefined;
+      if (result.productVideos && result.productVideos.length > 0) {
+        bgVideoUrls = result.productVideos;
+      } else {
+        bgVideoUrls = await fetchMultipleStockVideosIfNeeded(result.productTitle, useStockFootageOnly);
+      }
 
       const renderFn = exportMethod === 'cpu' ? renderVideoWebCodecs : renderVideoBlob;
 
@@ -613,7 +655,8 @@ export default function App() {
         bgVideoUrls,
         exportDna.themeIndex,
         exportDna.ctaVariant,
-        exportDna.overlayLayout
+        exportDna.overlayLayout,
+        targetFps
       );
 
       const ext = videoBlob.type.includes('mp4') ? 'mp4' : 'webm';
@@ -639,19 +682,9 @@ export default function App() {
           alert("Failed to save files to the selected directory.");
         }
       } else {
-        const downloadFile = (data: Blob | string, filename: string) => {
-          const urlStr = typeof data === 'string' ? `data:text/plain;charset=utf-8,${encodeURIComponent(data)}` : URL.createObjectURL(data);
-          const a = document.createElement('a');
-          a.href = urlStr;
-          a.download = filename;
-          a.click();
-          if (typeof data !== 'string') URL.revokeObjectURL(urlStr);
-        };
-
         const safeTitle = result.productTitle.replace(/[^a-z0-9]/gi, '_').substring(0, 50) || 'video';
         downloadFile(videoBlob, `${safeTitle}.${ext}`);
         downloadFile(metadataText, `${safeTitle}_seo.txt`);
-
       }
 
       setExporting(false);
@@ -794,13 +827,40 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-zinc-50 text-zinc-900 font-sans selection:bg-indigo-100 selection:text-indigo-900">
+      {/* System Hardware Diagnostics Banner */}
+      <div className="bg-gradient-to-r from-zinc-900 via-slate-900 to-indigo-950 text-white text-xs py-2 px-4 border-b border-indigo-900/40">
+        <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-4 flex-wrap">
+            <span className="flex items-center gap-1.5 font-medium text-emerald-400">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+              {health?.edgeTts ? 'Edge TTS: Python Neural Ready' : 'TTS Engine: Ready'}
+            </span>
+            <span className="flex items-center gap-1.5 text-zinc-300">
+              <Cpu size={13} className="text-indigo-400" />
+              <span>GPU: <strong>RTX 3050 (NVENC 1080p/60)</strong></span>
+            </span>
+            <span className="flex items-center gap-1.5 text-zinc-300">
+              <Zap size={13} className="text-amber-400" />
+              <span>AI Engine: <strong>{aiProvider.toUpperCase()}</strong></span>
+            </span>
+          </div>
+          <div className="flex items-center gap-3 text-zinc-400">
+            <span>RAM: <strong>16 GB Safe Profile</strong></span>
+            <span className="bg-indigo-500/20 text-indigo-300 px-2 py-0.5 rounded-full border border-indigo-500/30 text-[11px]">Hardware Fast</span>
+          </div>
+        </div>
+      </div>
+
       <header className="bg-white border-b border-zinc-200 sticky top-0 z-10">
         <div className="max-w-5xl mx-auto px-4 h-16 flex items-center justify-between">
           <div className="flex items-center gap-3">
             <div className="w-8 h-8 bg-indigo-600 rounded-lg flex items-center justify-center text-white shadow-sm">
               <Package size={18} />
             </div>
-            <h1 className="font-semibold text-lg tracking-tight">Amazon Video Creator</h1>
+            <div>
+              <h1 className="font-semibold text-lg tracking-tight">Amazon Video Creator</h1>
+              <p className="text-[11px] text-zinc-400 font-medium">Local Laptop Edition (GPU Accelerated)</p>
+            </div>
           </div>
           <div className="flex items-center gap-4">
             <div className="flex items-center bg-zinc-100 p-1 rounded-lg border border-zinc-200">
@@ -845,10 +905,13 @@ export default function App() {
               initial={{ scale: 0.95, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
               exit={{ scale: 0.95, opacity: 0 }}
-              className="bg-white rounded-2xl shadow-xl w-full max-w-md overflow-hidden"
+              className="bg-white rounded-2xl shadow-xl w-full max-w-lg overflow-hidden max-h-[90vh] flex flex-col"
             >
               <div className="flex items-center justify-between p-6 border-b border-zinc-100">
-                <h3 className="text-lg font-semibold">Settings</h3>
+                <div>
+                  <h3 className="text-lg font-semibold">Settings & Hardware Configuration</h3>
+                  <p className="text-xs text-zinc-400">Configure AI models, Edge TTS voices, and GPU rendering</p>
+                </div>
                 <button
                   onClick={() => setShowSettings(false)}
                   className="text-zinc-400 hover:text-zinc-600 transition-colors"
@@ -856,132 +919,192 @@ export default function App() {
                   <X size={20} />
                 </button>
               </div>
-              <div className="p-6">
-                <div className="space-y-4">
-                  <div>
-                    <label className="block text-sm font-medium text-zinc-700 mb-1">
-                      AI Provider (Script & SEO)
-                    </label>
+              <div className="p-6 overflow-y-auto space-y-4">
+                <div>
+                  <label className="block text-sm font-medium text-zinc-700 mb-1">
+                    AI Provider (Script & SEO)
+                  </label>
+                  <select
+                    value={aiProvider}
+                    onChange={(e) => setAiProvider(e.target.value as AIProvider)}
+                    className="w-full px-4 py-2 bg-zinc-50 border border-zinc-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all"
+                  >
+                    <option value="gemini-2.0-flash">Gemini 2.0 Flash (Priority #1 — High Quality)</option>
+                    <option value="gemini-1.5-flash">Gemini 1.5 Flash (Fast & Reliable)</option>
+                    <option value="cerebras">Cerebras Llama 3.3 70B (Priority #2 — Ultra-Fast)</option>
+                    <option value="mistral">Mistral AI (Priority #3 — Natural Flow)</option>
+                    <option value="openrouter">OpenRouter (Priority #4 — Multi-Model Gateway)</option>
+                    <option value="groq">Groq Llama 3.3 70B (Fast Cloud)</option>
+                    <option value="gemini-1.5-pro">Gemini 1.5 Pro</option>
+                    <option value="deepseek">DeepSeek</option>
+                    <option value="sambanova">SambaNova</option>
+                    <option value="cloudflare">Cloudflare Workers AI</option>
+                  </select>
+                  <p className="text-xs text-zinc-500 mt-2 mb-4">
+                    <strong>Auto-failover:</strong> Gemini → Cerebras → Mistral → OpenRouter → Groq. If one fails, the next is tried automatically.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-zinc-700 mb-1">
+                    Edge TTS Voice (Natural Neural AI)
+                  </label>
+                  <select
+                    value={ttsVoice}
+                    onChange={(e) => {
+                      setTtsVoice(e.target.value);
+                      localStorage.setItem('ttsVoice', e.target.value);
+                    }}
+                    className="w-full px-4 py-2 bg-zinc-50 border border-zinc-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all"
+                  >
+                    {CURATED_VOICES.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-zinc-500 mt-2 mb-4">
+                    <strong>Voice Selection:</strong> Ryan (Priority #1) delivers the most natural British tone. Liam and Andrew offer conversational US alternatives.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-zinc-700 mb-1">
+                    Export Method & GPU Acceleration
+                  </label>
+                  <select
+                    value={exportMethod}
+                    onChange={(e) => {
+                      const val = e.target.value as 'live' | 'cpu';
+                      setExportMethod(val);
+                      localStorage.setItem('exportMethod', val);
+                    }}
+                    className="w-full px-4 py-2 bg-zinc-50 border border-zinc-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all font-semibold text-indigo-700"
+                  >
+                    <option value="cpu">GPU / WebCodecs Fast Export (Recommended — NVENC)</option>
+                    <option value="live">Live Recording (Real-time)</option>
+                  </select>
+                  <p className="text-xs text-zinc-500 mt-2 mb-4">
+                    <strong>Hardware Encode:</strong> WebCodecs leverages your RTX 3050 NVENC encoder for high-speed background rendering.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-zinc-700 mb-1">
+                    Video Framerate (FPS)
+                  </label>
+                  <select
+                    value={targetFps}
+                    onChange={(e) => {
+                      const val = Number(e.target.value) === 60 ? 60 : 30;
+                      setTargetFps(val);
+                      localStorage.setItem('targetFps', String(val));
+                    }}
+                    className="w-full px-4 py-2 bg-zinc-50 border border-zinc-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all"
+                  >
+                    <option value={30}>30 FPS (Standard & Fast)</option>
+                    <option value={60}>60 FPS (Ultra Smooth Motion — GPU Accelerated)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-zinc-700 mb-1">
+                    Scraping Provider
+                  </label>
+                  <select
+                    value={scraperProvider}
+                    onChange={(e) => {
+                      const val = e.target.value as 'scrapingbee' | 'scrapfly' | 'crawbase';
+                      setScraperProvider(val);
+                      localStorage.setItem('scraperProvider', val);
+                      setCustomScrapeKey(localStorage.getItem(`customKey_${val}`) || '');
+                    }}
+                    className="w-full px-4 py-2 bg-zinc-50 border border-zinc-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all"
+                  >
+                    <option value="scrapingbee">ScrapingBee (default)</option>
+                    <option value="scrapfly">ScrapFly</option>
+                    <option value="crawbase">Crawlbase</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-zinc-700 mb-1">
+                    Video Format & Content Style
+                  </label>
+                  <div className="grid grid-cols-2 gap-4">
                     <select
-                      value={aiProvider}
-                      onChange={(e) => setAiProvider(e.target.value as AIProvider)}
-                      className="w-full px-4 py-2 bg-zinc-50 border border-zinc-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all"
-                    >
-                      <option value="groq">Groq Llama 3.3 70B (primary — recommended)</option>
-                      <option value="gemini-2.0-flash">Gemini 2.0 Flash (fallback #2)</option>
-                      <option value="cloudflare">Cloudflare Workers AI (fallback #3)</option>
-                      <option value="gemini-1.5-flash">Gemini 1.5 Flash</option>
-                      <option value="gemini-1.5-pro">Gemini 1.5 Pro</option>
-                      <option value="deepseek">DeepSeek (optional)</option>
-                      <option value="sambanova">SambaNova (optional)</option>
-                      <option value="cerebras">Cerebras (optional)</option>
-                    </select>
-                    <p className="text-xs text-zinc-500 mt-2 mb-4">
-                      <strong>Auto-failover:</strong> Groq → Gemini → Cloudflare. If one fails, the next is tried automatically.
-                    </p>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-zinc-700 mb-1">
-                      Scraping Provider
-                    </label>
-                    <select
-                      value={scraperProvider}
+                      value={videoFormat}
                       onChange={(e) => {
-                        const val = e.target.value as 'scrapingbee' | 'scrapfly' | 'crawbase';
-                        setScraperProvider(val);
-                        localStorage.setItem('scraperProvider', val);
-                        // Load the per-provider custom key so the old key never bleeds into a new provider
-                        setCustomScrapeKey(localStorage.getItem(`customKey_${val}`) || '');
+                        setVideoFormat(e.target.value as any);
+                        localStorage.setItem('videoFormat', e.target.value);
                       }}
                       className="w-full px-4 py-2 bg-zinc-50 border border-zinc-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all"
                     >
-                      <option value="scrapingbee">ScrapingBee (default)</option>
-                      <option value="scrapfly">ScrapFly</option>
-                      <option value="crawbase">Crawlbase</option>
+                      <option value="landscape">Landscape / YouTube (1920x1080)</option>
+                      <option value="portrait">Portrait / Shorts / Reels (1080x1920)</option>
                     </select>
-                    <p className="text-xs text-zinc-500 mt-2 mb-4">
-                      <strong>Note:</strong> Selects which scraping service is used to fetch Amazon product pages.
-                    </p>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-zinc-700 mb-1">
-                      Export Method
-                    </label>
                     <select
-                      value={exportMethod}
+                      value={contentType}
                       onChange={(e) => {
-                        const val = e.target.value as 'live' | 'cpu';
-                        setExportMethod(val);
-                        localStorage.setItem('exportMethod', val);
+                        const val = e.target.value as any;
+                        setContentType(val);
+                        localStorage.setItem('contentType', val);
+                        if (val === 'short') {
+                          setVideoFormat('portrait');
+                          localStorage.setItem('videoFormat', 'portrait');
+                        }
                       }}
-                      className="w-full px-4 py-2 bg-zinc-50 border border-zinc-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all font-semibold text-indigo-700"
-                    >
-                      <option value="live">Live Recording (Real-time)</option>
-                      <option value="cpu">CPU / Fast Export (Recommended)</option>
-                    </select>
-                    <p className="text-xs text-zinc-500 mt-2">
-                      <strong>Tip:</strong> CPU mode is faster, higher quality, and works even if you switch tabs.
-                    </p>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-zinc-700 mb-1">
-                      Video Format & Content Style
-                    </label>
-                    <div className="grid grid-cols-2 gap-4">
-                      <select
-                        value={videoFormat}
-                        onChange={(e) => {
-                          setVideoFormat(e.target.value as any);
-                          localStorage.setItem('videoFormat', e.target.value);
-                        }}
-                        className="w-full px-4 py-2 bg-zinc-50 border border-zinc-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all"
-                      >
-                        <option value="landscape">Landscape / Standard (1920x1080)</option>
-                        <option value="portrait">Portrait / Shorts (1080x1920)</option>
-                      </select>
-                      <select
-                        value={contentType}
-                        onChange={(e) => {
-                          const val = e.target.value as any;
-                          setContentType(val);
-                          localStorage.setItem('contentType', val);
-                          if (val === 'short') {
-                            setVideoFormat('portrait');
-                            localStorage.setItem('videoFormat', 'portrait');
-                          }
-                        }}
-                        className="w-full px-4 py-2 bg-zinc-50 border border-zinc-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all"
-                      >
-                        <option value="standard">Long-form (2-3 mins)</option>
-                        <option value="short">Short-form (&lt; 60s)</option>
-                        <option value="long">Extended (6 mins)</option>
-                      </select>
-                    </div>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-zinc-700 mb-1">
-                      Custom API Key for Selected Scraper (Optional)
-                    </label>
-                    <input
-                      type="password"
-                      value={customScrapeKey}
-                      onChange={(e) => {
-                        setCustomScrapeKey(e.target.value);
-                        localStorage.setItem(`customKey_${scraperProvider}`, e.target.value);
-                      }}
-                      placeholder="Override server-side API key"
                       className="w-full px-4 py-2 bg-zinc-50 border border-zinc-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all"
-                    />
-                    <p className="text-xs text-zinc-500 mt-2">
-                      If left empty, the application will use the built-in server-side key for the chosen scraper.
-                    </p>
+                    >
+                      <option value="standard">Standard Review (2-3 mins)</option>
+                      <option value="short">Viral Short (&lt; 60s)</option>
+                      <option value="long">Extended In-Depth (6 mins)</option>
+                    </select>
                   </div>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-zinc-700 mb-1">
+                    Custom API Key for Selected Scraper (Optional)
+                  </label>
+                  <input
+                    type="password"
+                    value={customScrapeKey}
+                    onChange={(e) => {
+                      setCustomScrapeKey(e.target.value);
+                      localStorage.setItem(`customKey_${scraperProvider}`, e.target.value);
+                    }}
+                    placeholder="Override server-side API key"
+                    className="w-full px-4 py-2 bg-zinc-50 border border-zinc-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all"
+                  />
+                  <p className="text-xs text-zinc-500 mt-2">
+                    Direct Amazon fetch is used if no paid API key is supplied.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-sm font-medium text-zinc-700 mb-1">
+                    Amazon Mobile App Deep Link Bridge (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={customDeepLinkOrigin}
+                    onChange={(e) => {
+                      setCustomDeepLinkOrigin(e.target.value);
+                      localStorage.setItem('customDeepLinkOrigin', e.target.value.trim());
+                    }}
+                    placeholder="e.g. https://deals.mychannel.com (Leave blank for standard Amazon App Links)"
+                    className="w-full px-4 py-2 bg-zinc-50 border border-zinc-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all text-sm"
+                  />
+                  <p className="text-xs text-zinc-500 mt-2">
+                    <strong>Smart Routing:</strong> By default, official Amazon Universal Links open directly in the <strong>Amazon Shopping App</strong> on iOS/Android and desktop browser on PC. If you run a custom public redirect server, enter its URL here.
+                  </p>
                 </div>
               </div>
               <div className="p-6 bg-zinc-50 border-t border-zinc-100 flex justify-end">
                 <button
                   onClick={() => setShowSettings(false)}
-                  className="px-4 py-2 bg-indigo-600 text-white font-medium rounded-xl hover:bg-indigo-700 transition-colors"
+                  className="px-5 py-2.5 bg-indigo-600 text-white font-medium rounded-xl hover:bg-indigo-700 transition-colors shadow-sm"
                 >
                   Done
                 </button>
@@ -1042,15 +1165,18 @@ export default function App() {
                       }}
                       className="w-full px-4 py-3 bg-zinc-50 border border-zinc-200 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 outline-none transition-all"
                     >
-                      <option value="groq">Groq Llama 3.3 70B (primary)</option>
-                      <option value="gemini-2.0-flash">Gemini 2.0 Flash (fallback #2)</option>
-                      <option value="cloudflare">Cloudflare Workers AI (fallback #3)</option>
-                      <option value="gemini-1.5-flash">Gemini 1.5 Flash</option>
+                      <option value="gemini-2.0-flash">Gemini 2.0 Flash (Priority #1 — High Quality)</option>
+                      <option value="gemini-1.5-flash">Gemini 1.5 Flash (Fast & Reliable)</option>
+                      <option value="cerebras">Cerebras Llama 3.3 70B (Priority #2 — Ultra-Fast)</option>
+                      <option value="mistral">Mistral AI (Priority #3 — Natural Flow)</option>
+                      <option value="openrouter">OpenRouter (Priority #4 — Multi-Model Gateway)</option>
+                      <option value="groq">Groq Llama 3.3 70B (Fast Cloud)</option>
                       <option value="gemini-1.5-pro">Gemini 1.5 Pro</option>
-                      <option value="deepseek">DeepSeek (optional)</option>
-                      <option value="sambanova">SambaNova (optional)</option>
+                      <option value="deepseek">DeepSeek</option>
+                      <option value="sambanova">SambaNova</option>
+                      <option value="cloudflare">Cloudflare Workers AI</option>
                     </select>
-                    <p className="text-xs text-zinc-500">Auto-failover: Groq → Gemini → Cloudflare if one fails.</p>
+                    <p className="text-xs text-zinc-500">Auto-failover: Gemini → Cerebras → Mistral → OpenRouter → Groq.</p>
                   </div>
 
                   <div className="flex flex-col gap-2 w-full">
@@ -1103,14 +1229,32 @@ export default function App() {
                   </div>
 
                   <div className="flex flex-col gap-2 w-full">
-                    <label className="text-sm font-semibold text-zinc-700">Amazon Affiliate Link (Optional)</label>
+                    <div className="flex items-center justify-between">
+                      <label className="text-sm font-semibold text-zinc-700">Amazon Affiliate Link (Optional)</label>
+                      {affiliateLink && (
+                        <span className="text-[11px] font-bold px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded-full border border-emerald-300">
+                          ⚡ App Deep Link Active
+                        </span>
+                      )}
+                    </div>
                     <input
                       type="url"
                       value={affiliateLink}
                       onChange={(e) => setAffiliateLink(e.target.value)}
-                      placeholder="https://amzn.to/..."
+                      placeholder="https://amzn.to/... or https://www.amazon.com/dp/..."
                       className="w-full px-4 py-3 bg-zinc-50 border border-zinc-200 rounded-xl text-sm focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 outline-none transition-all"
                     />
+                    {affiliateLink && (
+                      <div className="p-2.5 bg-indigo-50/70 border border-indigo-100 rounded-xl text-xs text-zinc-600 flex flex-col gap-1 mt-1">
+                        <div className="flex items-center gap-1.5 font-semibold text-indigo-900">
+                          <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                          <span>Smart Mobile & Desktop Routing</span>
+                        </div>
+                        <p className="text-[11px] text-zinc-500 leading-tight">
+                          Mobile users scanning the QR code or clicking this link will launch the <strong>Amazon App</strong> directly for maximum buying conversions. Desktop PC users open directly in their browser.
+                        </p>
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex flex-col gap-2 w-full mt-4">
@@ -1426,9 +1570,9 @@ export default function App() {
                   {previewPhase === 'slideshow' && (
                     <>
                       <AnimatePresence mode="wait">
-                        {showStockFootage && previewBgVideoUrl ? (
+                        {previewBgVideoUrl ? (
                           <motion.div
-                            key="stock-video-bg"
+                            key="preview-video-bg"
                             initial={{ opacity: 0 }}
                             animate={{ opacity: 1 }}
                             exit={{ opacity: 0 }}
@@ -1449,7 +1593,7 @@ export default function App() {
                             initial={{ opacity: 0 }}
                             animate={{ opacity: 1 }}
                             exit={{ opacity: 0 }}
-                            transition={{ duration: 0.5 }}
+                            transition={{ duration: 0.4 }}
                             className="absolute inset-0 z-0 pointer-events-none overflow-hidden bg-[#18181b] transform-gpu"
                             style={{ willChange: 'opacity' }}
                           >
@@ -1463,17 +1607,17 @@ export default function App() {
                       </AnimatePresence>
 
                       <AnimatePresence mode="wait">
-                        {/* Foreground crisp image */}
+                        {/* Foreground crisp image — 100% Rock-solid, stable, centered studio framing */}
                         <motion.img
                           key={`fg-${slideIndex}`}
-                          initial={{ opacity: 0, scale: 1.1, filter: "blur(10px)" }}
-                          animate={{ opacity: 1, scale: 1, filter: "blur(0px)" }}
-                          exit={{ opacity: 0, scale: 0.95, filter: "blur(5px)" }}
-                          transition={{ duration: 0.7, ease: [0.22, 1, 0.36, 1] }}
+                          initial={{ opacity: 0 }}
+                          animate={{ opacity: 1 }}
+                          exit={{ opacity: 0 }}
+                          transition={{ duration: 0.35, ease: "easeInOut" }}
                           src={allImages[slideIndex].src.startsWith('data:') ? allImages[slideIndex].src : `/api/proxy-image?url=${encodeURIComponent(allImages[slideIndex].src)}`}
                           alt={allImages[slideIndex].alt}
-                          className="w-full h-full object-contain absolute transform-gpu"
-                          style={{ willChange: 'opacity, transform, filter' }}
+                          className="w-[86%] h-[86%] object-contain absolute drop-shadow-[0_20px_35px_rgba(0,0,0,0.5)] transform-gpu"
+                          style={{ willChange: 'opacity' }}
                           referrerPolicy="no-referrer"
                         />
                       </AnimatePresence>

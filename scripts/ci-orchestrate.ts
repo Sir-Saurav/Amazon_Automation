@@ -94,7 +94,7 @@ async function apiScrape(url: string) {
   const res = await fetch(`${API_BASE}/api/scrape`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url, provider: SCRAPER_PROVIDER }),
+    body: JSON.stringify({ url, scraperProvider: SCRAPER_PROVIDER }),
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || `Scrape failed ${res.status}`);
@@ -287,6 +287,7 @@ async function prepareJob(product: ProductInput, index: number): Promise<string>
       videoThemeIndex: dna.themeIndex,
       ctaVariant: dna.ctaVariant,
       overlayLayout: dna.overlayLayout,
+      bgVideoUrls: scrape.productVideos && scrape.productVideos.length > 0 ? scrape.productVideos : undefined,
     },
   };
 

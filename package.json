@@ -8,7 +8,7 @@
     "build": "vite build",
     "start": "tsx server.ts",
     "preview": "vite preview",
-    "clean": "rm -rf dist",
+    "clean": "node -e \"const fs=require('fs'); fs.rmSync('dist', {recursive: true, force: true});\"",
     "lint": "tsc --noEmit",
     "ci:run": "tsx scripts/ci-orchestrate.ts",
     "ci:upload": "tsx scripts/upload-to-drive.ts"

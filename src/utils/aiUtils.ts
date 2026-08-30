@@ -1,14 +1,18 @@
 import type { ScriptAngle, TitleFormula, VoicePersona } from './contentDNA';
+import { getOptimizedAffiliateLink } from './deepLinkUtils';
 
 export type AIProvider =
-  | 'groq'
   | 'gemini-2.0-flash'
-  | 'cloudflare'
   | 'gemini-1.5-flash'
+  | 'cerebras'
+  | 'mistral'
+  | 'openrouter'
+  | 'groq'
   | 'gemini-1.5-pro'
   | 'deepseek'
   | 'sambanova'
-  | 'cerebras';
+  | 'cloudflare'
+  | 'gemini-2.0-flash-lite';
 
 function getApiBase(): string {
   if (typeof process !== 'undefined' && process.env?.CI_API_BASE) {
@@ -133,134 +137,210 @@ export interface GeneratedMetadata {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SHORT PRODUCT NAME EXTRACTOR
+// SHORT PRODUCT NAME EXTRACTOR (Smart, Human-like Tech & Gadget Naming)
 // ─────────────────────────────────────────────────────────────────────────────
 /**
- * Converts a verbose Amazon product title into a concise 1-2 word spoken alias.
- * e.g. "Seagate Storage Expansion Card 1TB for Xbox Series X|S"
- *   → "Seagate Card"  (used in script as "the Seagate card" / "this card")
- * e.g. "Apple AirPods Pro (2nd Generation) USB-C with MagSafe"
- *   → "AirPods Pro"
+ * Converts a verbose, spec-stuffed Amazon product title into a natural, human-spoken alias.
+ * Eliminates robotic alphanumeric SKU soup, CPU/GPU spec strings, and part codes.
+ * e.g. "Dell Inspiron 15 3520 Laptop 15.6 FHD 120Hz Intel Core i5-1135G7 16GB RAM 512GB SSD"
+ *   → "Dell Inspiron 15"
+ * e.g. "ASUS ROG Zephyrus G14 OLED 3K 120Hz Gaming Laptop AMD Ryzen 9 8945HS RTX 4070"
+ *   → "ASUS ROG Zephyrus"
+ * e.g. "Apple 2024 MacBook Air 13-inch M3 Chip 16GB Unified Memory 256GB SSD"
+ *   → "MacBook Air"
  * e.g. "LG 27GP850-B 27 Inch QHD Nano IPS UltraGear 165Hz Gaming Monitor"
- *   → "LG Monitor"
- *
- * The full title is still passed to the AI for facts/specs.
- * This alias is ONLY for the in-sentence spoken references.
+ *   → "LG UltraGear Monitor"
  */
 export function extractShortProductName(fullTitle: string): string {
-  // Normalise
-  const clean = fullTitle.replace(/[|\[\]{}()"]/g, ' ').replace(/\s{2,}/g, ' ').trim();
-  const words = clean.split(' ').filter(Boolean);
+  if (!fullTitle) return 'this product';
 
-  // Known category keywords — when found, pair with the brand (word 0) and stop
-  const categoryKeywords: Record<string, string> = {
-    monitor: 'Monitor', display: 'Display', screen: 'Screen',
-    headphones: 'Headphones', earbuds: 'Earbuds', earphones: 'Earphones',
-    airpods: 'AirPods', buds: 'Buds',
-    keyboard: 'Keyboard', mouse: 'Mouse', mousepad: 'Mousepad',
-    webcam: 'Webcam', camera: 'Camera', camcorder: 'Camcorder',
-    speaker: 'Speaker', soundbar: 'Soundbar', subwoofer: 'Subwoofer',
-    laptop: 'Laptop', notebook: 'Laptop', chromebook: 'Chromebook',
-    tablet: 'Tablet', ipad: 'iPad',
-    phone: 'Phone', smartphone: 'Phone', iphone: 'iPhone',
-    charger: 'Charger', adapter: 'Adapter', hub: 'Hub', dock: 'Dock',
-    ssd: 'SSD', drive: 'Drive', 'hard drive': 'Drive', nvme: 'SSD',
-    card: 'Card', 'expansion card': 'Card', 'memory card': 'Card',
-    router: 'Router', modem: 'Modem', switch: 'Switch',
-    chair: 'Chair', desk: 'Desk', stand: 'Stand', arm: 'Arm',
-    controller: 'Controller', gamepad: 'Gamepad',
-    projector: 'Projector', tv: 'TV', television: 'TV',
-    watch: 'Watch', band: 'Band', tracker: 'Tracker',
-    printer: 'Printer', scanner: 'Scanner',
-    cable: 'Cable', cord: 'Cord',
-    bag: 'Bag', case: 'Case', sleeve: 'Sleeve',
-    vacuum: 'Vacuum', cleaner: 'Cleaner',
-    blender: 'Blender', 'air fryer': 'Air Fryer', fryer: 'Fryer',
-  };
+  // 1. Direct Regex Matchers for Major Product Families & Laptops
+  const knownPatterns: { regex: RegExp; name: string }[] = [
+    // Apple
+    { regex: /MacBook\s+Air/i, name: 'MacBook Air' },
+    { regex: /MacBook\s+Pro/i, name: 'MacBook Pro' },
+    { regex: /iPad\s+Pro/i, name: 'iPad Pro' },
+    { regex: /iPad\s+Air/i, name: 'iPad Air' },
+    { regex: /AirPods\s+Pro/i, name: 'AirPods Pro' },
+    { regex: /AirPods\s+Max/i, name: 'AirPods Max' },
+    { regex: /iPhone\s+(1[3-6](?:\s+Pro(?:\s+Max)?)?)/i, name: 'iPhone $1' },
 
-  // Try to find a category keyword among the first 6 words
-  const brand = words[0] || '';
-  for (let i = 1; i < Math.min(words.length, 7); i++) {
-    const w = words[i].toLowerCase();
-    if (categoryKeywords[w]) {
-      return `${brand} ${categoryKeywords[w]}`;
-    }
-    // Two-word category check (e.g. "hard drive", "air fryer")
-    if (i < words.length - 1) {
-      const pair = `${words[i]} ${words[i + 1]}`.toLowerCase();
-      if (categoryKeywords[pair]) {
-        return `${brand} ${categoryKeywords[pair]}`;
-      }
+    // Dell
+    { regex: /Dell\s+XPS\s+(1[34567])/i, name: 'Dell XPS $1' },
+    { regex: /Dell\s+XPS/i, name: 'Dell XPS' },
+    { regex: /Dell\s+Inspiron\s+(1[34567])/i, name: 'Dell Inspiron $1' },
+    { regex: /Dell\s+Inspiron/i, name: 'Dell Inspiron' },
+    { regex: /Dell\s+Alienware\s*(\w+)?/i, name: 'Alienware' },
+    { regex: /Dell\s+G1[56]/i, name: 'Dell G15' },
+    { regex: /Dell\s+Latitude/i, name: 'Dell Latitude' },
+
+    // ASUS
+    { regex: /ASUS\s+ROG\s+Zephyrus\s*(G1[46]|M16)?/i, name: 'ASUS ROG Zephyrus' },
+    { regex: /ASUS\s+ROG\s+Strix/i, name: 'ASUS ROG Strix' },
+    { regex: /ASUS\s+ROG\s+Ally/i, name: 'ROG Ally' },
+    { regex: /ASUS\s+TUF\s+Gaming/i, name: 'ASUS TUF Gaming' },
+    { regex: /ASUS\s+ZenBook/i, name: 'ASUS ZenBook' },
+    { regex: /ASUS\s+Vivobook/i, name: 'ASUS Vivobook' },
+
+    // Lenovo
+    { regex: /Lenovo\s+ThinkPad\s*([XTEPL]\d{1,2}|Carbon|Yoga)?/i, name: 'Lenovo ThinkPad' },
+    { regex: /Lenovo\s+Legion\s*(Pro\s*)?([579])/i, name: 'Lenovo Legion $2' },
+    { regex: /Lenovo\s+Legion/i, name: 'Lenovo Legion' },
+    { regex: /Lenovo\s+IdeaPad\s*([135]|Gaming\s*3)?/i, name: 'Lenovo IdeaPad' },
+    { regex: /Lenovo\s+Yoga\s*(7i|9i|Slim)?/i, name: 'Lenovo Yoga' },
+    { regex: /Lenovo\s+LOQ/i, name: 'Lenovo LOQ' },
+
+    // HP
+    { regex: /HP\s+Pavilion\s*([134567]|Plus|Aero)?/i, name: 'HP Pavilion' },
+    { regex: /HP\s+Omen\s*([14567]|Transcend)?/i, name: 'HP Omen' },
+    { regex: /HP\s+Victus\s*([156])/i, name: 'HP Victus $1' },
+    { regex: /HP\s+Victus/i, name: 'HP Victus' },
+    { regex: /HP\s+Envy\s*(x360|[134567])?/i, name: 'HP Envy' },
+    { regex: /HP\s+Spectre\s*(x360)?/i, name: 'HP Spectre' },
+
+    // Acer
+    { regex: /Acer\s+Nitro\s*([5]|V)?/i, name: 'Acer Nitro 5' },
+    { regex: /Acer\s+Predator\s*(Helios|Triton)?/i, name: 'Acer Predator' },
+    { regex: /Acer\s+Swift\s*([135]|Go|X)?/i, name: 'Acer Swift' },
+    { regex: /Acer\s+Aspire\s*([1357])?/i, name: 'Acer Aspire' },
+
+    // MSI & Razer
+    { regex: /MSI\s+(Stealth|Raider|Katana|Cyborg|Thin|Prestige|Claw)\s*(\w+)?/i, name: 'MSI $1' },
+    { regex: /Razer\s+Blade\s*(1[45678])/i, name: 'Razer Blade $1' },
+
+    // Samsung
+    { regex: /Samsung\s+Galaxy\s+Book\s*(\d(?:\s*Pro|\s*Ultra)?)?/i, name: 'Galaxy Book' },
+    { regex: /Samsung\s+Odyssey\s*(G[35789]|OLED|Neo)?/i, name: 'Samsung Odyssey' },
+
+    // Audio & Electronics
+    { regex: /Sony\s+WH-?1000XM[45]/i, name: 'Sony WH-1000XM5' },
+    { regex: /Sony\s+WF-?1000XM[45]/i, name: 'Sony WF-1000XM5' },
+    { regex: /Logitech\s+MX\s+Master\s*(3S|3|2S)?/i, name: 'Logitech MX Master 3S' },
+    { regex: /Logitech\s+MX\s+Keys/i, name: 'Logitech MX Keys' },
+    { regex: /Bose\s+QuietComfort\s*(Ultra|\d+)?/i, name: 'Bose QuietComfort' },
+    { regex: /Crucial\s+(P3|P5|T500|T700)\s*(Plus)?/i, name: 'Crucial $1 $2' },
+    { regex: /Samsung\s+(990|980|970)\s+(PRO|EVO)/i, name: 'Samsung $1 $2' },
+    { regex: /LG\s+(?:UltraGear|C[234]|G[234]|OLED)/i, name: 'LG UltraGear Monitor' },
+    { regex: /Kindle\s+(Paperwhite|Oasis|Scribe)/i, name: 'Kindle $1' },
+  ];
+
+  for (const { regex, name } of knownPatterns) {
+    const match = fullTitle.match(regex);
+    if (match) {
+      return name.replace('$1', match[1] || '').replace('$2', match[2] || '').trim();
     }
   }
 
-  // Fallback: brand + second meaningful word (skip size numbers and conjunctions)
-  const skipTokens = /^(\d|with|for|and|or|in|the|a|an|of|by|to|from|vs|gen|generation|series|model|edition|version|pack|set|kit|bundle|black|white|silver|gray|grey)/i;
-  for (let i = 1; i < Math.min(words.length, 5); i++) {
-    if (!skipTokens.test(words[i]) && words[i].length > 2) {
-      return `${brand} ${words[i]}`;
-    }
+  // 2. Systematic Cleaning Pipeline for Generic Titles
+  let clean = fullTitle
+    // Remove content inside brackets, parens, or after pipes/dashes
+    .replace(/\(.*?\)/g, ' ')
+    .replace(/\[.*?\]/g, ' ')
+    .replace(/[|—–].*$/g, ' ')
+    // Strip release years
+    .replace(/\b202[0-9]\b/g, ' ')
+    // Strip screen specs & resolution jargon
+    .replace(/\b\d{1,2}(?:\.\d)?[- ]?(?:inch|")\b/gi, ' ')
+    .replace(/\b(FHD|QHD|WQXGA|WUXGA|UHD|4K|3K|2K|1080p|1440p|2160p|OLED|Mini[- ]?LED|IPS|VA|TN)\b/gi, ' ')
+    .replace(/\b\d{2,3}Hz\b/gi, ' ')
+    .replace(/\bTouchscreen\b/gi, ' ')
+    // Strip CPU specs
+    .replace(/\b(?:Intel\s+)?(?:Core\s+)?[iI][3579]-?\w+\b/gi, ' ')
+    .replace(/\bAMD\s+Ryzen\s+[3579]\s+\w+\b/gi, ' ')
+    .replace(/\bM[1234](?:\s+(?:Pro|Max|Ultra))?\s+Chip\b/gi, ' ')
+    // Strip GPU specs
+    .replace(/\b(?:NVIDIA\s+)?(?:GeForce\s+)?(?:RTX|GTX)\s*\d{4}(?:\s*Ti)?\b/gi, ' ')
+    .replace(/\bAMD\s+Radeon\s*\w*\b/gi, ' ')
+    // Strip Memory & Storage
+    .replace(/\b\d{1,3}\s*GB\s*(?:DDR[45]|LPDDR[45]|RAM|Unified\s*Memory)?\b/gi, ' ')
+    .replace(/\b\d{1,4}\s*(?:GB|TB)\s*(?:SSD|NVMe|PCIe(?:\s*4\.0|\s*Gen4)?|HDD)\b/gi, ' ')
+    // Strip OS & random alphanumeric SKU strings (e.g. AN515-58, 3520, 54789)
+    .replace(/\b(?:Windows\s*11(?:\s*Home|\s*Pro)?|macOS|ChromeOS)\b/gi, ' ')
+    .replace(/\b[A-Z0-9]{3,8}-[A-Z0-9]{2,8}\b/gi, ' ')
+    .replace(/\b\d{4,8}\b/g, ' ')
+    .replace(/[^a-zA-Z0-9\s]/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  const words = clean.split(' ').filter(w => w.length > 1 && !/^(with|for|and|the|a|an|by|in|to|of|edition|version|model|series|black|white|silver|gray)$/i.test(w));
+  
+  if (words.length >= 2) {
+    return words.slice(0, 3).join(' ');
+  } else if (words.length === 1) {
+    return words[0];
   }
 
-  // Last resort: first two words
-  return words.slice(0, 2).join(' ') || brand || fullTitle.slice(0, 25).trim();
+  // Fallback to first 2 words of original
+  const rawWords = fullTitle.split(' ').filter(Boolean);
+  return rawWords.slice(0, 2).join(' ') || 'this system';
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SCRIPT ANGLE HOOKS — 8 opening flavours that season the Hook section only
+// SCRIPT ANGLE HOOKS — 8 High-Retention, Absolute Banger Openers (0:00 - 0:05)
 // ─────────────────────────────────────────────────────────────────────────────
-// Each hook flavour tells the AI *how* to open Section 1 (The Hook).
-// The rest of the script always follows the honest 8-section structure below.
+// Guaranteed to immediately grip the viewer, establish trust, and prevent swipe-aways.
 
 const SCRIPT_ANGLE_HOOKS: Record<ScriptAngle, string> = {
   skeptic_converted:
-    `Start by voicing the doubt a sensible buyer would actually have about this product or category — in plain, conversational language. Something like "There's a lot of options in this space and most of them aren't worth your money, so I want to be upfront about what this one actually is." Don't claim you own it. Don't manufacture drama. Just speak honestly about the uncertainty buyers face.`,
+    `Open with an immediate reality check: "If you've been looking at the {PRODUCT} wondering if it actually lives up to the hype or if it's just another overpromised option, there's one critical test result you need to hear before spending your money." Start with punch and high energy. No slow introductions.`,
 
   problem_first:
-    `Open by naming one specific, real-world frustration that people shopping for this type of product commonly run into. State it plainly — don't exaggerate it. Then introduce this product as one option that attempts to address that problem, and make clear you're going to examine whether it actually does.`,
-
-  hidden_gem:
-    `Open by noting, matter-of-factly, that this product doesn't get a lot of attention compared to the bigger names in this space. Explain that that's exactly why you're covering it — to give it a fair, thorough look so viewers can decide for themselves whether it's worth considering.`,
+    `Open with the exact daily frustration buyers face: "Most people shopping in this category run into the exact same headache: either you pay an insane premium, or you get stuck with something that overheats, lags, and feels cheap. Here is what the {PRODUCT} actually delivers under real daily pressure."`,
 
   value_hunter:
-    `Open by being direct about the price point and what category of buyer that realistically targets. Don't hype the value — just state the price tier and say you're going to go through whether what you get for that money is actually reasonable.`,
+    `Open with a price-to-performance hook: "At this price tier, manufacturers almost always cut massive corners on build quality, battery, or thermals. But the {PRODUCT} pulls off something very rare in this category that changes the entire value equation."`,
 
   storyteller:
-    `Open by describing a specific, realistic situation a buyer of this product would find themselves in — written in second person. Keep it grounded. No invented drama, no exaggerated stakes. Just a practical scenario that makes clear who this product is actually for.`,
+    `Open with a vivid, relatable scenario: "Picture this: you need a machine that powers through 20 browser tabs, heavy multitasking, and all-day work without turning your desk into a jet engine or dying when you're nowhere near an outlet. That's the exact sweet spot the {PRODUCT} hits."`,
 
   expert_authority:
-    `Open by being upfront that this review is research-based — you've gone through the specs, the user feedback, and compared it against similar products in the category. Make clear the viewer is going to get a structured, honest assessment — not a brand-sponsored pitch.`,
+    `Open with research depth: "I've gone through the real-world benchmarks, thermal teardowns, and hundreds of verified owner reports for the {PRODUCT} — and there are three specific things most review channels completely skip that you need to know before buying."`,
+
+  hidden_gem:
+    `Open with insider discovery: "While everyone keeps chasing the most expensive brand names with massive marketing budgets, the {PRODUCT} has quietly become one of the smartest and most reliable purchases you can make right now."`,
 
   hype_machine:
-    `Open with the single most concrete, notable thing about this product — a specific spec, a specific design choice, or a specific capability that sets it apart. Lead with the fact, not the adjective. Keep it short and direct.`,
+    `Open with direct, bold performance facts: "The {PRODUCT} has been getting massive attention lately — and after testing what it actually delivers when you push it to the limit, it genuinely earned that reputation."`,
 
   honest_reviewer:
-    `Open by being transparent: this is an affiliate-linked review, the link is in the description, and the goal is to give an honest picture of both what this product does well and where it falls short. No paid promotion. No script written by the brand.`,
+    `Open with pure, no-nonsense transparency: "Before you add the {PRODUCT} to your cart, let's cut through the marketing fluff and talk about the real-world battery, fan acoustics, and the one trade-off you should know upfront."`,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// THE CORE SYSTEM PROMPT — shared identity block injected into every script
+// THE CORE SYSTEM PROMPT — Expert Tech Reviewer Identity (Dave2D / MKBHD Style)
 // ─────────────────────────────────────────────────────────────────────────────
-const SYSTEM_IDENTITY = `You are writing a spoken video script for a product review channel. Your PRIMARY goal is to help the RIGHT viewer feel confident enough to click the affiliate link and buy. This is an affiliate channel. A script that makes the right buyer feel good about their decision is a great script.
+const SYSTEM_IDENTITY = `You are a world-class tech reviewer and buying advisor (in the style of Dave2D and MKBHD). You talk like a sharp, passionate, well-researched human expert giving honest advice to a friend.
 
-TONE PHILOSOPHY — this is the most important instruction:
-You are a knowledgeable, enthusiastic friend who has researched this product thoroughly and genuinely thinks it is a solid choice for the right person. Be warm, direct, and specific. Lead with what makes this product worth it. Where it earns praise, give it generously and specifically. You are allowed to be excited — as long as the excitement is grounded in real details, not empty adjectives. The viewer should finish listening feeling like: "yes, this is exactly what I need" and reach for that link. A confident, well-informed buyer is the goal.
+CORE OBJECTIVE:
+Hook the viewer in the first 3 seconds, break down real-world performance with authentic tech reviewer depth, paint vivid relatable buyer scenarios, and make the RIGHT buyer feel 100% confident to click the affiliate link and purchase.
 
-FUNDAMENTAL RULES — break any of these and the output is worthless:
-- PRODUCT NAME: Use ONLY the 1-2 word short alias provided. NEVER read out model numbers, spec codes, or the full product title string in a sentence. Use the short alias every single time. Vary it naturally: "this drive", "the card", "it" — but NEVER the full name.
-- You do NOT fabricate personal ownership. You are a researcher. Write as one.
-- Every sentence must sound like a real person talking. If it reads like a template or ad copy, rewrite it.
-- DO NOT open with "Hey guys", "Welcome back", "In this video", or any filler. Start with the product.
-- DO NOT use: "Moving on", "Let's dive in", "Without further ado", "With that said", "Let's get into it."
-- BANNED WORDS: revolutionary, game-changing, incredible, seamless, unbelievable, must-have, life-changing, jaw-dropping, next-level, cutting-edge, state-of-the-art, top-notch, hands down, at the end of the day, in today's world.
-- Short sentences. 12-16 words. Spoken language is not written language.
-- Use contractions: it's, you're, don't, that's, won't, isn't.
-- No bullet points. No headers. No markdown. No section labels. Only spoken words.
-- Every factual claim must be verifiable. Use "typically around" or "usually" when uncertain.
-- WEAKNESS RULE: Mention AT MOST ONE limitation — and immediately follow it with honest context that shows why the right buyer won't care or can work around it. Do not dwell on negatives.
-- Speak to one person. Use "you", never "everyone" or "folks".
-- Draw on what real buyers commonly say: what they love, what surprised them, what made them glad they bought it. Frame the product through the lens of real-world user satisfaction.
-- End with a clear, confident, warm push toward the purchase decision for the right buyer. Make them feel good about clicking the link.`;
+CRITICAL RULES — VIOLATING ANY OF THESE WILL RUIN THE SCRIPT:
+1. PRODUCT NAME & PRONUNCIATION:
+   - Use ONLY the provided Spoken Alias (e.g. "Dell Inspiron 15", "ASUS ROG Zephyrus", "MacBook Air") or natural variations like "this machine", "this laptop", "it".
+   - NEVER read out model serial codes, alphanumeric part strings (like "54789", "3520", "AN515"), or technical spec chains aloud like a robotic AI reader. Pronounce names smartly and conversationally like a human reviewer.
+
+2. ABSOLUTE BANGER HOOK (First 5 seconds):
+   - Hook the viewer INSTANTLY. NEVER start with "Hey guys", "Welcome back", "In this video", "Today we're looking at", or generic filler.
+   - Jump straight into the core dilemma, high-stakes question, or standout test finding.
+
+3. "HIT THE G-SPOT" BUYER SCENARIOS:
+   - Always paint vivid, specific day-in-the-life use cases (e.g. "If you're a college student carrying this to class without a charger", "If you're compiling code and running heavy multitasking with 20 browser tabs", "If you want silent fans during Zoom meetings and cold palm rests").
+   - Make the viewer think: "Yes! That is literally my exact daily routine. This is built for me."
+
+4. INSIDER TECH DEPTH ("What other channels won't tell you"):
+   - Talk about real-world details that typical AI slop ignores:
+     • Real battery endurance under load vs marketed claims
+     • Fan acoustics and thermals (whisper-quiet vs jet engine noise, heat dissipation on palm rests)
+     • Keyboard feel, key travel, deck rigidity, and trackpad glide
+     • Screen visibility, matte vs glossy finish, and color vibrancy in real rooms
+     • Upgradeability (adding extra RAM/SSD) and port versatility
+   - Frame the single minor limitation honestly and constructively so the right buyer understands why it's not a dealbreaker for their use-case.
+
+5. AUTHENTIC HUMAN CONVERSATIONAL TONE:
+   - Punchy, short sentences (10-15 words). Spoken rhythm, not written essay.
+   - Use natural contractions: it's, you'll, don't, won't, that's, isn't.
+   - BANNED CLICHÉS: "game-changing", "revolutionary", "incredible", "seamless", "jaw-dropping", "must-have", "at the end of the day", "without further ado", "let's dive in", "moving on".
+   - NO markdown, NO bullet points, NO brackets, NO section headers. Pure spoken words only.`;
 
 
 function buildScriptPrompt(
@@ -269,95 +349,72 @@ function buildScriptPrompt(
   angle: ScriptAngle,
   attemptNumber: number
 ): string {
-  const hookFlavour = SCRIPT_ANGLE_HOOKS[angle];
   const shortName = extractShortProductName(productTitle);
+  const hookTemplate = SCRIPT_ANGLE_HOOKS[angle] || SCRIPT_ANGLE_HOOKS['skeptic_converted'];
+  const hookInstruction = hookTemplate.replace(/\{PRODUCT\}/g, shortName);
+
   const retryNote = attemptNumber > 1
-    ? 'IMPORTANT: The previous script was too short. BE MORE VERBOSE AND DESCRIPTIVE. EXPAND every section with more factual detail, specific observations, and honest analysis.\n\n'
+    ? 'IMPORTANT: The previous script was too short. EXPAND WITH MORE SPECIFIC REAL-WORLD OBSERVATIONS, THERMAL/BATTERY DETAILS, AND VIVID BUYER SCENARIOS.\n\n'
     : '';
 
-  // ── SHORT (YouTube Shorts / TikTok) ─────────────────────────────────────────
+  // ── SHORT (YouTube Shorts / TikTok / Reels — 50-60 seconds) ──────────────────
   if (contentType === 'short') {
     return `${SYSTEM_IDENTITY}
 
-${retryNote}Write a short spoken review for the following product.
-Full product title (use for facts/specs only — NEVER read this string aloud): "${productTitle}"
-Spoken alias — the ONLY name to use in sentences: "${shortName}"
+${retryNote}Write a high-retention, 50-60 second spoken review script for this product.
+Product Full Title (for specs/facts only — NEVER read this aloud): "${productTitle}"
+Spoken Product Alias (the ONLY name to speak aloud): "${shortName}"
 
-EVERY time you reference the product, use "${shortName}" or shorter variants like "it" or "this one". Never the full title. Never model numbers.
+OPENING HOOK: ${hookInstruction}
 
-This is affiliate-linked — not sponsored.
+SCRIPT STRUCTURE (Deliver as one continuous piece of spoken natural audio):
+1. Banger Hook (0:00 - 0:06): Use the hook above. Grab attention immediately.
+2. The Scenario & G-Spot Fit (0:06 - 0:25): Paint the exact daily situation where "${shortName}" shines (e.g. college lectures without hunting for power outlets, silent multitasking, crisp display). Give 2 standout factual strengths.
+3. The Honest Nuance (0:25 - 0:40): Mention 1 minor limitation with real-world context (why the right buyer won't care).
+4. Confident Verdict & CTA (0:40 - 0:55): Tell the right buyer why this is their best move, disclose the non-sponsored affiliate link in the description, and tell them to check it out.
 
-HOW TO OPEN: ${hookFlavour}
-
-Write one continuous piece of natural spoken audio. No labels. No sections. Cover:
-- Open with what makes this product genuinely good for the right buyer — lead with a specific, real benefit or detail that people commonly praise
-- Two or three specific, factual standout details — spec, price tier, what's included, what real buyers love about it
-- ONE minor limitation at most — name it briefly, then immediately give context for why the right buyer won't be stopped by it
-- A warm, confident close: tell the right buyer this is worth it and point them to the link in the description. Make them feel good about clicking.
-
-Goal: the viewer finishes feeling like this is the right product for them and reaches for the link.
-Target: 100-120 words. No filler. Sound like an enthusiastic friend who's done the research.`;
+TARGET LENGTH: 110-130 spoken words. Make it punchy, rhythmic, and captivating.`;
   }
 
-  // ── LONG (Full YouTube review, 7-10 minutes) ────────────────────────────────
+  // ── LONG (Full Deep-Dive YouTube Review — 6-10 minutes) ─────────────────────
   if (contentType === 'long') {
     return `${SYSTEM_IDENTITY}
 
-${retryNote}Write a complete spoken YouTube review script for the following product.
-Full product title (use for facts/specs only — NEVER read this string aloud): "${productTitle}"
-Spoken alias — the ONLY name to use in sentences: "${shortName}"
+${retryNote}Write a full, comprehensive, high-retention YouTube spoken review script for this product.
+Product Full Title (for facts/specs only — NEVER read this string aloud): "${productTitle}"
+Spoken Product Alias (the ONLY name to speak aloud): "${shortName}"
 
-EVERY time you mention the product, use "${shortName}" or shorter: "it", "this one", "this thing". Never the full title string. Never model codes. This is non-negotiable.
+OPENING HOOK: ${hookInstruction}
 
-Affiliate-linked. Not brand-sponsored.
+SCRIPT STRUCTURE (Write as continuous spoken audio, no headers, no labels):
+1. THE HOOK & PREMISE (0:00 - 0:45): Open with the banger hook. State the core question this review answers. Note that this is an independent, affiliate-linked review.
+2. WHO THIS IS FOR (The G-Spot Scenario): Paint 2-3 specific real-world customer personas (students, remote pros, creators, everyday multitaskers). Describe their daily pain points and why this machine solves them.
+3. BUILD QUALITY, KEYBOARD & DISPLAY: Real-world chassis rigidity, hinge feel (one-finger test), keyboard travel and deck flex, trackpad responsiveness, screen brightness and color in indoor/outdoor light.
+4. REAL PERFORMANCE, THERMALS & ACOUSTICS (Deepest Section): How it handles heavy daily workloads (browsing with 30 tabs, office apps, multitasking, rendering/gaming). Thermal management — do the palm rests get warm? Are the fans whisper quiet or noticeable under load?
+5. REAL-WORLD BATTERY & PORT SELECTION: Real endurance under mixed daily use vs manufacturer claims. Charging speed, USB-C versatility, port selection, and upgradeability (RAM/SSD).
+6. THE HONEST TRADE-OFF: The ONE genuine limitation or compromise in this price tier, explained clearly with practical context so the buyer knows exactly what to expect.
+7. FINAL VERDICT & RECOMMENDATION: Direct, confident verdict. Who should buy it immediately, and who should look elsewhere. Direct them warmly to the Amazon link in the description for the best current price and warranty. Disclose affiliate commission in one natural sentence.
 
-HOW TO OPEN: ${hookFlavour}
-
-Write the entire script as one continuous, natural piece of spoken audio. No section headers. No labels. Just talk. Cover the following in a natural, conversational order:
-
-1. OPENING: Use the hook style above. Name the product by its alias. Be upfront: affiliate link, non-sponsored, honest review.
-
-2. WHAT IT IS: Factual. Category, who it's designed for, price tier. Plain language. No padding.
-
-3. WHO SHOULD BUY IT: Second person — "if you're someone who...". Be warm and specific. Give the right buyer two or three concrete reasons to feel genuinely good about this purchase. Reference what buyers commonly rave about after getting it.
-
-4. BUILD AND BOX CONTENTS: Materials, form factor, weight, finish. What's typically included. Highlight any pleasant surprises in the unboxing or build quality.
-
-5. REAL-WORLD USE — MAKE THIS THE LONGEST SECTION: 3-4 specific, realistic scenarios where this product shines. For each: what works, what delivers, what real buyers love. Lead with the wins. Reference specific performance details and commonly praised aspects. This section should leave the viewer excited and informed.
-
-6. THE ONE THING TO KNOW: ONE specific limitation, stated plainly. Immediately follow it with genuine context — why most buyers in this category won't be stopped by it, or how to work around it. Keep this brief. Do not dwell. Move on.
-
-7. VERDICT: Clear, direct. Who it's perfectly suited for — be specific and warm. Give the right buyer one strong, confident reason to click the link now. Mention the Amazon link in the description.
-
-8. CLOSE: Briefly disclose affiliate commission (no cost to viewer). Ask for a like if the video helped. No catchphrases.
-
-FACTUAL REQUIREMENT: Every specific claim must be verifiable. Use "typically around" or "usually" when uncertain. Do not invent specs.
-MINIMUM LENGTH: 1200 words. Write fully. Do not truncate.`;
+MINIMUM LENGTH: 1200+ words. Deep, thorough, authentic, and engaging throughout.`;
   }
 
-  // ── STANDARD (2-3 minute review) ────────────────────────────────────────────
+  // ── STANDARD (2-3 Minute High-Converting YouTube Review) ─────────────────────
   return `${SYSTEM_IDENTITY}
 
-${retryNote}Write a spoken YouTube review script for the following product.
-Full product title (use for facts/specs only — NEVER read this string aloud): "${productTitle}"
-Spoken alias — the ONLY name to use in sentences: "${shortName}"
+${retryNote}Write a high-converting, expert spoken YouTube review script for this product.
+Product Full Title (for facts/specs only — NEVER read this string aloud): "${productTitle}"
+Spoken Product Alias (the ONLY name to speak aloud): "${shortName}"
 
-EVERY time you reference the product, use "${shortName}", "it", or "this one". Never the full title. Never model codes.
+OPENING HOOK: ${hookInstruction}
 
-Affiliate-linked. Not sponsored.
+SCRIPT STRUCTURE (One continuous, natural spoken flow with no section titles):
+- OPENING (0:00 - 0:15): Start directly with the banger hook. Introduce "${shortName}" naturally. State it's an independent review with the link in the description.
+- WHO THIS IS FOR (G-Spot Resonance): Describe the exact everyday scenario where this product excels. Speak directly to the viewer: "If you're someone who needs...". Highlight 2-3 specific wins (battery endurance, snappy multitasking, crisp screen).
+- REAL-WORLD PERFORMANCE & THERMALS: What other channels miss — fan acoustics under load, keyboard feel, thermal comfort on your lap, and daily responsiveness.
+- HONEST LIMITATION: One clear, factual compromise followed by why the ideal buyer can easily work around it.
+- VERDICT & CALL TO ACTION: Clear, enthusiastic verdict for the right buyer. Tell them with confidence why this is worth their investment, remind them to check the link in the description for current pricing, and briefly ask for a thumbs up if the video helped.
 
-HOW TO OPEN: ${hookFlavour}
-
-Write one continuous, natural piece of spoken audio. No section headers. No labels. Just talk. Cover the following in a natural, unforced order:
-
-- Open using the hook style above. Name the product by its short alias. State upfront: non-sponsored, affiliate-linked review.
-- Tell the viewer exactly who this is for. Second person: "if you're someone who...". Be warm, specific, and enthusiastic — give the right buyer 2-3 concrete reasons to feel genuinely good about this product. Reference what real buyers consistently say they love about it.
-- Cover two or three specific situations where it clearly delivers. Use real specs or widely-reported performance. Be specific — specific praise convinces. Vague adjectives do not.
-- Name ONE honest limitation — state it plainly, then immediately follow with context showing why the right buyer won't be stopped by it. Keep it brief and move on.
-- Close with a confident, warm verdict: tell the right buyer this is worth it, give them one final compelling reason, and point them clearly to the affiliate link in the description. Disclose the commission briefly (no cost to viewer) and ask for a like in one natural sentence.
-
-FACTUAL REQUIREMENT: Only state verifiable things. Use "typically", "usually", "around" when uncertain.
-TARGET LENGTH: 300-350 words. Sound like an enthusiastic, well-researched friend — warm, honest, and persuasive.`;
+TARGET LENGTH: 320-380 spoken words. Expert, warm, human, and persuasive.`;
 }
 
 /**
@@ -496,7 +553,8 @@ export async function generateMetadata(
     tags = [cleanChannel, ...filteredTags].join(', ');
   }
 
-  const linkSection = `Click here for the best price (Amazon): ${affiliateLink || 'INSERT_AFFILIATE_LINK_HERE'}` +
+  const smartLink = affiliateLink ? getOptimizedAffiliateLink(affiliateLink, true) : 'INSERT_AFFILIATE_LINK_HERE';
+  const linkSection = `Click here for the best price (Amazon App / Web): ${smartLink}` +
                       (alibabaLink ? `\nClick here for the best price (Alibaba): ${alibabaLink}` : '');
   
   const descLines = descRaw.split('\n');
