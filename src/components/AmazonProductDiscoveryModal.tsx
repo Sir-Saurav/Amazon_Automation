@@ -1,0 +1,1474 @@
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import {
+  Search,
+  Sparkles,
+  Filter,
+  DollarSign,
+  Check,
+  CheckCheck,
+  Copy,
+  ExternalLink,
+  Layers,
+  MonitorPlay,
+  Flame,
+  Tag,
+  Star,
+  ShieldCheck,
+  AlertCircle,
+  X,
+  RefreshCw,
+  SlidersHorizontal,
+  ArrowUpDown,
+  Key,
+  ShoppingBag,
+  CheckSquare,
+  Square,
+  Zap,
+  TrendingUp,
+  Video,
+  Award,
+  ChevronRight,
+  ChevronDown,
+  FolderPlus,
+  Plus,
+  Info,
+  Radio,
+  Percent
+} from 'lucide-react';
+import { motion, AnimatePresence } from 'motion/react';
+
+export interface AmazonDiscoveredProduct {
+  asin: string;
+  title: string;
+  shortTitle: string;
+  brand?: string;
+  canonicalUrl: string;
+  affiliateUrl: string;
+  smartDeepLink: string;
+  primaryImage: string;
+  variantImages: string[];
+  price: string;
+  numericPrice: number;
+  originalPrice?: string;
+  discountPercent?: number;
+  rating: number;
+  reviewsCount?: number;
+  features: string[];
+  category: string;
+  salesRank?: {
+    category: string;
+    rank: number;
+  };
+  websiteSalesRank?: number;
+  dealBadge?: string;
+  viralScore: number;
+  estimatedCommission: string;
+  viralHook: string;
+  badge?: string;
+  trendSource?: string;
+}
+
+export interface BatchGroupSummary {
+  id: string;
+  name: string;
+  channelName: string;
+  targetChannelId?: string;
+  itemCount: number;
+}
+
+interface AmazonProductDiscoveryModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  onSelectForSingle: (product: AmazonDiscoveredProduct) => void;
+  onAddToBatch: (product: AmazonDiscoveredProduct, targetGroupId?: string) => void;
+  onAddMultipleToBatch: (products: AmazonDiscoveredProduct[], targetGroupId?: string) => void;
+  availableGroups?: BatchGroupSummary[];
+}
+
+const TREND_SOURCES = [
+  { id: 'all', label: '🔥 Top Demand', subtitle: 'Ranked by Amazon best-seller rank', icon: Flame },
+  { id: 'amazon_movers', label: '🏆 Best Sellers', subtitle: "Lowest Amazon sales rank first (most units sold)", icon: TrendingUp },
+  { id: 'deals_discounts', label: '⚡ Deals (10%+ off)', subtitle: 'Real Amazon discounts and limited-time deals', icon: Percent },
+  { id: 'high_ticket', label: '💰 High Commission', subtitle: '$150+ products ranked by payout x demand', icon: DollarSign },
+  { id: 'budget_impulse', label: '🎯 Under $30', subtitle: 'Impulse-buy price, best sellers first', icon: Award },
+  { id: 'tiktok_viral', label: '📱 Viral-style Gadgets', subtitle: 'Gadget searches people film and share', icon: Video },
+  { id: 'underrated_gems', label: '✨ New Arrivals', subtitle: "Amazon's newest listings in the category", icon: Sparkles },
+  { id: 'creator_gear', label: '🎙️ Creator Gear', subtitle: 'Mics, lights, cameras, tripods', icon: Award },
+];
+
+const QUICK_SEARCH_CHIPS = [
+  { label: '💻 Laptops', query: 'laptop' },
+  { label: '🎧 Earbuds', query: 'wireless earbuds' },
+  { label: '⌚ Smart Watches', query: 'smart watch' },
+  { label: '🔋 Power Banks', query: 'power bank' },
+  { label: '🖥️ Monitors', query: 'monitor' },
+  { label: '📷 Security Cameras', query: 'security camera' },
+  { label: '🤖 Robot Vacuums', query: 'robot vacuum' },
+  { label: '🔊 Bluetooth Speakers', query: 'bluetooth speaker' },
+  { label: '⌨️ Keyboards', query: 'mechanical keyboard' },
+  { label: '📲 Tablets', query: 'tablet' },
+];
+
+export default function AmazonProductDiscoveryModal({
+  isOpen,
+  onClose,
+  onSelectForSingle,
+  onAddToBatch,
+  onAddMultipleToBatch,
+  availableGroups = [],
+}: AmazonProductDiscoveryModalProps) {
+  // Source tabs & filter states
+  const [activeTrendSource, setActiveTrendSource] = useState('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  // The query actually searched (typing alone doesn't search; Enter, the button or a chip does).
+  const [committedQuery, setCommittedQuery] = useState('');
+  const [searchNonce, setSearchNonce] = useState(0);
+  const requestSeqRef = React.useRef(0);
+  const runSearch = (q?: string) => {
+    if (typeof q === 'string') setSearchQuery(q);
+    setCommittedQuery(typeof q === 'string' ? q : searchQuery);
+    setSearchNonce(n => n + 1);
+  };
+  const [selectedCategory, setSelectedCategory] = useState('all');
+  const [priceRange, setPriceRange] = useState<string>('all');
+  const [customMinPrice, setCustomMinPrice] = useState<string>('');
+  const [customMaxPrice, setCustomMaxPrice] = useState<string>('');
+  const [minRating, setMinRating] = useState<string>('any');
+  const [sortBy, setSortBy] = useState<string>('ViralScore');
+  const [dealsOnly, setDealsOnly] = useState(false);
+
+  // Pagination & Loading state
+  const [currentPage, setCurrentPage] = useState(1);
+  const [hasMore, setHasMore] = useState(true);
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Data & Selection state
+  const [products, setProducts] = useState<AmazonDiscoveredProduct[]>([]);
+  const [selectedAsins, setSelectedAsins] = useState<Set<string>>(new Set());
+  const [copiedLinkAsin, setCopiedLinkAsin] = useState<string | null>(null);
+  const [queuedAsins, setQueuedAsins] = useState<Set<string>>(new Set());
+  const [cooldownFilteredCount, setCooldownFilteredCount] = useState<number>(0);
+  const [cooldownStats, setCooldownStats] = useState<{
+    totalInCooldown: number;
+    lastDailyRefresh: string;
+    cooldownPeriodDays: number;
+  } | null>(null);
+
+  // Group Target Dropdown & Toast State
+  const [openGroupDropdownAsin, setOpenGroupDropdownAsin] = useState<string | null>(null);
+  const [openBulkGroupDropdown, setOpenBulkGroupDropdown] = useState(false);
+  const [queuedGroupsMap, setQueuedGroupsMap] = useState<Record<string, Set<string>>>({});
+  const [modalToast, setModalToast] = useState<{ message: string; type: 'success' | 'info' } | null>(null);
+
+  // Credentials & verification state
+  const [statusInfo, setStatusInfo] = useState<{
+    configured: boolean;
+    connected: boolean;
+    appName: string;
+    storeId: string;
+    associateTag: string;
+    version: string;
+    clientIdMasked: string;
+    categories?: Record<string, { label: string; icon: string }>;
+  } | null>(null);
+  const [showConfigModal, setShowConfigModal] = useState(false);
+  const [editCreds, setEditCreds] = useState({
+    appName: 'Saurav-store',
+    storeId: 'saurav80600-20.saurav-store',
+    associateTag: 'saurav80600-20',
+    clientId: '',
+    clientSecret: '',
+    version: '3.1',
+  });
+  const [verifyingCreds, setVerifyingCreds] = useState(false);
+  const [verifyMessage, setVerifyMessage] = useState<{ success: boolean; text: string } | null>(null);
+
+  // Load status and cooldown stats on mount
+  const fetchStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/amazon/status');
+      const data = await res.json();
+      setStatusInfo(data);
+    } catch (err) {
+      console.warn('Failed to fetch Amazon status:', err);
+    }
+  }, []);
+
+  const fetchCooldownStats = useCallback(async () => {
+    try {
+      const res = await fetch('/api/amazon/cooldown-stats');
+      const data = await res.json();
+      if (data.success) {
+        setCooldownStats(data);
+      }
+    } catch (_) {}
+  }, []);
+
+  const handleForceDailyRefresh = async () => {
+    try {
+      setLoading(true);
+      await fetch('/api/amazon/refresh-daily', { method: 'POST' });
+      await executeDiscovery(true);
+      await fetchCooldownStats();
+      setModalToast({
+        message: '⚡ 24-Hour Discovery Pool Refreshed with Fresh Products!',
+        type: 'success'
+      });
+    } catch (err: any) {
+      setError('Failed to refresh daily pool: ' + (err.message || 'error'));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isOpen) {
+      fetchStatus();
+      fetchCooldownStats();
+    }
+  }, [isOpen, fetchStatus, fetchCooldownStats]);
+
+  // Compute active min/max prices
+  const computedPrices = useMemo(() => {
+    let min: number | undefined;
+    let max: number | undefined;
+
+    if (activeTrendSource === 'budget_impulse') {
+      max = 30;
+    } else if (priceRange === 'under25') {
+      max = 25;
+    } else if (priceRange === '25to50') {
+      min = 25;
+      max = 50;
+    } else if (priceRange === '50to100') {
+      min = 50;
+      max = 100;
+    } else if (priceRange === '100to200') {
+      min = 100;
+      max = 200;
+    } else if (priceRange === 'over200') {
+      min = 200;
+    } else if (priceRange === 'custom') {
+      if (customMinPrice) min = parseFloat(customMinPrice);
+      if (customMaxPrice) max = parseFloat(customMaxPrice);
+    }
+
+    return { min, max };
+  }, [activeTrendSource, priceRange, customMinPrice, customMaxPrice]);
+
+  // Execute primary discovery query (Page 1)
+  const executeDiscovery = useCallback(async (isFresh = true) => {
+    const seq = ++requestSeqRef.current;
+    setLoading(true);
+    setError(null);
+    if (isFresh) {
+      setCurrentPage(1);
+    }
+
+    const { min: minPrice, max: maxPrice } = computedPrices;
+    const parsedMinRating = minRating === '4.5' ? 4.5 : minRating === '4.0' ? 4.0 : undefined;
+
+    try {
+      const res = await fetch('/api/amazon/discover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: committedQuery,
+          category: selectedCategory,
+          trendSource: activeTrendSource,
+          minPrice,
+          maxPrice,
+          minRating: parsedMinRating,
+          sortBy,
+          dealsOnly: dealsOnly || activeTrendSource === 'deals_discounts',
+          itemCount: 40,
+          page: 1,
+        }),
+      });
+
+      const data = await res.json();
+      if (seq !== requestSeqRef.current) return; // a newer search started; drop this result
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Discovery query failed');
+      }
+
+      const received = data.products || [];
+      setProducts(received);
+      setHasMore(typeof data.hasMore === 'boolean' ? data.hasMore : received.length >= 8);
+      setSelectedAsins(new Set());
+      if (typeof data.cooldownFilteredCount === 'number') {
+        setCooldownFilteredCount(data.cooldownFilteredCount);
+      }
+    } catch (err: any) {
+      if (seq !== requestSeqRef.current) return;
+      console.error('Amazon discovery error:', err);
+      setError(err.message || 'Failed to fetch Amazon products');
+    } finally {
+      if (seq === requestSeqRef.current) setLoading(false);
+    }
+  }, [
+    committedQuery,
+    selectedCategory,
+    activeTrendSource,
+    computedPrices,
+    minRating,
+    sortBy,
+    dealsOnly,
+  ]);
+
+  // Load More Products (Page 2, 3...)
+  const loadMoreProducts = async () => {
+    if (loadingMore || !hasMore) return;
+    setLoadingMore(true);
+
+    const nextPage = currentPage + 1;
+    const { min: minPrice, max: maxPrice } = computedPrices;
+    const parsedMinRating = minRating === '4.5' ? 4.5 : minRating === '4.0' ? 4.0 : undefined;
+
+    try {
+      const res = await fetch('/api/amazon/discover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: committedQuery,
+          category: selectedCategory,
+          trendSource: activeTrendSource,
+          minPrice,
+          maxPrice,
+          minRating: parsedMinRating,
+          sortBy,
+          dealsOnly: dealsOnly || activeTrendSource === 'deals_discounts',
+          itemCount: 40,
+          page: nextPage,
+        }),
+      });
+
+      const data = await res.json();
+      if (data.success && Array.isArray(data.products) && (data.products.length > 0 || data.hasMore)) {
+        setProducts((prev) => {
+          const existingAsins = new Set(prev.map((p) => p.asin));
+          const newItems = data.products.filter((p: AmazonDiscoveredProduct) => !existingAsins.has(p.asin));
+          return [...prev, ...newItems];
+        });
+        setCurrentPage(nextPage);
+        setHasMore(typeof data.hasMore === 'boolean' ? data.hasMore : data.products.length >= 5);
+      } else {
+        setHasMore(false);
+      }
+    } catch (err) {
+      console.warn('Load more failed:', err);
+      setHasMore(false);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  // Search whenever the modal is open and a filter changes. executeDiscovery is rebuilt from the
+  // current filter state, so this always searches with what is on screen (the old setTimeout
+  // calls captured the previous render's filters and searched the wrong category/price).
+  useEffect(() => {
+    if (!isOpen) return;
+    const t = setTimeout(() => { executeDiscovery(true); }, priceRange === 'custom' ? 600 : 120);
+    return () => clearTimeout(t);
+  }, [isOpen, executeDiscovery, searchNonce]);
+
+  // Handle single copy
+  const handleCopyLink = (affiliateUrl: string, asin: string) => {
+    navigator.clipboard.writeText(affiliateUrl);
+    setCopiedLinkAsin(asin);
+    setTimeout(() => setCopiedLinkAsin(null), 2500);
+  };
+
+  // Toggle selection
+  const toggleSelectAsin = (asin: string) => {
+    setSelectedAsins((prev) => {
+      const next = new Set(prev);
+      if (next.has(asin)) next.delete(asin);
+      else next.add(asin);
+      return next;
+    });
+  };
+
+  // Select all / deselect all
+  const toggleSelectAll = () => {
+    if (selectedAsins.size === products.length) {
+      setSelectedAsins(new Set());
+    } else {
+      setSelectedAsins(new Set(products.map((p) => p.asin)));
+    }
+  };
+
+  // Auto-dismiss modal toast
+  useEffect(() => {
+    if (modalToast) {
+      const t = setTimeout(() => setModalToast(null), 3500);
+      return () => clearTimeout(t);
+    }
+  }, [modalToast]);
+
+  // Click outside to close group target dropdowns
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      const target = e.target as HTMLElement;
+      if (!target.closest('.group-target-dropdown-container')) {
+        setOpenGroupDropdownAsin(null);
+        setOpenBulkGroupDropdown(false);
+      }
+    };
+    if (openGroupDropdownAsin || openBulkGroupDropdown) {
+      document.addEventListener('mousedown', handleClickOutside);
+      return () => document.removeEventListener('mousedown', handleClickOutside);
+    }
+  }, [openGroupDropdownAsin, openBulkGroupDropdown]);
+
+  // Single add to specific group (or all groups / new group)
+  const handleAddToSpecificGroup = (product: AmazonDiscoveredProduct, targetGroupId: string, groupName: string) => {
+    setQueuedGroupsMap(prev => {
+      const current = new Set(prev[product.asin] || []);
+      if (targetGroupId === 'all') {
+        current.add('all');
+        (availableGroups || []).forEach(g => current.add(g.id));
+      } else {
+        current.add(targetGroupId);
+      }
+      return { ...prev, [product.asin]: current };
+    });
+    setQueuedAsins((prev) => new Set(prev).add(product.asin));
+    onAddToBatch(product, targetGroupId);
+    setOpenGroupDropdownAsin(null);
+
+    // Record in 15-day cooldown database so this product won't be repeated
+    fetch('/api/amazon/record-use', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [{ asin: product.asin, title: product.title }],
+        action: 'added_batch'
+      })
+    }).then(() => fetchCooldownStats()).catch(() => {});
+
+    const label = targetGroupId === 'all'
+      ? `ALL ${availableGroups.length || 1} Channel Groups`
+      : targetGroupId === 'new'
+        ? 'New Group'
+        : `"${groupName}"`;
+
+    setModalToast({
+      message: `✓ Added "${product.shortTitle || product.title.slice(0, 26)}..." to ${label}!`,
+      type: 'success'
+    });
+  };
+
+  // Bulk add to specific group (or all groups / new group)
+  const handleAddSelectedToSpecificGroup = (targetGroupId: string, groupName: string) => {
+    const selected = products.filter((p) => selectedAsins.has(p.asin));
+    if (selected.length === 0) return;
+
+    setQueuedGroupsMap(prev => {
+      const next = { ...prev };
+      selected.forEach(p => {
+        const current = new Set(next[p.asin] || []);
+        if (targetGroupId === 'all') {
+          current.add('all');
+          (availableGroups || []).forEach(g => current.add(g.id));
+        } else {
+          current.add(targetGroupId);
+        }
+        next[p.asin] = current;
+      });
+      return next;
+    });
+
+    setQueuedAsins((prev) => {
+      const next = new Set(prev);
+      selected.forEach((p) => next.add(p.asin));
+      return next;
+    });
+
+    onAddMultipleToBatch(selected, targetGroupId);
+
+    // Record selected in 15-day cooldown database so they won't be repeated
+    fetch('/api/amazon/record-use', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: selected.map(p => ({ asin: p.asin, title: p.title })),
+        action: 'added_batch'
+      })
+    }).then(() => fetchCooldownStats()).catch(() => {});
+
+    setSelectedAsins(new Set());
+    setOpenBulkGroupDropdown(false);
+
+    const label = targetGroupId === 'all'
+      ? `ALL ${availableGroups.length || 1} Channel Groups`
+      : targetGroupId === 'new'
+        ? 'New Group'
+        : `"${groupName}"`;
+
+    setModalToast({
+      message: `✓ Added ${selected.length} products to ${label}!`,
+      type: 'success'
+    });
+  };
+
+  // Render Group Target Selector Popover Menu
+  const renderGroupTargetMenu = (
+    product?: AmazonDiscoveredProduct,
+    isBulk = false,
+    direction: 'up' | 'down' = 'up'
+  ) => {
+    const groups = availableGroups && availableGroups.length > 0
+      ? availableGroups
+      : [{ id: 'default', name: 'Group 1', channelName: 'All Channels (11 Channels)', itemCount: 0 }];
+
+    const queuedSet = product ? queuedGroupsMap[product.asin] : undefined;
+    const isQueuedAll = queuedSet?.has('all');
+
+    return (
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className={`absolute ${direction === 'up' ? 'bottom-full mb-2' : 'top-full mt-2'} right-0 w-72 sm:w-80 bg-zinc-900 border border-zinc-700/90 rounded-2xl shadow-2xl p-2 z-50 backdrop-blur-xl animate-in fade-in zoom-in-95 duration-150 text-left cursor-default`}
+        style={{ boxShadow: '0 20px 40px -10px rgba(0, 0, 0, 0.8), 0 0 1px 1px rgba(255, 255, 255, 0.08)' }}
+      >
+        {/* Menu Header */}
+        <div className="px-3 py-2 border-b border-zinc-800 flex items-center justify-between">
+          <div className="flex items-center gap-1.5 text-zinc-300 font-bold text-xs">
+            <Layers size={13} className="text-amber-400" />
+            <span>Select Destination Group</span>
+          </div>
+          <span className="text-[10px] font-semibold text-zinc-400 bg-zinc-800/90 px-2 py-0.5 rounded-full border border-zinc-700/60">
+            {groups.length} {groups.length === 1 ? 'Group' : 'Groups'}
+          </span>
+        </div>
+
+        {/* Recommended "ALL Groups" Option */}
+        <div className="p-1">
+          <button
+            onClick={() => {
+              if (isBulk) {
+                handleAddSelectedToSpecificGroup('all', 'ALL Groups');
+              } else if (product) {
+                handleAddToSpecificGroup(product, 'all', 'ALL Groups');
+              }
+            }}
+            className={`w-full p-2.5 rounded-xl text-left flex items-start gap-2.5 transition-all group cursor-pointer ${
+              isQueuedAll
+                ? 'bg-emerald-950/40 border border-emerald-500/40 text-emerald-300'
+                : 'bg-gradient-to-r from-indigo-950/60 via-purple-950/50 to-pink-950/40 hover:from-indigo-900/70 hover:to-purple-900/70 border border-indigo-500/40 text-white shadow-sm'
+            }`}
+          >
+            <div className="p-1.5 bg-gradient-to-br from-indigo-500 to-purple-600 rounded-lg text-white shrink-0 mt-0.5 shadow-md shadow-indigo-500/20">
+              <Sparkles size={14} />
+            </div>
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center justify-between">
+                <span className="font-extrabold text-xs text-white group-hover:text-amber-300 transition-colors">
+                  🌟 ALL {groups.length} Groups
+                </span>
+                <span className="text-[9px] uppercase tracking-wider font-extrabold px-1.5 py-0.5 bg-amber-400/20 text-amber-300 rounded border border-amber-400/30">
+                  11 Channels
+                </span>
+              </div>
+              <p className="text-[11px] text-zinc-400 mt-0.5 leading-tight">
+                Duplicate into all groups to generate separate videos for each channel
+              </p>
+            </div>
+          </button>
+        </div>
+
+        <div className="px-3 pt-2 pb-1 text-[10px] font-bold uppercase tracking-wider text-zinc-500 flex items-center justify-between">
+          <span>Choose Specific Group:</span>
+          <span className="text-[10px] lowercase font-normal text-zinc-400">click to add</span>
+        </div>
+
+        {/* Scrollable list of specific groups */}
+        <div className="max-h-52 overflow-y-auto space-y-1 p-1 pr-1.5">
+          {groups.map((group) => {
+            const isInGroup = queuedSet?.has(group.id) || isQueuedAll;
+            return (
+              <button
+                key={group.id}
+                onClick={() => {
+                  if (isBulk) {
+                    handleAddSelectedToSpecificGroup(group.id, group.name);
+                  } else if (product) {
+                    handleAddToSpecificGroup(product, group.id, group.name);
+                  }
+                }}
+                className={`w-full p-2 rounded-xl text-left flex items-center justify-between gap-2 transition-all cursor-pointer ${
+                  isInGroup
+                    ? 'bg-emerald-950/30 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-900/40'
+                    : 'bg-zinc-800/60 hover:bg-zinc-800 border border-zinc-700/60 hover:border-zinc-600 text-zinc-200'
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className={`p-1.5 rounded-lg shrink-0 ${isInGroup ? 'bg-emerald-900/60 text-emerald-400' : 'bg-zinc-900 text-zinc-400'}`}>
+                    <FolderPlus size={13} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-bold text-xs truncate text-white">{group.name}</div>
+                    <div className="text-[10px] text-zinc-400 truncate flex items-center gap-1">
+                      <span className="text-amber-400 font-medium truncate">📺 {group.channelName || 'All Channels'}</span>
+                      <span>•</span>
+                      <span className="shrink-0">{group.itemCount} items</span>
+                    </div>
+                  </div>
+                </div>
+
+                {isInGroup ? (
+                  <span className="flex items-center gap-1 text-[10px] font-bold text-emerald-400 shrink-0 bg-emerald-950/80 px-2 py-0.5 rounded-md border border-emerald-500/40">
+                    <Check size={11} />
+                    <span>In Group</span>
+                  </span>
+                ) : (
+                  <span className="text-[10px] font-semibold text-zinc-400 hover:text-white shrink-0 bg-zinc-900 px-2 py-0.5 rounded-md border border-zinc-700">
+                    + Add
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Footer: Create New Group */}
+        <div className="pt-2 mt-1 border-t border-zinc-800 p-1">
+          <button
+            onClick={() => {
+              if (isBulk) {
+                handleAddSelectedToSpecificGroup('new', 'New Group');
+              } else if (product) {
+                handleAddToSpecificGroup(product, 'new', 'New Group');
+              }
+            }}
+            className="w-full p-2 bg-zinc-800/80 hover:bg-zinc-750 border border-dashed border-zinc-700 hover:border-amber-500/50 rounded-xl text-left flex items-center gap-2 transition-all cursor-pointer group"
+          >
+            <div className="p-1.5 bg-amber-500/20 text-amber-400 rounded-lg group-hover:scale-105 transition-transform">
+              <Plus size={13} />
+            </div>
+            <div>
+              <div className="font-bold text-xs text-zinc-200 group-hover:text-white">
+                + Create New Group in Batch
+              </div>
+              <div className="text-[10px] text-zinc-400">
+                Adds a brand new group with this product ready
+              </div>
+            </div>
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  // Save updated credentials
+  const handleSaveCredentials = async () => {
+    setVerifyingCreds(true);
+    setVerifyMessage(null);
+    try {
+      const res = await fetch('/api/amazon/save-credentials', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(editCreds),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to save');
+
+      // Verify connection
+      const verifyRes = await fetch('/api/amazon/verify', { method: 'POST' });
+      const verifyData = await verifyRes.json();
+
+      if (verifyData.success) {
+        setVerifyMessage({ success: true, text: 'Credentials verified and active via Amazon Creators API!' });
+        fetchStatus();
+        setTimeout(() => setShowConfigModal(false), 1500);
+      } else {
+        setVerifyMessage({ success: false, text: `Saved, but verification warning: ${verifyData.error}` });
+      }
+    } catch (err: any) {
+      setVerifyMessage({ success: false, text: err.message || 'Failed to save credentials' });
+    } finally {
+      setVerifyingCreds(false);
+    }
+  };
+
+  if (!isOpen) return null;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/85 backdrop-blur-xl overflow-hidden font-sans">
+      <motion.div
+        initial={{ opacity: 0, scale: 0.96, y: 15 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={{ opacity: 0, scale: 0.96, y: 15 }}
+        transition={{ duration: 0.2 }}
+        className="w-full max-w-7xl max-h-[96vh] flex flex-col bg-zinc-950 border border-white/10 rounded-2xl shadow-2xl shadow-black/90 overflow-hidden"
+      >
+        {/* Header Bar */}
+        <div className="px-5 py-3.5 border-b border-zinc-800/80 bg-zinc-900/70 flex items-center justify-between shrink-0">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-amber-500 via-orange-500 to-indigo-600 flex items-center justify-center text-white shadow-lg shadow-orange-500/20 shrink-0">
+              <ShoppingBag size={20} />
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-base sm:text-lg font-bold text-white tracking-tight flex items-center gap-2">
+                  Amazon Product Discovery
+                  <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/30">
+                    Creators API v3.1
+                  </span>
+                </h2>
+              </div>
+              <p className="text-xs text-zinc-400">
+                Live Amazon catalog ranked by real best-seller rank, with real prices, deals and your affiliate tag.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {/* 15-Day Anti-Repeat Cooldown Pill */}
+            <div
+              className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-950/50 border border-emerald-500/30 text-emerald-300 text-xs shadow-sm"
+              title="Anti-Repetition Engine guarantees no product will be repeated within 15 days of being shown or uploaded"
+            >
+              <ShieldCheck size={14} className="text-emerald-400 shrink-0" />
+              <span className="font-semibold text-[11px]">
+                15-Day Cooldown: <strong className="text-emerald-300 font-mono">{cooldownStats?.totalInCooldown || 0} Excluded</strong>
+              </span>
+            </div>
+
+            {/* 24-Hour Daily Refresh Button */}
+            <button
+              onClick={handleForceDailyRefresh}
+              disabled={loading}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 text-xs font-bold transition-all cursor-pointer shadow-sm disabled:opacity-50"
+              title="Rotate 24-hour daily discovery catalog"
+            >
+              <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
+              <span className="text-[11px]">24h Fresh Rotation</span>
+            </button>
+
+            {/* Live Credentials & Status Pill */}
+            <button
+              onClick={() => setShowConfigModal(true)}
+              className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-zinc-900 border border-zinc-700/80 hover:border-amber-500/50 cursor-pointer transition-all text-xs"
+              title="Click to view or edit Amazon API credentials"
+            >
+              <div className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+              <span className="font-semibold text-zinc-300 text-[11px]">
+                Tag: <strong className="text-amber-400 font-mono">{statusInfo?.associateTag || 'saurav80600-20'}</strong>
+              </span>
+              <Key size={12} className="text-zinc-400" />
+            </button>
+
+            <button
+              onClick={onClose}
+              className="p-2 text-zinc-400 hover:text-white hover:bg-zinc-800 rounded-xl transition-all"
+            >
+              <X size={20} />
+            </button>
+          </div>
+        </div>
+
+        {/* Viral Source Tab Navigation */}
+        <div className="px-5 pt-3 pb-2 border-b border-zinc-800/80 bg-zinc-950 shrink-0">
+          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+            {TREND_SOURCES.map((src) => {
+              const Icon = src.icon;
+              const isActive = activeTrendSource === src.id;
+              return (
+                <button
+                  key={src.id}
+                  onClick={() => {
+                    setActiveTrendSource(src.id);
+                  }}
+                  className={`flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap cursor-pointer shrink-0 border ${
+                    isActive
+                      ? 'bg-gradient-to-r from-amber-500/20 to-orange-500/20 text-amber-300 border-amber-500/60 shadow-lg shadow-amber-500/10'
+                      : 'bg-zinc-900/60 text-zinc-400 hover:text-white hover:bg-zinc-900 border-zinc-800/80'
+                  }`}
+                >
+                  <Icon size={14} className={isActive ? 'text-amber-400' : 'text-zinc-500'} />
+                  <span>{src.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Search & Comprehensive Filters Bar */}
+        <div className="p-4 sm:p-5 border-b border-zinc-800/80 bg-zinc-900/30 shrink-0 space-y-3.5">
+          {/* Search Row */}
+          <div className="flex flex-col sm:flex-row gap-2.5">
+            <div className="relative flex-1">
+              <Search className="absolute left-3.5 top-3.5 text-zinc-400" size={17} />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && runSearch()}
+                placeholder="Search any product or brand on Amazon (e.g. gaming laptop, Anker power bank, robot vacuum)..."
+                className="w-full pl-10 pr-24 py-2.5 bg-zinc-900 border border-zinc-700/80 rounded-xl text-xs sm:text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-amber-500/30 focus:border-amber-500 transition-all"
+              />
+              {searchQuery && (
+                <button
+                  onClick={() => runSearch('')}
+                  className="absolute right-12 top-2.5 text-zinc-500 hover:text-zinc-300 p-1"
+                >
+                  <X size={15} />
+                </button>
+              )}
+            </div>
+
+            <button
+              onClick={() => runSearch()}
+              disabled={loading}
+              className="px-5 py-2.5 bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 text-zinc-950 font-bold rounded-xl text-xs flex items-center justify-center gap-2 shadow-lg shadow-amber-500/20 disabled:opacity-50 transition-all shrink-0 cursor-pointer"
+            >
+              <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
+              <span>{loading ? 'Searching Amazon...' : 'Search Amazon'}</span>
+            </button>
+          </div>
+
+          {/* Quick Suggestion Chips */}
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 text-xs no-scrollbar">
+            <span className="text-zinc-500 text-[11px] font-semibold flex items-center gap-1 shrink-0 mr-1">
+              <Zap size={12} className="text-amber-400" /> Popular searches:
+            </span>
+            {QUICK_SEARCH_CHIPS.map((chip, idx) => (
+              <button
+                key={idx}
+                onClick={() => runSearch(chip.query)}
+                className="px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 text-zinc-300 hover:text-white transition-all whitespace-nowrap text-[11px] shrink-0 font-medium cursor-pointer"
+              >
+                {chip.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Controls Grid (Category, Price, Rating, Sort, Deals) */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 pt-2 border-t border-zinc-800/60 text-xs">
+            {/* Category Dropdown */}
+            <div>
+              <label className="text-[11px] font-semibold text-zinc-400 block mb-1">Category</label>
+              <select
+                value={selectedCategory}
+                onChange={(e) => {
+                  setSelectedCategory(e.target.value);
+                }}
+                className="w-full px-3 py-2 bg-zinc-900 border border-zinc-700/80 rounded-xl text-zinc-200 focus:ring-1 focus:ring-amber-500/40 focus:border-amber-500 outline-none"
+              >
+                <option value="all">🔥 All Categories</option>
+                <option value="smart_home">🏠 Smart Home &amp; Automation</option>
+                <option value="audio">🎧 Audio &amp; Wireless Headphones</option>
+                <option value="chargers_power">⚡ Power Banks &amp; GaN Chargers</option>
+                <option value="computers_gaming">💻 PC, Laptop &amp; Gaming</option>
+                <option value="smartphones_accessories">📱 Smartphone Accessories</option>
+                <option value="wearables">⌚ Wearables &amp; Smartwatches</option>
+                <option value="cameras_drones">📸 Cameras &amp; Creator Gear</option>
+                <option value="electrical_tools">🛠️ Electrical Tools &amp; Testers</option>
+                <option value="smart_lighting">💡 Smart LEDs &amp; Ambient Lighting</option>
+                <option value="kitchen_tech">🍳 Smart Kitchen &amp; Appliances</option>
+                <option value="tv_video">📺 TV, Streaming &amp; Projectors</option>
+                <option value="tablets_ereaders">📲 Tablets &amp; E-Readers</option>
+                <option value="car_tech">🚗 Car Electronics</option>
+                <option value="personal_care_tech">🪥 Personal Care Tech</option>
+              </select>
+            </div>
+
+            {/* Price Filter */}
+            <div>
+              <label className="text-[11px] font-semibold text-zinc-400 block mb-1">Price Range</label>
+              <select
+                value={priceRange}
+                onChange={(e) => {
+                  setPriceRange(e.target.value);
+                }}
+                className="w-full px-3 py-2 bg-zinc-900 border border-zinc-700/80 rounded-xl text-zinc-200 focus:ring-1 focus:ring-amber-500/40 focus:border-amber-500 outline-none"
+              >
+                <option value="all">Any Price</option>
+                <option value="under25">Under $25 (Impulse Buys)</option>
+                <option value="25to50">$25 - $50 (Shorts Sweetspot)</option>
+                <option value="50to100">$50 - $100 (Balanced Margin)</option>
+                <option value="100to200">$100 - $200 (High Payout)</option>
+                <option value="over200">$200+ (High-Ticket Flagships)</option>
+                <option value="custom">Custom Range ($)</option>
+              </select>
+            </div>
+
+            {/* Custom Price Inputs if selected */}
+            {priceRange === 'custom' && (
+              <div className="flex items-center gap-1.5 col-span-2 sm:col-span-1">
+                <input
+                  type="number"
+                  placeholder="Min $"
+                  value={customMinPrice}
+                  onChange={(e) => setCustomMinPrice(e.target.value)}
+                  className="w-1/2 px-2.5 py-2 bg-zinc-900 border border-zinc-700/80 rounded-xl text-white text-xs outline-none"
+                />
+                <span className="text-zinc-500">-</span>
+                <input
+                  type="number"
+                  placeholder="Max $"
+                  value={customMaxPrice}
+                  onChange={(e) => setCustomMaxPrice(e.target.value)}
+                  className="w-1/2 px-2.5 py-2 bg-zinc-900 border border-zinc-700/80 rounded-xl text-white text-xs outline-none"
+                />
+              </div>
+            )}
+
+            {/* Rating Filter */}
+            <div>
+              <label className="text-[11px] font-semibold text-zinc-400 block mb-1" title="Amazon applies this filter on its side; the API does not return exact star values">Customer Rating (filtered by Amazon)</label>
+              <select
+                value={minRating}
+                onChange={(e) => {
+                  setMinRating(e.target.value);
+                }}
+                className="w-full px-3 py-2 bg-zinc-900 border border-zinc-700/80 rounded-xl text-zinc-200 focus:ring-1 focus:ring-amber-500/40 focus:border-amber-500 outline-none"
+              >
+                <option value="any">⭐ Any Rating</option>
+                <option value="4.0">⭐ 4.0+ Stars</option>
+
+              </select>
+            </div>
+
+            {/* Sort Dropdown */}
+            <div>
+              <label className="text-[11px] font-semibold text-zinc-400 block mb-1">Sorting &amp; Priority</label>
+              <select
+                value={sortBy}
+                onChange={(e) => {
+                  setSortBy(e.target.value);
+                }}
+                className="w-full px-3 py-2 bg-zinc-900 border border-zinc-700/80 rounded-xl text-zinc-200 focus:ring-1 focus:ring-amber-500/40 focus:border-amber-500 outline-none"
+              >
+                <option value="ViralScore">🔥 Demand Score (recommended)</option>
+                <option value="Featured">🏆 Best Sellers (sales rank)</option>
+                <option value="Commission">💰 Highest Commission x Demand</option>
+                <option value="AvgCustomerReviews">⭐ Highest Rated (Amazon order)</option>
+                <option value="NewestArrivals">✨ Newest Releases</option>
+                <option value="Price:LowToHigh">💲 Price: Low to High</option>
+                <option value="Price:HighToLow">💎 Price: High to Low</option>
+              </select>
+            </div>
+
+            {/* Deals Only Toggle */}
+            <div className="flex flex-col justify-end">
+              <label
+                onClick={() => {
+                  setDealsOnly(!dealsOnly);
+                }}
+                className={`flex items-center gap-2 px-3 py-2 rounded-xl cursor-pointer transition-all select-none border ${
+                  dealsOnly
+                    ? 'bg-amber-500/20 border-amber-500 text-amber-300'
+                    : 'bg-zinc-900 border-zinc-700/80 hover:border-amber-500/40 text-zinc-300'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={dealsOnly}
+                  onChange={() => {}}
+                  className="rounded text-amber-500 focus:ring-amber-500/40"
+                />
+                <span className="text-xs font-semibold">⚡ On Sale / Deals Only</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        {/* Action Header / Multi-Select Bar */}
+        <div className="px-5 py-2.5 bg-zinc-900/80 border-b border-zinc-800/80 flex items-center justify-between text-xs shrink-0">
+          <div className="flex items-center gap-3">
+            <button
+              onClick={toggleSelectAll}
+              className="flex items-center gap-1.5 text-zinc-400 hover:text-white transition-all font-medium cursor-pointer"
+            >
+              {selectedAsins.size === products.length && products.length > 0 ? (
+                <CheckSquare size={15} className="text-amber-400" />
+              ) : (
+                <Square size={15} />
+              )}
+              <span>Select All ({products.length})</span>
+            </button>
+            {selectedAsins.size > 0 && (
+              <span className="font-semibold text-amber-400 bg-amber-400/10 px-2 py-0.5 rounded-full border border-amber-400/20">
+                {selectedAsins.size} Selected
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            {selectedAsins.size > 0 && (
+              <div className="relative group-target-dropdown-container">
+                <button
+                  onClick={() => setOpenBulkGroupDropdown(!openBulkGroupDropdown)}
+                  className="px-3.5 py-1.5 bg-gradient-to-r from-indigo-600 via-purple-600 to-pink-600 hover:from-indigo-500 hover:to-purple-500 text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-md shadow-indigo-600/30 transition-all cursor-pointer"
+                >
+                  <Layers size={14} />
+                  <span>Add Selected ({selectedAsins.size}) to Group</span>
+                  <ChevronDown size={13} className={`transition-transform duration-200 ${openBulkGroupDropdown ? 'rotate-180' : ''}`} />
+                </button>
+
+                {openBulkGroupDropdown && renderGroupTargetMenu(undefined, true, 'down')}
+              </div>
+            )}
+            <span className="text-zinc-500 text-[11px]">
+              Found <strong>{products.length}</strong> trending products for <strong>{statusInfo?.associateTag || 'saurav80600-20'}</strong>
+            </span>
+          </div>
+        </div>
+
+        {/* Product Cards Grid (Scrollable) */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5 bg-zinc-950/80">
+          {loading ? (
+            <div className="flex flex-col items-center justify-center py-24 text-center">
+              <RefreshCw size={40} className="text-amber-400 animate-spin mb-4" />
+              <h3 className="text-base font-bold text-white mb-1.5">Scanning Amazon Creators API &amp; Viral Sources...</h3>
+              <p className="text-xs text-zinc-400 max-w-md leading-relaxed">
+                Querying live Amazon catalog items, calculating social trend metrics, verifying pricing discounts, and injecting official tracking tags.
+              </p>
+            </div>
+          ) : error ? (
+            <div className="p-6 text-center max-w-md mx-auto my-12 bg-red-950/20 border border-red-500/30 rounded-2xl">
+              <AlertCircle size={32} className="text-red-400 mx-auto mb-2" />
+              <h4 className="font-bold text-white mb-1">Discovery Query Notice</h4>
+              <p className="text-xs text-red-300/90 mb-4">{error}</p>
+              <button
+                onClick={() => executeDiscovery(true)}
+                className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-white rounded-xl text-xs font-semibold cursor-pointer"
+              >
+                Retry Search
+              </button>
+            </div>
+          ) : products.length === 0 ? (
+            <div className="text-center py-20">
+              <ShoppingBag size={40} className="text-zinc-600 mx-auto mb-3" />
+              <h3 className="text-base font-bold text-white mb-1">No products match your exact filters</h3>
+              <p className="text-xs text-zinc-400 mb-4">Try widening your price range or choosing another electronics category.</p>
+              <button
+                onClick={() => {
+                  setSearchQuery('');
+                  setCommittedQuery('');
+                  setSelectedCategory('all');
+                  setActiveTrendSource('all');
+                  setPriceRange('all');
+                  setMinRating('any');
+                  setDealsOnly(false);
+                }}
+                className="px-4 py-2 bg-amber-500 text-zinc-950 font-bold rounded-xl text-xs hover:bg-amber-400 cursor-pointer"
+              >
+                Reset All Filters
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-6">
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {products.map((product) => {
+                  const isSelected = selectedAsins.has(product.asin);
+                  return (
+                    <div
+                      key={product.asin}
+                      className={`group relative bg-zinc-900/70 border rounded-2xl overflow-hidden transition-all duration-200 flex flex-col justify-between ${
+                        isSelected
+                          ? 'border-amber-500/80 shadow-lg shadow-amber-500/10 ring-1 ring-amber-500/50'
+                          : 'border-white/[0.08] hover:border-white/20 hover:bg-zinc-900'
+                      }`}
+                    >
+                      {/* Top image & badges */}
+                      <div className="relative p-3.5 bg-zinc-950/60 border-b border-zinc-800/60 flex items-center justify-center min-h-[190px]">
+                        {/* Checkbox */}
+                        <button
+                          onClick={() => toggleSelectAsin(product.asin)}
+                          className="absolute top-3 left-3 z-10 p-1.5 rounded-lg bg-zinc-900/90 border border-zinc-700/80 hover:border-amber-500 text-white transition-all shadow-md cursor-pointer"
+                        >
+                          {isSelected ? (
+                            <CheckSquare size={17} className="text-amber-400" />
+                          ) : (
+                            <Square size={17} className="text-zinc-400" />
+                          )}
+                        </button>
+
+                        {/* Top Right Badges */}
+                        <div className="absolute top-3 right-3 z-10 flex flex-col gap-1 items-end">
+                          {product.badge && (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 shadow-sm backdrop-blur-md">
+                              {product.badge}
+                            </span>
+                          )}
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 backdrop-blur-md" title="Computed from Amazon's real best-seller ranks">
+                            📈 Demand {product.viralScore}/99
+                          </span>
+                        </div>
+
+                        {/* Product Image */}
+                        <img
+                          src={product.primaryImage ? `/api/proxy-image?url=${encodeURIComponent(product.primaryImage)}` : undefined}
+                          alt={product.title}
+                          loading="lazy"
+                          className="max-h-40 max-w-full object-contain transition-transform duration-300 group-hover:scale-105"
+                        />
+                      </div>
+
+                      {/* Content Body */}
+                      <div className="p-4 flex-1 flex flex-col justify-between space-y-3">
+                        <div>
+                          {/* Brand, Category & Rating */}
+                          <div className="flex items-center justify-between text-[11px] text-zinc-400 mb-1.5">
+                            <span className="font-semibold text-zinc-300 uppercase tracking-wider text-[10px]">
+                              {product.brand ? `${product.brand} • ` : ''}{product.category}
+                            </span>
+                            {product.rating > 0 ? (
+                              <div className="flex items-center gap-1 text-amber-400 font-bold">
+                                <Star size={12} className="fill-amber-400" />
+                                <span>{product.rating}</span>
+                                {product.reviewsCount ? <span className="text-zinc-500 font-normal">({product.reviewsCount.toLocaleString()})</span> : null}
+                              </div>
+                            ) : product.websiteSalesRank ? (
+                              <span className="font-bold text-emerald-300" title="Amazon best-seller rank across all departments">#{product.websiteSalesRank.toLocaleString()} on Amazon</span>
+                            ) : null}
+                          </div>
+
+                          {/* Title */}
+                          <h3 className="font-bold text-sm text-white line-clamp-2 leading-snug group-hover:text-amber-300 transition-colors">
+                            {product.title}
+                          </h3>
+
+                          {/* Price & Commission */}
+                          <div className="flex items-baseline gap-2.5 mt-2">
+                            <span className="text-lg font-extrabold text-white">{product.price}</span>
+                            {product.originalPrice && (
+                              <span className="text-xs text-zinc-500 line-through font-medium">
+                                {product.originalPrice}
+                              </span>
+                            )}
+                            {product.discountPercent && product.discountPercent > 0 && (
+                              <span className="text-[10px] font-bold text-emerald-400 bg-emerald-500/10 px-1.5 py-0.5 rounded border border-emerald-500/30">
+                                -{product.discountPercent}%
+                              </span>
+                            )}
+                            <span className="ml-auto text-[11px] font-semibold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
+                              💰 Est. {product.estimatedCommission}
+                            </span>
+                          </div>
+
+                          {/* AI Viral Hook Box */}
+                          <div className="mt-2.5 p-2 rounded-xl bg-zinc-950/70 border border-zinc-800 text-[11px] text-zinc-300">
+                            <div className="text-[10px] font-bold text-amber-400 flex items-center gap-1 mb-0.5">
+                              <TrendingUp size={11} /> Why it sells:
+                            </div>
+                            <p className="line-clamp-2 text-zinc-300">{product.viralHook}</p>
+                            {product.salesRank && (
+                              <p className="text-[10px] text-zinc-500 mt-0.5">#{product.salesRank.rank.toLocaleString()} in {product.salesRank.category}</p>
+                            )}
+                          </div>
+
+                          {/* Verified Affiliate Link Preview Box */}
+                          <div className="mt-2.5 flex items-center justify-between p-1.5 rounded-lg bg-zinc-950 border border-zinc-800 text-[11px]">
+                            <span className="font-mono text-zinc-400 truncate max-w-[200px] text-[10px] pl-1">
+                              tag={statusInfo?.associateTag || 'saurav80600-20'} ({product.asin})
+                            </span>
+                            <div className="flex items-center gap-1">
+                              <button
+                                onClick={() => handleCopyLink(product.affiliateUrl, product.asin)}
+                                className="px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white flex items-center gap-1 font-semibold text-[10px] transition-all cursor-pointer"
+                                title="Copy authentic affiliate link"
+                              >
+                                {copiedLinkAsin === product.asin ? (
+                                  <>
+                                    <Check size={11} className="text-emerald-400" />
+                                    <span className="text-emerald-400">Copied</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy size={11} />
+                                    <span>Copy Link</span>
+                                  </>
+                                )}
+                              </button>
+                              <a
+                                href={product.affiliateUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="p-1 text-zinc-400 hover:text-white rounded hover:bg-zinc-800"
+                                title="Open on Amazon"
+                              >
+                                <ExternalLink size={13} />
+                              </a>
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Actions Buttons */}
+                        <div className="pt-3 border-t border-zinc-800/70 grid grid-cols-2 gap-2 mt-auto">
+                          <button
+                            onClick={() => {
+                              fetch('/api/amazon/record-use', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                  items: [{ asin: product.asin, title: product.title }],
+                                  action: 'added_single'
+                                })
+                              }).catch(() => {});
+                              onSelectForSingle(product);
+                              onClose();
+                            }}
+                            className="px-3 py-2 bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 text-zinc-950 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 shadow-md shadow-amber-500/20 transition-all cursor-pointer"
+                            title="Import into Single Studio to generate full review or shorts video"
+                          >
+                            <MonitorPlay size={14} />
+                            <span>Use in Studio</span>
+                          </button>
+
+                          {/* Smart Group Destination Split / Dropdown Button */}
+                          <div className="relative group-target-dropdown-container">
+                            <div className={`flex items-stretch rounded-xl overflow-hidden border transition-all shadow-sm ${
+                              queuedGroupsMap[product.asin]?.has('all')
+                                ? 'border-emerald-500/50 shadow-emerald-500/10'
+                                : queuedGroupsMap[product.asin] && queuedGroupsMap[product.asin].size > 0
+                                  ? 'border-emerald-500/40'
+                                  : 'border-zinc-700 hover:border-zinc-600'
+                            }`}>
+                              <button
+                                onClick={() => {
+                                  // If already queued in all, open menu to inspect/add to other
+                                  if (queuedGroupsMap[product.asin]?.has('all')) {
+                                    setOpenGroupDropdownAsin(openGroupDropdownAsin === product.asin ? null : product.asin);
+                                  } else if (queuedGroupsMap[product.asin] && queuedGroupsMap[product.asin].size > 0) {
+                                    setOpenGroupDropdownAsin(openGroupDropdownAsin === product.asin ? null : product.asin);
+                                  } else {
+                                    // 1-click quick add to ALL groups (the primary 9-channel workflow)
+                                    handleAddToSpecificGroup(product, 'all', 'ALL Groups');
+                                  }
+                                }}
+                                className={`flex-1 px-2.5 py-2 font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                                  queuedGroupsMap[product.asin]?.has('all')
+                                    ? 'bg-emerald-950/70 text-emerald-300 hover:bg-emerald-900/60'
+                                    : queuedGroupsMap[product.asin] && queuedGroupsMap[product.asin].size > 0
+                                      ? 'bg-emerald-950/60 text-emerald-300 hover:bg-emerald-900/50'
+                                      : 'bg-zinc-800 hover:bg-zinc-700 text-white'
+                                }`}
+                                title="Click to queue into All Groups, or click arrow to choose a specific group"
+                              >
+                                {queuedGroupsMap[product.asin]?.has('all') ? (
+                                  <>
+                                    <Check size={13} className="text-emerald-400" />
+                                    <span className="truncate">All Groups</span>
+                                  </>
+                                ) : queuedGroupsMap[product.asin] && queuedGroupsMap[product.asin].size > 0 ? (
+                                  <>
+                                    <CheckCheck size={13} className="text-emerald-400" />
+                                    <span className="truncate">
+                                      {queuedGroupsMap[product.asin].size} Group{queuedGroupsMap[product.asin].size > 1 ? 's' : ''}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Layers size={13} />
+                                    <span className="truncate">Queue in Batch</span>
+                                  </>
+                                )}
+                              </button>
+
+                              {/* Dropdown Chevron Button */}
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setOpenGroupDropdownAsin(openGroupDropdownAsin === product.asin ? null : product.asin);
+                                }}
+                                className={`px-2 flex items-center justify-center border-l transition-colors cursor-pointer ${
+                                  queuedGroupsMap[product.asin] && queuedGroupsMap[product.asin].size > 0
+                                    ? 'bg-emerald-900/80 border-emerald-500/30 text-emerald-200 hover:bg-emerald-800'
+                                    : 'bg-zinc-750 hover:bg-zinc-700 border-zinc-700 text-zinc-300 hover:text-white'
+                                }`}
+                                title="Choose specific destination group for this product"
+                              >
+                                <ChevronDown size={13} className={`transition-transform duration-200 ${openGroupDropdownAsin === product.asin ? 'rotate-180' : ''}`} />
+                              </button>
+                            </div>
+
+                            {/* Dropdown Popover Menu */}
+                            {openGroupDropdownAsin === product.asin && renderGroupTargetMenu(product, false, 'up')}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Load More Products Button */}
+              {hasMore && (
+                <div className="text-center pt-2 pb-4">
+                  <button
+                    onClick={loadMoreProducts}
+                    disabled={loadingMore}
+                    className="px-6 py-2.5 bg-zinc-900 hover:bg-zinc-850 border border-zinc-700 hover:border-amber-500/50 text-white rounded-xl text-xs font-bold transition-all shadow-lg flex items-center gap-2 mx-auto cursor-pointer disabled:opacity-50"
+                  >
+                    {loadingMore ? (
+                      <RefreshCw size={14} className="animate-spin text-amber-400" />
+                    ) : (
+                      <TrendingUp size={14} className="text-amber-400" />
+                    )}
+                    <span>{loadingMore ? 'Loading More Products...' : 'Load More Trending Products'}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="px-5 py-3 border-t border-zinc-800/80 bg-zinc-900/60 flex items-center justify-between text-xs text-zinc-400 shrink-0">
+          <div className="flex items-center gap-2">
+            <ShieldCheck size={15} className="text-emerald-400" />
+            <span>
+              Connected to Amazon Associates: <strong>{statusInfo?.associateTag || 'saurav80600-20'}</strong>.
+              All product links auto-tagged with active tracking credentials.
+            </span>
+          </div>
+
+          <button
+            onClick={onClose}
+            className="px-4 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-white rounded-lg font-semibold transition-all cursor-pointer"
+          >
+            Close
+          </button>
+        </div>
+      </motion.div>
+
+      {/* Credentials Configuration Modal */}
+      <AnimatePresence>
+        {showConfigModal && (
+          <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="w-full max-w-lg bg-zinc-900 border border-zinc-700 rounded-2xl p-6 shadow-2xl space-y-4"
+            >
+              <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
+                <div className="flex items-center gap-2">
+                  <Key size={18} className="text-amber-400" />
+                  <h3 className="font-bold text-white text-base">Amazon Creators API Credentials</h3>
+                </div>
+                <button
+                  onClick={() => setShowConfigModal(false)}
+                  className="p-1.5 text-zinc-400 hover:text-white rounded-lg cursor-pointer"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <p className="text-xs text-zinc-400">
+                These credentials authenticate with Amazon OAuth 2.0 (LWA) and the Amazon Creators API to search products and generate authentic commission links.
+              </p>
+
+              <div className="space-y-3 text-xs">
+                <div>
+                  <label className="text-zinc-300 font-semibold block mb-1">Application Name</label>
+                  <input
+                    type="text"
+                    value={editCreds.appName}
+                    onChange={(e) => setEditCreds({ ...editCreds, appName: e.target.value })}
+                    className="w-full px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-white outline-none"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-zinc-300 font-semibold block mb-1">Store / Affiliate Tag</label>
+                    <input
+                      type="text"
+                      value={editCreds.associateTag}
+                      onChange={(e) => setEditCreds({ ...editCreds, associateTag: e.target.value })}
+                      className="w-full px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-white outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-zinc-300 font-semibold block mb-1">API Version</label>
+                    <input
+                      type="text"
+                      value={editCreds.version}
+                      onChange={(e) => setEditCreds({ ...editCreds, version: e.target.value })}
+                      className="w-full px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-white outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-zinc-300 font-semibold block mb-1">Credential ID (Client ID)</label>
+                  <input
+                    type="text"
+                    value={editCreds.clientId}
+                    onChange={(e) => setEditCreds({ ...editCreds, clientId: e.target.value })}
+                    className="w-full px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-white font-mono text-[11px] outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-zinc-300 font-semibold block mb-1">Secret (Client Secret)</label>
+                  <input
+                    type="password"
+                    value={editCreds.clientSecret}
+                    onChange={(e) => setEditCreds({ ...editCreds, clientSecret: e.target.value })}
+                    className="w-full px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-white font-mono text-[11px] outline-none"
+                  />
+                </div>
+              </div>
+
+              {verifyMessage && (
+                <div
+                  className={`p-3 rounded-xl text-xs flex items-center gap-2 ${
+                    verifyMessage.success
+                      ? 'bg-emerald-950/40 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-red-950/40 text-red-300 border border-red-500/30'
+                  }`}
+                >
+                  {verifyMessage.success ? <Check size={16} /> : <AlertCircle size={16} />}
+                  <span>{verifyMessage.text}</span>
+                </div>
+              )}
+
+              <div className="pt-3 border-t border-zinc-800 flex items-center justify-end gap-2">
+                <button
+                  onClick={() => setShowConfigModal(false)}
+                  className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-white rounded-xl text-xs font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={handleSaveCredentials}
+                  disabled={verifyingCreds}
+                  className="px-5 py-2 bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold rounded-xl text-xs flex items-center gap-2 disabled:opacity-50 cursor-pointer"
+                >
+                  {verifyingCreds ? <RefreshCw size={14} className="animate-spin" /> : <Check size={14} />}
+                  <span>{verifyingCreds ? 'Verifying...' : 'Save & Verify'}</span>
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Instant Notification Toast */}
+      <AnimatePresence>
+        {modalToast && (
+          <motion.div
+            initial={{ opacity: 0, y: 30, scale: 0.95 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 20, scale: 0.95 }}
+            className="fixed bottom-16 right-8 z-70 px-4 py-3 bg-zinc-900/95 border border-emerald-500/50 text-white rounded-2xl shadow-2xl backdrop-blur-xl flex items-center gap-3"
+            style={{ boxShadow: '0 15px 35px -5px rgba(0, 0, 0, 0.8), 0 0 15px rgba(16, 185, 129, 0.2)' }}
+          >
+            <div className="p-1.5 bg-emerald-500/20 text-emerald-400 rounded-lg">
+              <Check size={16} />
+            </div>
+            <span className="text-xs font-bold text-zinc-100">{modalToast.message}</span>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}

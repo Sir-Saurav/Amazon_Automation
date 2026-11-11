@@ -1,0 +1,210 @@
+export interface YouTubeChannelConfig {
+  id: string;
+  name: string;
+  channelId: string;
+  apiKey: string;
+  dailyLimit: number;
+  uploadsToday: number;
+  remainingToday?: number;
+  lastUploadDate: string;
+  isConnected?: boolean;
+  hasOAuthConfig?: boolean;
+  isQuotaExceeded?: boolean;
+  status?: 'connected' | 'expired' | 'unauthorized' | 'no_credentials';
+  statusMessage?: string;
+}
+
+export interface YouTubeUploadParams {
+  channelIdOrAlias: string;
+  videoBlob: Blob;
+  thumbnailBlob?: Blob;
+  title: string;
+  description: string;
+  amazonUrl?: string;
+  pinnedComment?: string;
+  tags?: string[];
+  privacyStatus?: 'public' | 'unlisted' | 'private';
+  allowDuplicate?: boolean;
+  onProgress?: (progress: number) => void;
+}
+
+export interface YouTubeUploadResult {
+  success: boolean;
+  videoId?: string;
+  videoUrl?: string;
+  error?: string;
+  isQuotaExceeded?: boolean;
+  channelName?: string;
+  gadgetLensSync?: {
+    success: boolean;
+    message: string;
+    data?: any;
+  } | null;
+}
+
+/**
+ * Fetch all configured YouTube channels and their current upload status / quota.
+ */
+export async function fetchYouTubeChannels(forceCheck = false): Promise<YouTubeChannelConfig[]> {
+  try {
+    const url = forceCheck ? '/api/youtube/channels?forceCheck=true' : '/api/youtube/channels';
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    return data.channels || [];
+  } catch (err) {
+    console.warn('Failed to fetch YouTube channels:', err);
+    return [];
+  }
+}
+
+/**
+ * Fetch 1-click Google OAuth URL to authorize a YouTube channel.
+ */
+export async function fetchChannelAuthUrl(channelId: string): Promise<{ authUrl: string }> {
+  const res = await fetch(`/api/youtube/auth-url?channelId=${encodeURIComponent(channelId)}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  if (!data.success || !data.authUrl) throw new Error(data.error || 'Failed to get auth URL');
+  return { authUrl: data.authUrl };
+}
+
+/**
+ * Disconnect a YouTube channel (clear OAuth tokens).
+ */
+export async function disconnectYouTubeChannel(channelId: string): Promise<boolean> {
+  const res = await fetch('/api/youtube/disconnect', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channelId }),
+  });
+  const data = await res.json();
+  return Boolean(data.success);
+}
+
+/**
+ * Manually update channel keys/tokens.
+ */
+export async function saveChannelCredentials(channelId: string, payload: { clientId?: string; clientSecret?: string; refreshToken?: string }): Promise<boolean> {
+  const res = await fetch('/api/youtube/save-token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channelId, ...payload }),
+  });
+  const data = await res.json();
+  return Boolean(data.success);
+}
+
+/**
+ * Upload a generated video blob directly to YouTube.
+ */
+export async function uploadVideoToYouTube(params: YouTubeUploadParams, retriesLeft = 0): Promise<YouTubeUploadResult> {
+  const { channelIdOrAlias, videoBlob, thumbnailBlob, title, description, amazonUrl, pinnedComment, tags = [], privacyStatus = 'public', allowDuplicate, onProgress } = params;
+
+  const doUpload = (): Promise<YouTubeUploadResult> => {
+    return new Promise((resolve) => {
+      const xhr = new XMLHttpRequest();
+      const formData = new FormData();
+
+      const isWebm = (videoBlob.type && videoBlob.type.includes('webm')) || false;
+      const mime = isWebm ? 'video/webm' : 'video/mp4';
+      const ext = isWebm ? 'webm' : 'mp4';
+      // Guarantee explicit video MIME type so FormData multipart boundary never defaults to text/plain
+      const cleanVideoBlob = (videoBlob.type && videoBlob.type.startsWith('video/'))
+        ? videoBlob
+        : new Blob([videoBlob], { type: mime });
+
+      formData.append('video', cleanVideoBlob, `video.${ext}`);
+      if (thumbnailBlob) {
+        formData.append('thumbnail', thumbnailBlob, 'thumbnail.jpg');
+      }
+      formData.append('channelId', channelIdOrAlias);
+      formData.append('title', title);
+      formData.append('description', description);
+      if (amazonUrl) {
+        formData.append('amazonUrl', amazonUrl);
+      }
+      if (pinnedComment) {
+        formData.append('pinnedComment', pinnedComment);
+      }
+      if (allowDuplicate !== undefined) {
+        formData.append('allowDuplicate', allowDuplicate ? 'true' : 'false');
+      }
+      formData.append('tags', JSON.stringify(tags));
+      formData.append('privacyStatus', privacyStatus);
+
+      // Set generous 30-minute timeout for large video uploads
+      xhr.timeout = 30 * 60 * 1000;
+
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable && onProgress) {
+          const percent = Math.round((event.loaded / event.total) * 100);
+          onProgress(percent);
+        }
+      };
+
+      xhr.onload = () => {
+        try {
+          const json = JSON.parse(xhr.responseText);
+          const isQuota = Boolean(json.isQuotaExceeded || json.error?.includes('uploadLimitExceeded') || json.error?.includes('daily upload limit') || json.error?.includes('exceeded the number of videos'));
+          if (xhr.status >= 200 && xhr.status < 300 && json.success) {
+            resolve({
+              success: true,
+              videoId: json.videoId,
+              videoUrl: json.videoUrl || `https://youtu.be/${json.videoId}`,
+              channelName: json.channelName,
+              gadgetLensSync: json.gadgetLensSync,
+            });
+          } else {
+            resolve({
+              success: false,
+              error: json.error || `Upload failed with status ${xhr.status}`,
+              isQuotaExceeded: isQuota,
+              channelName: json.channelName,
+            });
+          }
+        } catch (err: any) {
+          resolve({
+            success: false,
+            error: `Failed to parse response: ${xhr.responseText.substring(0, 100)}`,
+          });
+        }
+      };
+
+      xhr.onerror = () => {
+        resolve({
+          success: false,
+          error: 'Network error during video upload to YouTube',
+        });
+      };
+
+      xhr.ontimeout = () => {
+        resolve({
+          success: false,
+          error: 'Upload request timed out after 30 minutes',
+        });
+      };
+
+      xhr.onabort = () => {
+        resolve({
+          success: false,
+          error: 'Upload request was aborted',
+        });
+      };
+
+      xhr.open('POST', '/api/youtube/upload');
+      xhr.send(formData);
+    });
+  };
+
+  const res = await doUpload();
+
+  // If initial attempt failed with a network or request aborted error, auto-retry once after 2 seconds (skip if daily quota exceeded)
+  if (!res.success && retriesLeft > 0 && !res.isQuotaExceeded && (res.error?.includes('Network error') || res.error?.includes('aborted') || res.error?.includes('500'))) {
+    console.warn(`[YouTube API Upload] Initial attempt failed (${res.error}), retrying upload in 2s...`);
+    await new Promise((r) => setTimeout(r, 2000));
+    return uploadVideoToYouTube(params, retriesLeft - 1);
+  }
+
+  return res;
+}

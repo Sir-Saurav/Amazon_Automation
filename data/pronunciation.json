@@ -1,0 +1,6 @@
+{
+  "_comment": "Respellings for Edge TTS. Keys match whole words: case-sensitive for all-caps/mixed-case keys, case-insensitive for lowercase keys. Values must NOT contain hyphens (prep turns hyphens into gaps). Only add entries Edge provably mispronounces — confirm with scripts/pronunciation_audition.ts.",
+  "NIMO": "Nee mo",
+  "Huawei": "Hwa way",
+  "Xiaomi": "Shau mee"
+}

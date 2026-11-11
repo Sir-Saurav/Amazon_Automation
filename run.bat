@@ -35,17 +35,20 @@ echo          Node.js found - OK
 :: ── Check Python and Edge TTS ──
 echo   [2/3] Checking Python and Edge TTS...
 where python >nul 2>&1
-if %ERRORLEVEL% equ 0 (
-  python -c "import edge_tts" >nul 2>&1
-  if %ERRORLEVEL% neq 0 (
-    echo          Installing Python edge-tts package...
-    python -m pip install -r requirements.txt
-  ) else (
-    echo          Python and Edge TTS ready - OK
-  )
-) else (
+if %ERRORLEVEL% neq 0 (
   echo          WARNING: Python not found on PATH.
+  goto :after_python_check
 )
+
+python -c "import edge_tts; import sys; sys.exit(0 if int(edge_tts.__version__.split('.')[0]) >= 7 else 1)" >nul 2>&1
+if %ERRORLEVEL% neq 0 (
+  echo          Updating or installing Python edge-tts package...
+  python -m pip install --upgrade -r requirements.txt
+) else (
+  echo          Python and Edge TTS ready - OK
+)
+
+:after_python_check
 
 :: ── Check Node dependencies ──
 echo   [3/3] Checking dependencies...
@@ -54,6 +57,11 @@ if not exist "node_modules" (
   call npm install
 )
 echo          Dependencies ready.
+
+:: ── Check Port Availability ──
+echo   Checking port %PORT%...
+call npx kill-port %PORT% >nul 2>&1
+echo          Port %PORT% ready.
 
 :: ── Launch Server ──
 echo.
@@ -66,10 +74,21 @@ echo     Close this window to stop the server.
 echo   =============================================
 echo.
 
+:start_server
 title Amazon Machine - %APP_URL%
 set NODE_OPTIONS=--max-old-space-size=8192
 call npx tsx server.ts
 
 echo.
-echo   Server has stopped.
-pause
+echo   =============================================
+echo     Amazon Machine server has stopped.
+echo   =============================================
+echo.
+echo   [R] Restart Server
+echo   [Q] Quit / Close
+echo.
+set /p RESTART_CHOICE="Enter selection (Press Enter or R to Restart, Q to Quit): "
+if /i "%RESTART_CHOICE%"=="Q" exit /b 0
+call npx kill-port %PORT% >nul 2>&1
+goto :start_server
+

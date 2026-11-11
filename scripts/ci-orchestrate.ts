@@ -7,11 +7,12 @@ import 'dotenv/config';
 import fs from 'fs';
 import path from 'path';
 import { spawn, type ChildProcess } from 'child_process';
+import ffmpegPath from 'ffmpeg-static';
 import { chromium } from 'playwright';
 import { cleanAmazonImageUrl } from '../src/utils/imageUtils';
 import { generateContentDNA } from '../src/utils/contentDNA';
 import {
-  generateScriptByAngle,
+  generateScriptByAngleV2,
   generateMetadata,
   extractFeatures,
   generateChapters,
@@ -106,11 +107,11 @@ async function apiScrape(url: string) {
   };
 }
 
-async function apiTts(text: string, voice: string): Promise<Buffer> {
+async function apiTts(text: string, voice?: string): Promise<Buffer> {
   const res = await fetch(`${API_BASE}/api/tts`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, voice }),
+    body: JSON.stringify({ text, voice: voice || 'en-US-AndrewMultilingualNeural' }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -215,11 +216,28 @@ async function prepareJob(product: ProductInput, index: number): Promise<string>
 
   let script = '';
   let audioBuffer: Buffer | null = null;
+  let scriptGate: import('../src/utils/scriptEngine/types').GateReport | undefined;
   for (let attempt = 1; attempt <= 3; attempt++) {
-    script = await generateScriptByAngle(AI_PROVIDER, productTitle, CONTENT_TYPE, dna.scriptAngle, attempt);
+    const gateResult = await generateScriptByAngleV2(AI_PROVIDER, productTitle, CONTENT_TYPE, dna.scriptAngle, attempt);
+    script = gateResult.script;
+    scriptGate = gateResult.gateReport;
+    // Fail closed (Phase 1.5): needs_review scripts are never rendered or uploaded.
+    if (gateResult.status === 'needs_review') {
+      console.error(`[${index + 1}] ❌ Script failed fact checks — SKIPPING render/upload for "${productTitle}"`);
+      for (const issue of (scriptGate?.blockingIssues || []).slice(0, 8)) {
+        console.error(`[${index + 1}]    [${issue.gate}] ${issue.detail}`);
+      }
+      const failedDir = path.join(WORKSPACE, '_needs_review');
+      fs.mkdirSync(failedDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(failedDir, `${(productTitle || 'product').replace(/[^a-z0-9]+/gi, '_').slice(0, 60)}.txt`),
+        `# NEEDS REVIEW — ${productTitle}\n\nREASON: ${JSON.stringify(scriptGate?.blockingIssues || [], null, 2)}\n\n--- SCRIPT ---\n${script}`
+      );
+      return null;
+    }
     audioBuffer = await apiTts(script, dna.voice.voice);
-    if (CONTENT_TYPE !== 'long' || audioBuffer.length / 24_000 >= 360) break;
-    console.warn(`[${index + 1}] Script too short (attempt ${attempt}), retrying…`);
+    if (CONTENT_TYPE !== 'long' || audioBuffer.length / 24_000 >= 300) break;
+    console.warn(`[${index + 1}] Long script too short (attempt ${attempt}), retrying with expansion…`);
   }
   if (!audioBuffer) throw new Error('TTS produced no audio');
 
@@ -237,6 +255,7 @@ async function prepareJob(product: ProductInput, index: number): Promise<string>
     outroDuration: 0,
     audioDuration,
     contentType: CONTENT_TYPE,
+    scriptText: script,
   });
 
   let fullText = meta.fullText;
@@ -419,7 +438,7 @@ async function renderJob(jobId: string, productIndex: number): Promise<void> {
       ];
 
       console.log(`  Executing simple FFmpeg encode (No filters)...`);
-      const ffmpeg = spawn('ffmpeg', ffmpegArgs, { shell: false });
+      const ffmpeg = spawn(ffmpegPath || 'ffmpeg', ffmpegArgs, { shell: false });
 
       let errOutput = '';
       ffmpeg.stderr.on('data', (d) => errOutput += d.toString());
@@ -506,6 +525,11 @@ async function main() {
             throw new Error(`Prep timed out after ${ITEM_PREP_TIMEOUT_MS}ms`);
           }),
         ]);
+
+        if (!jobId) {
+          console.error(`⏭️ Skipped Product ${i + 1} (script failed fact checks); continuing.`);
+          continue;
+        }
 
         console.log(`\nRendering ${jobId}…`);
         await renderJob(jobId, i);

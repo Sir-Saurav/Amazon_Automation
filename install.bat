@@ -10,7 +10,7 @@ call npm install
 echo Step 2/3: Installing Python Edge TTS neural voice dependencies...
 where python >nul 2>&1
 if %ERRORLEVEL% equ 0 (
-  python -m pip install -r requirements.txt
+  python -m pip install --upgrade -r requirements.txt
 ) else (
   echo WARNING: Python not found on PATH. Please ensure Python is installed.
 )

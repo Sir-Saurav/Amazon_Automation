@@ -14,6 +14,7 @@ const CLOUDFLARE = [
 ];
 
 const OPTIONAL = [
+  { name: 'NVIDIA_API_KEY', env: 'NVIDIA_API_KEY', aliases: ['NVIDIA_NIM_API_KEY'] },
   { name: 'DEEPSEEK_API_KEY', env: 'DEEPSEEK_API_KEY' },
   { name: 'SAMBANOVA_API_KEY', env: 'SAMBANOVA_API_KEY' },
   { name: 'SCRAPINGBEE_API_KEY', env: 'SCRAPINGBEE_API_KEY' },

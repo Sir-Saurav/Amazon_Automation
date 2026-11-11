@@ -65,12 +65,12 @@ export interface VoicePersona {
 // DNA picker rotates through all 6 so every product sounds distinct.
 // Server-side circuit breaker falls through to next voice automatically on failure.
 export const VOICE_PERSONAS: VoicePersona[] = [
-  { voice: 'en-GB-RyanNeural',               name: 'Ryan'      },  // Priority 1 \u2014 Rich, natural British male
-  { voice: 'en-US-LiamNeural',               name: 'Liam'      },  // Priority 2 \u2014 Warm, conversational US male
-  { voice: 'en-US-AndrewMultilingualNeural', name: 'Andrew M.' },  // Priority 3 \u2014 Expressive multilingual US male
-  { voice: 'en-US-SteffanNeural',            name: 'Steffan'   },  // Priority 4 \u2014 Upbeat, clear US male
-  { voice: 'en-US-AndrewNeural',             name: 'Andrew'    },  // Priority 5 \u2014 Authoritative US male
-  { voice: 'en-US-BrianMultilingualNeural',  name: 'Brian M.'  },  // Priority 6 \u2014 Smooth multilingual US male
+  { voice: 'en-US-AndrewMultilingualNeural', name: 'Andrew Multilingual' },  // Priority 1 — Warm, authentic & natural US male
+  { voice: 'en-US-AndrewNeural',             name: 'Andrew' },               // Priority 2 — Warm & conversational
+  { voice: 'en-US-BrianMultilingualNeural',  name: 'Brian Multilingual' },   // Priority 3 — Smooth & casual tech authority
+  { voice: 'en-US-AvaMultilingualNeural',    name: 'Ava Multilingual' },     // Priority 4 — Expressive & friendly US female
+  { voice: 'en-US-EmmaMultilingualNeural',   name: 'Emma Multilingual' },    // Priority 5 — Cheerful & clear US female
+  { voice: 'en-GB-RyanNeural',               name: 'Ryan' },                 // Priority 6 — Rich & engaging British male
 ];
 
 // ─── Thumbnail Layouts ────────────────────────────────────────────────────────
@@ -187,11 +187,11 @@ export interface CTAVariant {
 }
 
 export const CTA_VARIANTS: CTAVariant[] = [
-  { main: 'GET THE LINK',        sub: 'Check description below' },
-  { main: 'GRAB YOURS NOW',       sub: 'Link in description' },
-  { main: 'BUY IT HERE',          sub: 'Tap description for deal' },
-  { main: 'BEST PRICE BELOW',     sub: 'See description for link' },
-  { main: 'AFFILIATE LINK ↓',     sub: 'Description has the deal' },
+  { main: 'DIRECT BUY LINK',     sub: 'Scan QR or check description' },
+  { main: 'OFFICIAL STORE LINK', sub: 'Verified direct purchasing' },
+  { main: 'BUY ON AMAZON',       sub: 'Scan code for direct deal' },
+  { main: 'VERIFIED PRODUCT',    sub: 'Direct store link below' },
+  { main: 'DIRECT BUYING LINK',  sub: 'Official product page' },
 ];
 
 // ─── Core DNA Object ──────────────────────────────────────────────────────────

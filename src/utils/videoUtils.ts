@@ -1,7 +1,9 @@
-import { generateQRCode } from './qrUtils';
+﻿import { generateQRCode } from './qrUtils';
 import { VIDEO_THEMES, OVERLAY_LAYOUTS, type VideoTheme, type OverlayLayout, type CTAVariant } from './contentDNA';
 import { Muxer as WebMMuxer, ArrayBufferTarget as WebMTarget, FileSystemWritableFileStreamTarget as WebMFileTarget } from 'webm-muxer';
 import { Muxer as MP4Muxer, ArrayBufferTarget as MP4Target, FileSystemWritableFileStreamTarget as MP4FileTarget } from 'mp4-muxer';
+import { FrameSequence, prepareFrameSequence, resolveMediaBlob, decodeAudioAtRate, yieldToEventLoop, finalizeRecordedVideo, type MediaInput } from './frameSequence';
+export type { MediaInput } from './frameSequence';
 
 // --- SHARED RENDERING UTILITIES ---
 let noiseCanvases: HTMLCanvasElement[] = [];
@@ -34,10 +36,16 @@ const getNoiseCanvases = (width: number, height: number) => {
   return noiseCanvases;
 };
 
+// Film grain is DISABLED. Measured on this machine: per-frame random noise cut H.264 encode speed
+// from 56 fps to 22 fps (it was ~75% of total render time) and wasted bitrate that YouTube's
+// re-encode turns into blotches over product shots. Flip to true only for a deliberate film look.
+const FILM_GRAIN_ENABLED = false;
+
 const drawFilmGrain = (ctx: CanvasRenderingContext2D, canvas: HTMLCanvasElement, elapsed: number) => {
+  if (!FILM_GRAIN_ENABLED) return;
   const noise = getNoiseCanvases(canvas.width, canvas.height);
   if (!noise || noise.length === 0) return;
-  const idx = Math.floor(elapsed * 24) % noise.length;
+  const idx = Math.floor(elapsed * 15 + 1e-6) % noise.length;
   ctx.save();
   ctx.globalCompositeOperation = 'overlay';
   ctx.drawImage(noise[idx], 0, 0);
@@ -56,33 +64,60 @@ export interface KenBurnsRect {
 }
 
 /**
- * High-End, Rock-Solid Ken Burns Motion Engine
- * Generates silky-smooth, subtle camera motion without jerky orbital wobble or jarring cuts.
- * - Normalized progress across the slide duration with smooth easing.
- * - Subtle, controlled zoom (max 3.5%) to maintain maximum product sharpness.
- * - Deterministic, linear motion trajectories per slide index.
+ * Amazon lists the same product video several times (…mp4.480.mp4 / .720.mp4 / .1080.mp4),
+ * and the higher-resolution links frequently 404. Group the URLs per distinct video
+ * (first-seen order) with candidates sorted highest resolution first; the renderer
+ * tries each candidate until one actually loads.
  */
+export const groupBrollCandidates = (urls: string[], max: number): string[][] => {
+  const groups = new Map<string, { url: string; res: number }[]>();
+  for (const u of urls) {
+    if (!u) continue;
+    const decoded = (() => { try { return decodeURIComponent(u); } catch { return u; } })();
+    const m = decoded.match(/\.(\d{3,4})\.mp4(?:$|[?&#])/i);
+    const res = m ? parseInt(m[1], 10) : 0;
+    const key = m ? decoded.slice(0, m.index) : decoded;
+    const list = groups.get(key) || [];
+    if (!list.some(x => x.url === u)) list.push({ url: u, res });
+    groups.set(key, list);
+  }
+  return [...groups.values()].slice(0, max).map(list => list.sort((a, b) => b.res - a.res).map(x => x.url));
+};
+
+/** Maximum zoom the motion engine applies (images are pre-scaled to this size). */
+export const KEN_BURNS_MAX_ZOOM = 1.06;
+
 /**
- * Rock-Solid, Stable Studio Framing Engine
- * Renders crisp, perfectly-proportioned product images without annoying zoom, drift, or distortion.
+ * Gentle, continuous "slow camera" motion for product shots.
+ * - Alternates slow push-in / pull-out with a small deterministic pan per slide.
+ * - Eased (zero velocity at slide start/end) so cross-dissolves never show a jump.
+ * - Max 6% zoom and <=1.5% pan keeps the product sharp and fully in frame.
  */
 export const getKenBurnsTransform = (
-  _imgIndex: number,
-  _timeIntoSlide: number,
-  _timePerImage: number,
+  imgIndex: number,
+  timeIntoSlide: number,
+  timePerImage: number,
   canvasWidth: number,
   canvasHeight: number,
   imgWidth: number,
   imgHeight: number
 ): KenBurnsRect => {
-  // Perfectly centered, rock-solid, clean studio framing (0% artificial zoom, 0% drift)
   const baseScale = Math.min((canvasWidth * 0.86) / imgWidth, (canvasHeight * 0.86) / imgHeight);
-  const w = imgWidth * baseScale;
-  const h = imgHeight * baseScale;
-  const x = (canvasWidth - w) / 2;
-  const y = (canvasHeight - h) / 2;
+  const p = easeInOutSine(timePerImage > 0 ? timeIntoSlide / timePerImage : 0);
+  const zoomIn = imgIndex % 2 === 0;
+  const z0 = zoomIn ? 1.0 : KEN_BURNS_MAX_ZOOM;
+  const z1 = zoomIn ? KEN_BURNS_MAX_ZOOM : 1.0;
+  const zoom = z0 + (z1 - z0) * p;
 
-  return { x, y, w, h };
+  // Deterministic pan direction per slide (one of four diagonals)
+  const dirs = [[1, 0.5], [-1, -0.5], [-0.6, 0.8], [0.6, -0.8]];
+  const [dx, dy] = dirs[((imgIndex % 4) + 4) % 4];
+  const panX = dx * canvasWidth * 0.015 * (p - 0.5);
+  const panY = dy * canvasHeight * 0.012 * (p - 0.5);
+
+  const w = imgWidth * baseScale * zoom;
+  const h = imgHeight * baseScale * zoom;
+  return { x: (canvasWidth - w) / 2 + panX, y: (canvasHeight - h) / 2 + panY, w, h };
 };
 
 /**
@@ -231,10 +266,10 @@ const drawAutoIntro = (
   let glitchOffset = 0;
   if (elapsed < 0.4) {
     glitchOffset = Math.sin(elapsed * 40) * 15 * (1 - elapsed / 0.4);
-    if (Math.random() > 0.85) {
+    if (((Math.floor(elapsed * 30) * 9301 + 49297) % 233280) / 233280 > 0.85) {
       ctx.save();
       ctx.fillStyle = 'rgba(99, 102, 241, 0.2)'; // Indigo Glitch Slice
-      ctx.fillRect(0, Math.random() * canvas.height, canvas.width, 20);
+      ctx.fillRect(0, (((Math.floor(elapsed * 30) * 7919) % 1000) / 1000) * canvas.height, canvas.width, 20);
       ctx.restore();
     }
   }
@@ -259,7 +294,7 @@ const drawAutoIntro = (
     const py = (Math.cos(elapsed * 0.15 + seed * 2) * 0.5 + 0.5) * canvas.height;
     ctx.fillStyle = 'rgba(129, 140, 248, 0.1)';
     ctx.beginPath();
-    ctx.arc(px, py, Math.random() * 4 + 1, 0, Math.PI * 2);
+    ctx.arc(px, py, ((i * 37) % 4) + 1, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.restore();
@@ -352,6 +387,444 @@ const drawAutoIntro = (
   drawFilmGrain(ctx, canvas, elapsed);
 };
 
+// ── Trust QR card (shared by the main video overlay and Shorts) ─────────────
+// Trust comes from transparency, not fake badges: it shows exactly where the code leads
+// (the real short-link domain) and labels it as an affiliate link. It never claims
+// "verified", "Prime" or "official deal", which Amazon's rules forbid and viewers distrust.
+
+/** Human-readable destination for the QR card, e.g. "amzn.to/3xYzAb" or "amazon.com/dp/B0CWL14K13". */
+export const formatLinkLabel = (url: string): string => {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.replace(/^www\./, '');
+    if (/^(amzn\.to|a\.co|amzn\.eu|amzn\.asia|geni\.us)$/i.test(host)) return `${host}${u.pathname.replace(/\/$/, '')}`.slice(0, 32);
+    const asin = u.pathname.match(/\/(?:dp|gp\/product)\/([A-Z0-9]{10})/i);
+    if (asin) return `${host}/dp/${asin[1].toUpperCase()}`;
+    return host;
+  } catch {
+    return '';
+  }
+};
+
+const rr = (ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) => {
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, r);
+};
+
+// ── Shared overlay design system ─────────────────────────────────────────────
+// One look for every on-video card: deep frosted glass, white type, ONE refined accent per
+// video. Theme accents are snapped to a curated palette of soft, standard UI tones so the
+// overlays never clash with each other or look neon.
+const OVERLAY_FONT = 'Inter, "Segoe UI", system-ui, sans-serif';
+const REFINED_ACCENTS = [
+  { hue: 0, color: '#FB7185' },    // rose
+  { hue: 38, color: '#FBBF24' },   // amber
+  { hue: 150, color: '#34D399' },  // emerald
+  { hue: 175, color: '#2DD4BF' },  // teal
+  { hue: 199, color: '#38BDF8' },  // sky
+  { hue: 234, color: '#818CF8' },  // indigo
+  { hue: 262, color: '#A78BFA' },  // violet
+  { hue: 330, color: '#F472B6' },  // pink
+];
+
+export function refinedAccent(hex: string): string {
+  const m = /^#?([0-9a-f]{6})$/i.exec((hex || '').trim());
+  if (!m) return '#38BDF8';
+  const n = parseInt(m[1], 16);
+  const r = ((n >> 16) & 255) / 255, g = ((n >> 8) & 255) / 255, b = (n & 255) / 255;
+  const max = Math.max(r, g, b), min = Math.min(r, g, b), d = max - min;
+  if (d < 0.08) return '#38BDF8'; // greys/whites: default sky
+  let h = max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  h = (h * 60 + 360) % 360;
+  let best = REFINED_ACCENTS[0], bestD = 999;
+  for (const a of REFINED_ACCENTS) {
+    const dist = Math.min(Math.abs(a.hue - h), 360 - Math.abs(a.hue - h));
+    if (dist < bestD) { bestD = dist; best = a; }
+  }
+  return best.color;
+}
+
+const withAlpha = (hex: string, a: number): string => {
+  const n = parseInt(hex.replace('#', ''), 16);
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
+};
+
+/** Frosted dark glass panel with a soft drop shadow and hairline border. */
+function drawGlassPanel(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number, s: number, opts: { accent?: string; active?: boolean; topLine?: boolean } = {}) {
+  ctx.save();
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
+  ctx.shadowBlur = 36 * s;
+  ctx.shadowOffsetY = 12 * s;
+  const g = ctx.createLinearGradient(x, y, x, y + h);
+  g.addColorStop(0, opts.active ? 'rgba(30, 41, 59, 0.94)' : 'rgba(17, 24, 39, 0.88)');
+  g.addColorStop(1, opts.active ? 'rgba(15, 23, 42, 0.96)' : 'rgba(9, 13, 24, 0.90)');
+  ctx.fillStyle = g;
+  rr(ctx, x, y, w, h, r);
+  ctx.fill();
+  ctx.shadowColor = 'transparent';
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+  // inner top sheen
+  const sheen = ctx.createLinearGradient(x, y, x, y + h * 0.5);
+  sheen.addColorStop(0, 'rgba(255, 255, 255, 0.07)');
+  sheen.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  ctx.fillStyle = sheen;
+  ctx.fill();
+  ctx.lineWidth = 1.5 * s;
+  ctx.strokeStyle = opts.active && opts.accent ? withAlpha(opts.accent, 0.55) : 'rgba(255, 255, 255, 0.12)';
+  ctx.stroke();
+  if (opts.topLine && opts.accent) {
+    ctx.save();
+    rr(ctx, x, y, w, h, r);
+    ctx.clip();
+    const line = ctx.createLinearGradient(x, 0, x + w, 0);
+    line.addColorStop(0, withAlpha(opts.accent, 0));
+    line.addColorStop(0.5, withAlpha(opts.accent, 0.95));
+    line.addColorStop(1, withAlpha(opts.accent, 0));
+    ctx.fillStyle = line;
+    ctx.fillRect(x, y, w, 3 * s);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+const drawLock = (ctx: CanvasRenderingContext2D, cx: number, cy: number, size: number, color: string) => {
+  ctx.save();
+  ctx.fillStyle = color;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = size * 0.16;
+  const bodyW = size * 0.78, bodyH = size * 0.56;
+  rr(ctx, cx - bodyW / 2, cy - bodyH * 0.15, bodyW, bodyH, size * 0.12);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(cx, cy - bodyH * 0.15, size * 0.26, Math.PI, 0);
+  ctx.stroke();
+  ctx.restore();
+};
+
+// ── Minimal line icons for feature cards ────────────────────────────────────
+type FeatureIcon = 'display' | 'chip' | 'memory' | 'battery' | 'bolt' | 'wireless' | 'audio' | 'camera' | 'shield' | 'ports' | 'weight' | 'check';
+
+export function pickFeatureIcon(text: string): FeatureIcon {
+  const t = text.toLowerCase();
+  if (/battery|mah|\bhours?\b|\bhrs?\b|all[- ]day/.test(t)) return 'battery';
+  if (/display|screen|monitor|oled|ips|\bhz\b|\d+\s*hz|inch|resolution|4k|fhd|qhd|uhd|1080p|nits|bezel/.test(t)) return 'display';
+  if (/processor|cpu|\bcores?\b|ryzen|intel|\bi[3579]\b|snapdragon|\bchip|gpu|rtx|geforce|radeon|graphics/.test(t)) return 'chip';
+  if (/\bram\b|ssd|nvme|storage|memory|\b\d+\s*(gb|tb)\b/.test(t)) return 'memory';
+  if (/charg|\b\d+\s*w\b|watt|power delivery|\bpd\b|fast[- ]charg/.test(t)) return 'bolt';
+  if (/wi-?fi|bluetooth|wireless|\b5g\b|\blte\b|cellular/.test(t)) return 'wireless';
+  if (/speaker|audio|sound|bass|\bmic|noise|dolby|headphone|earbud/.test(t)) return 'audio';
+  if (/camera|webcam|lens|\bmp\b|megapixel|night vision|video record/.test(t)) return 'camera';
+  if (/warranty|protect|secur|waterproof|water[- ]resist|\bip\d\d|durab|rugged|lock/.test(t)) return 'shield';
+  if (/\bports?\b|hdmi|thunderbolt|\bdock|usb|ethernet|displayport|\bsd\b/.test(t)) return 'ports';
+  if (/lightweight|\bweighs?\b|\blbs?\b|\bkg\b|thin|slim|portable|compact/.test(t)) return 'weight';
+  return 'check';
+}
+
+function drawFeatureIcon(ctx: CanvasRenderingContext2D, icon: FeatureIcon, cx: number, cy: number, size: number, color: string) {
+  const u = size / 24;
+  ctx.save();
+  ctx.translate(cx - 12 * u, cy - 12 * u);
+  ctx.scale(u, u);
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 2;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  switch (icon) {
+    case 'display':
+      ctx.roundRect(2.5, 4, 19, 12.5, 2); ctx.moveTo(8.5, 20.5); ctx.lineTo(15.5, 20.5); ctx.moveTo(12, 16.5); ctx.lineTo(12, 20.5);
+      break;
+    case 'chip':
+      ctx.roundRect(6, 6, 12, 12, 2); ctx.rect(9.5, 9.5, 5, 5);
+      for (const p of [9, 12, 15]) { ctx.moveTo(p, 2.5); ctx.lineTo(p, 6); ctx.moveTo(p, 18); ctx.lineTo(p, 21.5); ctx.moveTo(2.5, p); ctx.lineTo(6, p); ctx.moveTo(18, p); ctx.lineTo(21.5, p); }
+      break;
+    case 'memory':
+      ctx.roundRect(3, 7, 18, 10, 1.8); for (const p of [7, 10.5, 14, 17.5]) { ctx.moveTo(p, 10); ctx.lineTo(p, 14); } ctx.moveTo(6, 17); ctx.lineTo(6, 20); ctx.moveTo(18, 17); ctx.lineTo(18, 20);
+      break;
+    case 'battery':
+      ctx.roundRect(2.5, 7, 17, 10, 2.2); ctx.moveTo(21.5, 10.5); ctx.lineTo(21.5, 13.5); ctx.stroke(); ctx.beginPath(); ctx.roundRect(5, 9.5, 9, 5, 1); ctx.fill(); ctx.beginPath();
+      break;
+    case 'bolt':
+      ctx.moveTo(13.5, 2.5); ctx.lineTo(5, 13.5); ctx.lineTo(11.5, 13.5); ctx.lineTo(10.5, 21.5); ctx.lineTo(19, 10.5); ctx.lineTo(12.5, 10.5); ctx.closePath();
+      break;
+    case 'wireless':
+      ctx.arc(12, 18, 1.2, 0, Math.PI * 2); ctx.moveTo(8.2, 14.6); ctx.quadraticCurveTo(12, 11, 15.8, 14.6); ctx.moveTo(5, 11.5); ctx.quadraticCurveTo(12, 5, 19, 11.5); ctx.moveTo(2, 8.4); ctx.quadraticCurveTo(12, 0, 22, 8.4);
+      break;
+    case 'audio':
+      ctx.moveTo(3, 9.5); ctx.lineTo(7, 9.5); ctx.lineTo(12, 5); ctx.lineTo(12, 19); ctx.lineTo(7, 14.5); ctx.lineTo(3, 14.5); ctx.closePath(); ctx.moveTo(15.5, 9); ctx.quadraticCurveTo(17.5, 12, 15.5, 15); ctx.moveTo(18.5, 6.5); ctx.quadraticCurveTo(22.5, 12, 18.5, 17.5);
+      break;
+    case 'camera':
+      ctx.roundRect(2.5, 7, 19, 13, 2.5); ctx.moveTo(8, 7); ctx.lineTo(9.5, 4.5); ctx.lineTo(14.5, 4.5); ctx.lineTo(16, 7); ctx.moveTo(15.6, 13.5); ctx.arc(12, 13.5, 3.6, 0, Math.PI * 2);
+      break;
+    case 'shield':
+      ctx.moveTo(12, 2.5); ctx.lineTo(20, 5.5); ctx.lineTo(20, 11.5); ctx.quadraticCurveTo(20, 18, 12, 21.5); ctx.quadraticCurveTo(4, 18, 4, 11.5); ctx.lineTo(4, 5.5); ctx.closePath(); ctx.moveTo(8.5, 12); ctx.lineTo(11, 14.5); ctx.lineTo(15.5, 9.5);
+      break;
+    case 'ports':
+      ctx.roundRect(3, 8, 18, 8, 3); ctx.moveTo(7, 12); ctx.lineTo(17, 12);
+      break;
+    case 'weight':
+      ctx.moveTo(4.5, 20.5); ctx.lineTo(7, 9); ctx.lineTo(17, 9); ctx.lineTo(19.5, 20.5); ctx.closePath(); ctx.moveTo(14.4, 6); ctx.arc(12, 6, 2.4, 0, Math.PI * 2);
+      break;
+    default:
+      ctx.moveTo(6, 12.5); ctx.lineTo(10.2, 16.5); ctx.lineTo(18, 7.5);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+/** Wrap text into at most `maxLines` lines, shrinking the font down to `minSize` before truncating. */
+function fitTextLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number, weight: number, size: number, minSize: number, maxLines: number): { lines: string[]; size: number } {
+  for (let fs = size; fs >= minSize; fs -= 1) {
+    ctx.font = `${weight} ${fs}px ${OVERLAY_FONT}`;
+    const words = text.split(/\s+/).filter(Boolean);
+    const lines: string[] = [];
+    let cur = '';
+    for (const w of words) {
+      const test = cur ? `${cur} ${w}` : w;
+      if (ctx.measureText(test).width <= maxWidth) cur = test;
+      else { if (cur) lines.push(cur); cur = w; }
+    }
+    if (cur) lines.push(cur);
+    if (lines.length <= maxLines && lines.every(l => ctx.measureText(l).width <= maxWidth)) return { lines, size: fs };
+  }
+  ctx.font = `${weight} ${minSize}px ${OVERLAY_FONT}`;
+  const words = text.split(/\s+/);
+  const lines: string[] = [];
+  let cur = '';
+  for (const w of words) {
+    const test = cur ? `${cur} ${w}` : w;
+    if (ctx.measureText(test).width <= maxWidth || !cur) cur = test;
+    else { lines.push(cur); cur = w; if (lines.length === maxLines) break; }
+  }
+  if (lines.length < maxLines && cur) lines.push(cur);
+  const last = lines.length - 1;
+  while (last >= 0 && ctx.measureText(lines[last] + '…').width > maxWidth && lines[last].length > 1) lines[last] = lines[last].slice(0, -1);
+  if (lines.join(' ').length < text.length && last >= 0) lines[last] = lines[last].replace(/[\s,.;:-]+$/, '') + '…';
+  return { lines, size: minSize };
+}
+
+/** Clean, readable feature text: no shouting caps, no trailing punctuation. */
+export function tidyFeatureText(raw: string): string {
+  let t = String(raw || '').replace(/[*#•▪►✓✔]/g, '').replace(/\s+/g, ' ').trim().replace(/[.;,:]+$/, '');
+  const letters = t.replace(/[^A-Za-z]/g, '');
+  if (letters.length > 6 && letters === letters.toUpperCase()) {
+    t = t.toLowerCase().replace(/\b([a-z])/g, c => c.toUpperCase());
+  }
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
+
+export interface FeatureCardsOptions {
+  x: number;
+  y: number;
+  width: number;
+  features: string[];
+  accent: string;
+  elapsed: number;
+  scale: number;
+  heading?: string;
+}
+
+/** Stacked glass feature cards with icons; the highlighted card cycles to guide the eye. */
+export function drawFeatureCards(ctx: CanvasRenderingContext2D, o: FeatureCardsOptions): void {
+  const feats = o.features.map(tidyFeatureText).filter(Boolean).slice(0, 4);
+  if (feats.length === 0) return;
+  const s = o.scale;
+  const accent = refinedAccent(o.accent);
+  const pad = 20 * s;
+  const iconBox = 52 * s;
+  const textX = pad + iconBox + 18 * s;
+  const textW = o.width - textX - pad;
+  const gap = 16 * s;
+  const activeIdx = Math.floor(Math.max(0, o.elapsed - 1.2) / 4.5) % feats.length;
+
+  ctx.save();
+  // Heading
+  const headAppear = Math.min(1, Math.max(0, (o.elapsed - 0.35) * 2.5));
+  let y = o.y;
+  if (headAppear > 0) {
+    ctx.save();
+    ctx.globalAlpha *= headAppear;
+    ctx.font = `800 ${17 * s}px ${OVERLAY_FONT}`;
+    ctx.letterSpacing = `${2.2 * s}px`;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.shadowColor = 'rgba(0,0,0,0.55)';
+    ctx.shadowBlur = 10 * s;
+    ctx.fillStyle = accent;
+    ctx.beginPath(); ctx.arc(o.x + 6 * s, y + 10 * s, 5 * s, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+    const heading = (o.heading || 'Key features').toUpperCase();
+    ctx.fillText(heading, o.x + 20 * s, y + 11 * s);
+    ctx.letterSpacing = '0px';
+    ctx.restore();
+  }
+  y += 36 * s;
+
+  feats.forEach((feature, idx) => {
+    const fitted = fitTextLines(ctx, feature, textW, 700, 27 * s, 21 * s, 2);
+    const lineH = fitted.size * 1.22;
+    const cardH = Math.max(84 * s, fitted.lines.length * lineH + 2 * 22 * s);
+    const delay = 0.55 + idx * 0.14;
+    const p = Math.min(1, Math.max(0, (o.elapsed - delay) * 2.4));
+    if (p <= 0) { y += cardH + gap; return; }
+    const ease = 1 - Math.pow(1 - p, 3);
+    const active = idx === activeIdx && o.elapsed > 1.2;
+    const cx = o.x + (1 - ease) * 46 * s;
+
+    ctx.save();
+    ctx.globalAlpha *= p * (active ? 1 : 0.9);
+    drawGlassPanel(ctx, cx, y, o.width, cardH, 20 * s, s, { accent, active });
+
+    // Accent rail on the highlighted card
+    if (active) {
+      ctx.fillStyle = accent;
+      rr(ctx, cx + 1.5 * s, y + 16 * s, 4 * s, cardH - 32 * s, 2 * s);
+      ctx.fill();
+    }
+
+    // Icon badge
+    const ib = { x: cx + pad, y: y + (cardH - iconBox) / 2 };
+    ctx.fillStyle = withAlpha(accent, active ? 0.22 : 0.14);
+    rr(ctx, ib.x, ib.y, iconBox, iconBox, 15 * s);
+    ctx.fill();
+    ctx.strokeStyle = withAlpha(accent, 0.35);
+    ctx.lineWidth = 1.2 * s;
+    ctx.stroke();
+    drawFeatureIcon(ctx, pickFeatureIcon(feature), ib.x + iconBox / 2, ib.y + iconBox / 2, 26 * s, accent);
+
+    // Text
+    ctx.font = `700 ${fitted.size}px ${OVERLAY_FONT}`;
+    ctx.fillStyle = '#F8FAFC';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const blockH = fitted.lines.length * lineH;
+    fitted.lines.forEach((line, li) => {
+      ctx.fillText(line, cx + textX, y + (cardH - blockH) / 2 + lineH * (li + 0.5) + 1 * s);
+    });
+    ctx.restore();
+    y += cardH + gap;
+  });
+  ctx.restore();
+}
+
+export interface TrustQrCardOptions {
+  x: number;
+  y: number;
+  width: number;          // card width in px (height is derived)
+  qr: CanvasImageSource;
+  linkLabel: string;      // e.g. "amzn.to/3xYz"
+  accent: string;         // theme accent colour (snapped to the refined palette)
+  appear: number;         // 0..1 entrance progress
+  t: number;              // seconds, for the gentle pulse
+  title?: string;
+  subtitle?: string;
+}
+
+/** Height of the trust card for a given width (for layout). */
+export const trustQrCardHeight = (width: number) => 178 * (width / 470);
+
+/** Returns the card height so callers can position around it. */
+export function drawTrustQrCard(ctx: CanvasRenderingContext2D, o: TrustQrCardOptions): number {
+  const s = o.width / 470;
+  const w = o.width;
+  const h = trustQrCardHeight(w);
+  const a = Math.max(0, Math.min(1, o.appear));
+  if (a <= 0) return h;
+  const ease = 1 - Math.pow(1 - a, 3);
+  const accent = refinedAccent(o.accent);
+
+  ctx.save();
+  ctx.globalAlpha *= a;
+  ctx.translate(o.x, o.y + (1 - ease) * 24 * s);
+
+  drawGlassPanel(ctx, 0, 0, w, h, 26 * s, s, { accent, topLine: true });
+
+  // QR tile: pure white with a generous quiet zone so phones lock on instantly
+  const pad = 17 * s;
+  const tile = h - pad * 2;
+  ctx.save();
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.35)';
+  ctx.shadowBlur = 14 * s;
+  ctx.shadowOffsetY = 4 * s;
+  ctx.fillStyle = '#FFFFFF';
+  rr(ctx, pad, pad, tile, tile, 16 * s);
+  ctx.fill();
+  ctx.restore();
+  const qInset = 11 * s;
+  ctx.imageSmoothingEnabled = false; // keep QR modules razor sharp
+  ctx.drawImage(o.qr, pad + qInset, pad + qInset, tile - qInset * 2, tile - qInset * 2);
+  ctx.imageSmoothingEnabled = true;
+
+  // Scan-frame corner brackets with a gentle breathing pulse
+  const pulse = 0.5 + 0.5 * Math.sin(o.t * 2.6);
+  const off = 6 * s + pulse * 2.5 * s;
+  const len = 20 * s;
+  const bx0 = pad - off, by0 = pad - off;
+  const bx1 = pad + tile + off, by1 = pad + tile + off;
+  ctx.save();
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 3.5 * s;
+  ctx.lineCap = 'round';
+  ctx.globalAlpha *= 0.7 + 0.3 * pulse;
+  ctx.beginPath();
+  ctx.moveTo(bx0, by0 + len); ctx.lineTo(bx0, by0); ctx.lineTo(bx0 + len, by0);
+  ctx.moveTo(bx1 - len, by0); ctx.lineTo(bx1, by0); ctx.lineTo(bx1, by0 + len);
+  ctx.moveTo(bx0, by1 - len); ctx.lineTo(bx0, by1); ctx.lineTo(bx0 + len, by1);
+  ctx.moveTo(bx1 - len, by1); ctx.lineTo(bx1, by1); ctx.lineTo(bx1, by1 - len);
+  ctx.stroke();
+  ctx.restore();
+
+  // Text column
+  const tx = pad + tile + 24 * s;
+  const tw = w - tx - pad;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+
+  // Eyebrow with a small phone glyph
+  ctx.save();
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 1.8 * s;
+  rr(ctx, tx, pad + 3 * s, 11 * s, 17 * s, 2.5 * s);
+  ctx.stroke();
+  ctx.restore();
+  ctx.fillStyle = accent;
+  ctx.font = `800 ${12.5 * s}px ${OVERLAY_FONT}`;
+  ctx.letterSpacing = `${1.6 * s}px`;
+  ctx.fillText('SCAN WITH YOUR PHONE', tx + 19 * s, pad + 16.5 * s, tw - 19 * s);
+  ctx.letterSpacing = '0px';
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = `800 ${29 * s}px ${OVERLAY_FONT}`;
+  ctx.fillText(o.title || "See today's price", tx, pad + 54 * s, tw);
+
+  ctx.fillStyle = 'rgba(226, 232, 240, 0.72)';
+  ctx.font = `500 ${14.5 * s}px ${OVERLAY_FONT}`;
+  ctx.fillText(o.subtitle || 'Amazon product page · affiliate link', tx, pad + 80 * s, tw);
+
+  // Destination pill: shows exactly where the code goes
+  if (o.linkLabel) {
+    const pillH = 36 * s;
+    const pillY = h - pad - pillH;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+    rr(ctx, tx, pillY, tw, pillH, pillH / 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.10)';
+    ctx.lineWidth = 1 * s;
+    ctx.stroke();
+    drawLock(ctx, tx + 19 * s, pillY + pillH / 2, 14 * s, '#4ADE80');
+    ctx.fillStyle = 'rgba(248, 250, 252, 0.92)';
+    ctx.font = `600 ${14.5 * s}px ${OVERLAY_FONT}`;
+    ctx.textBaseline = 'middle';
+    ctx.fillText(o.linkLabel, tx + 35 * s, pillY + pillH / 2 + 0.5 * s, tw - 48 * s);
+  }
+
+  ctx.restore();
+  return h;
+}
+
 export const drawRichOverlay = (
   ctx: CanvasRenderingContext2D, 
   canvas: HTMLCanvasElement, 
@@ -365,7 +838,8 @@ export const drawRichOverlay = (
   channelName: string,
   theme: VideoTheme = VIDEO_THEMES[0],
   ctaVariant: CTAVariant = { main: 'GET THE LINK', sub: 'Check description below' },
-  overlayLayout: OverlayLayout = 'classic'
+  overlayLayout: OverlayLayout = 'classic',
+  linkLabel: string = ''
 ) => {
   const isPortrait = videoFormat === 'portrait';
   
@@ -376,327 +850,59 @@ export const drawRichOverlay = (
   ctx.shadowBlur = 0;
   ctx.shadowColor = 'transparent';
   
-  // 1. Draw Product Features (Right Side)
+  // 1. Product feature cards (right side): glass cards with icons, one refined accent.
   if (productFeatures && productFeatures.length > 0) {
-    const featuresToDraw = productFeatures.slice(0, 4);
-    const featureX = isPortrait ? canvas.width * 0.75 : canvas.width * 0.82;
-    const startY = isPortrait ? canvas.height * 0.28 : canvas.height * 0.35;
-    const spacing = isPortrait ? 160 : 135;
-
-    featuresToDraw.forEach((feature, idx) => {
-      const entryDelay = idx * 0.15 + 0.1;
-      const entryProgress = Math.min(1, Math.max(0, (elapsed - entryDelay) * 2.5));
-      if (entryProgress <= 0) return;
-
-      // Easing: bounce effect
-      const easedProgress = entryProgress < 1 ? 1 - Math.pow(1 - entryProgress, 3) : 1;
-
-      ctx.save();
-      ctx.globalAlpha = entryProgress;
-      const animOffset = (1 - easedProgress) * 40;
-      
-      const boxWidth = isPortrait ? 380 : 460;
-      const boxHeight = isPortrait ? 120 : 100;
-      const bx = featureX - boxWidth / 2 + animOffset;
-      const by = startY + idx * spacing - boxHeight / 2;
-
-      // Premium Glassmorphism Box
-      // Main background
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.7)'; // Deep slate
-      ctx.beginPath();
-      ctx.roundRect(bx, by, boxWidth, boxHeight, 20);
-      ctx.fill();
-
-      // Frosted Highlight
-      const highlightGrad = ctx.createLinearGradient(bx, by, bx + boxWidth, by + boxHeight);
-      highlightGrad.addColorStop(0, 'rgba(255, 255, 255, 0.1)');
-      highlightGrad.addColorStop(0.5, 'transparent');
-      highlightGrad.addColorStop(1, 'rgba(255, 255, 255, 0.05)');
-      ctx.fillStyle = highlightGrad;
-      ctx.fill();
-
-      // Border
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.15)';
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
-
-      // Accent Bar with Glow — use theme palette
-      const accentColors = theme.featureAccents;
-      const accentColor = accentColors[idx % accentColors.length];
-      ctx.fillStyle = accentColor;
-      ctx.save();
-      ctx.shadowColor = accentColor;
-      ctx.shadowBlur = 10;
-      ctx.beginPath();
-      ctx.roundRect(bx + 10, by + 20, 5, boxHeight - 40, 2.5);
-      ctx.fill();
-      ctx.restore();
-
-      // Icon / Bullet (Diamond shape)
-      ctx.save();
-      ctx.translate(bx + 38, by + boxHeight / 2);
-      ctx.rotate(Math.PI / 4);
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
-      ctx.fillRect(-6, -6, 12, 12);
-      ctx.restore();
-
-      // Typography
-      ctx.fillStyle = 'white';
-      ctx.font = `900 ${isPortrait ? '28px' : '26px'} Inter, Segoe UI, sans-serif`;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.letterSpacing = '0.5px';
-      
-      ctx.shadowColor = 'rgba(0,0,0,0.5)';
-      ctx.shadowBlur = 12;
-      ctx.shadowOffsetY = 4;
-      
-      const paddingLeft = 65;
-      const paddingRight = 25;
-      const maxWidth = boxWidth - paddingLeft - paddingRight;
-      
-      ctx.fillText(feature.toUpperCase(), bx + paddingLeft, by + boxHeight / 2 + 1, maxWidth);
-      
-      ctx.restore();
+    const fScale = isPortrait ? 1.1 : canvas.height / 1080;
+    const cardsW = (isPortrait ? 620 : 560) * (isPortrait ? 1 : fScale);
+    drawFeatureCards(ctx, {
+      x: canvas.width - cardsW - (isPortrait ? 40 : 64 * fScale),
+      y: canvas.height * (isPortrait ? 0.2 : 0.2),
+      width: cardsW,
+      features: productFeatures,
+      accent: theme.accentColor,
+      elapsed,
+      scale: fScale,
     });
   }
 
-  // 2 & 4. Unified Left Purchase Panel — CTA text stacked above QR code, anchored bottom-left
+  // 2 & 4. Clean trust QR card (bottom-left). Replaces the old "HOT DEAL / SCAN TO BUY" panel.
   {
-    const ctaDelay    = 0.15;
-    const ctaProgress = Math.min(1, Math.max(0, (elapsed - ctaDelay) * 2));
-    const ctaEased    = ctaProgress < 1 ? 1 - Math.pow(1 - ctaProgress, 3) : 1;
-    const ctaSlideIn  = Math.round((1 - ctaEased) * -55); // slides in from left
-
     const hasQR = !!(qrCodeImage && qrCodeImage.complete && qrCodeImage.naturalWidth > 0);
-
-    // ── Panel geometry ─────────────────────────────────────────────────────────
-    const pML   = isPortrait ? 36 : 50;           // panel left margin
-    const pW    = isPortrait ? 405 : 335;          // panel width
-    const pCX   = pML + pW / 2 + ctaSlideIn;     // panel center-X
-
-    // Row measurements
-    const mainFS  = isPortrait ? 76 : 64;
-    const subFS   = isPortrait ? 33 : 28;
-    const qrSz    = isPortrait ? 222 : 178;
-    const badgeH  = isPortrait ? 35 : 29;
-    const badgePB = isPortrait ? 26 : 20;
-    const mainH   = mainFS + 10;
-    const mainPB  = isPortrait ? 18 : 14;
-    const subH    = subFS + 8;
-    const subPB   = isPortrait ? 14 : 10;
-    const arrowH  = isPortrait ? 56 : 46;
-    const sepH    = isPortrait ? 26 : 20;
-    const qrBlockH = hasQR
-      ? (qrSz + 20 + (isPortrait ? 46 : 38) + (isPortrait ? 14 : 10))
-      : 0;
-
-    const contentH = badgeH + badgePB + mainH + mainPB + subH + subPB + arrowH + sepH + qrBlockH;
-    const pPad  = isPortrait ? 26 : 20;
-    const pH    = contentH + pPad * 2;
-    const pMB   = isPortrait ? 60 : 52;
-    const pY    = canvas.height - pMB - pH;
-    const pX    = pML + ctaSlideIn;
-
-    ctx.save();
-    ctx.globalAlpha = ctaProgress;
-
-    // ── Left-side readability wash (improves text legibility over product images) ──
-    const leftWash = ctx.createLinearGradient(0, 0, pML + pW + 80, 0);
-    leftWash.addColorStop(0,   'rgba(0,0,0,0.52)');
-    leftWash.addColorStop(0.65, 'rgba(0,0,0,0.14)');
-    leftWash.addColorStop(1,   'transparent');
-    ctx.fillStyle = leftWash;
-    ctx.fillRect(0, 0, pML + pW + 80, canvas.height);
-
-    // ── Glassmorphism panel shadow + fill ─────────────────────────────────────
-    ctx.save();
-    ctx.shadowColor = theme.accentColor + '38';
-    ctx.shadowBlur  = 40;
-    ctx.fillStyle   = 'rgba(4, 8, 20, 0.80)';
-    ctx.beginPath();
-    ctx.roundRect(pX, pY, pW, pH, 22);
-    ctx.fill();
-    ctx.restore();
-
-    // Panel inner top gleam
-    const gleam = ctx.createLinearGradient(pX, pY, pX, pY + pH * 0.5);
-    gleam.addColorStop(0, 'rgba(255,255,255,0.065)');
-    gleam.addColorStop(1, 'transparent');
-    ctx.fillStyle = gleam;
-    ctx.beginPath();
-    ctx.roundRect(pX, pY, pW, pH, 22);
-    ctx.fill();
-
-    // Panel border
-    ctx.strokeStyle = theme.accentColor + '30';
-    ctx.lineWidth   = 1.5;
-    ctx.beginPath();
-    ctx.roundRect(pX, pY, pW, pH, 22);
-    ctx.stroke();
-
-    // Animated left accent bar (pulsing glow)
-    const barPulse = 0.75 + Math.sin(elapsed * 2.5) * 0.25;
-    ctx.save();
-    ctx.shadowColor  = theme.accentColor;
-    ctx.shadowBlur   = 16 * barPulse;
-    const accentBar  = ctx.createLinearGradient(0, pY + 25, 0, pY + pH - 25);
-    accentBar.addColorStop(0, theme.accentColor);
-    accentBar.addColorStop(1, theme.ctaGradient[2]);
-    ctx.fillStyle    = accentBar;
-    ctx.globalAlpha  = 0.85 + 0.15 * barPulse;
-    ctx.beginPath();
-    ctx.roundRect(pX + 2, pY + 25, 5, pH - 50, 2.5);
-    ctx.fill();
-    ctx.restore();
-
-    // ── "HOT DEAL" badge ──────────────────────────────────────────────────────
-    let curY = pY + pPad;
-    const badgeW = isPortrait ? 152 : 128;
-    const badgeX = pCX - badgeW / 2;
-    const bdGrad = ctx.createLinearGradient(badgeX, 0, badgeX + badgeW, 0);
-    bdGrad.addColorStop(0, theme.accentColor);
-    bdGrad.addColorStop(1, theme.ctaGradient[2]);
-    ctx.save();
-    ctx.fillStyle    = bdGrad;
-    ctx.shadowColor  = theme.accentColor + '80';
-    ctx.shadowBlur   = 16;
-    ctx.beginPath();
-    ctx.roundRect(badgeX, curY, badgeW, badgeH, badgeH / 2);
-    ctx.fill();
-    ctx.shadowBlur   = 0;
-    ctx.fillStyle    = 'white';
-    ctx.font         = `800 ${isPortrait ? '16px' : '13px'} Inter, Segoe UI, sans-serif`;
-    ctx.textAlign    = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.letterSpacing = '1.2px';
-    ctx.fillText('🔥 HOT DEAL', pCX, curY + badgeH / 2 + 1);
-    ctx.restore();
-    curY += badgeH + badgePB;
-
-    // ── Main CTA Text ─────────────────────────────────────────────────────────
-    const ctaGrad = ctx.createLinearGradient(pCX - 170, curY, pCX + 170, curY);
-    ctaGrad.addColorStop(0,   theme.ctaGradient[0]);
-    ctaGrad.addColorStop(0.5, theme.ctaGradient[1]);
-    ctaGrad.addColorStop(1,   theme.ctaGradient[2]);
-    ctx.fillStyle     = ctaGrad;
-    ctx.font          = `900 ${mainFS}px Montserrat, Segoe UI, sans-serif`;
-    ctx.textAlign     = 'center';
-    ctx.textBaseline  = 'middle';
-    ctx.shadowColor   = theme.ctaGradient[2] + '55';
-    ctx.shadowBlur    = 26;
-    ctx.shadowOffsetY = 5;
-    ctx.letterSpacing = '1px';
-    ctx.fillText(ctaVariant.main, pCX, curY + mainH / 2, pW - 32);
-    curY += mainH + mainPB;
-
-    // Shimmer sweep over CTA text
-    ctx.save();
-    ctx.globalCompositeOperation = 'screen';
-    const shimPos = -280 + (elapsed * 500) % 1100;
-    const sweep   = ctx.createLinearGradient(pCX + shimPos, 0, pCX + shimPos + 150, 0);
-    sweep.addColorStop(0,   'transparent');
-    sweep.addColorStop(0.5, 'rgba(255,255,255,0.22)');
-    sweep.addColorStop(1,   'transparent');
-    ctx.fillStyle = sweep;
-    ctx.fillRect(pX + 8, curY - mainH - mainPB - 2, pW - 16, mainH + 4);
-    ctx.restore();
-
-    // ── Sub text ──────────────────────────────────────────────────────────────
-    ctx.save();
-    ctx.shadowBlur    = 0;
-    ctx.shadowOffsetY = 0;
-    ctx.fillStyle     = 'rgba(220, 230, 242, 0.85)';
-    ctx.font          = `600 ${subFS}px Segoe UI, Roboto, sans-serif`;
-    ctx.textAlign     = 'center';
-    ctx.textBaseline  = 'middle';
-    ctx.letterSpacing = '0.3px';
-    ctx.fillText(ctaVariant.sub, pCX, curY + subH / 2, pW - 32);
-    ctx.restore();
-    curY += subH + subPB;
-
-    // ── Animated arrow (pointing down toward QR code) ─────────────────────────
-    const bounce = Math.sin(elapsed * 4) * 5;
-    ctx.save();
-    ctx.shadowBlur    = 0;
-    ctx.shadowOffsetY = 0;
-    ctx.translate(pCX, curY + arrowH / 2 + bounce);
-    ctx.strokeStyle = theme.accentColor;
-    ctx.lineWidth   = 9;
-    ctx.lineCap     = 'round';
-    ctx.lineJoin    = 'round';
-    ctx.shadowBlur  = 12;
-    ctx.shadowColor = theme.accentColor + '80';
-    ctx.beginPath();
-    ctx.moveTo(-19, -9);
-    ctx.lineTo(0, 11);
-    ctx.lineTo(19, -9);
-    ctx.stroke();
-    ctx.restore();
-    curY += arrowH;
-
-    // ── Separator line ────────────────────────────────────────────────────────
-    const sepGrd = ctx.createLinearGradient(pX + 22, 0, pX + pW - 22, 0);
-    sepGrd.addColorStop(0,   'transparent');
-    sepGrd.addColorStop(0.5, theme.accentColor + '77');
-    sepGrd.addColorStop(1,   'transparent');
-    ctx.shadowBlur    = 0;
-    ctx.shadowOffsetY = 0;
-    ctx.strokeStyle   = sepGrd;
-    ctx.lineWidth     = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(pX + 22, curY);
-    ctx.lineTo(pX + pW - 22, curY);
-    ctx.stroke();
-    curY += sepH;
-
-    // ── QR Code ───────────────────────────────────────────────────────────────
+    const appear = Math.min(1, Math.max(0, (elapsed - 0.4) * 1.6));
     if (hasQR && qrCodeImage) {
-      const qrFade = Math.min(1, Math.max(0, (elapsed - 0.3) * 2.5));
+      const qScale = isPortrait ? 1 : canvas.height / 1080;
+      const cardW = (isPortrait ? 660 : 470) * qScale;
+      const margin = 48 * qScale;
+      const cardH = trustQrCardHeight(cardW);
+      drawTrustQrCard(ctx, {
+        x: margin,
+        y: canvas.height - margin - cardH - (isPortrait ? 140 : 18),
+        width: cardW,
+        qr: qrCodeImage,
+        linkLabel,
+        accent: theme.accentColor,
+        appear,
+        t: elapsed,
+        subtitle: ctaVariant?.sub && /description/i.test(ctaVariant.sub) ? 'Link also in the description' : undefined,
+      });
+    } else if (appear > 0) {
+      // No QR: a small, tidy "link in description" chip instead of a big panel.
       ctx.save();
-      ctx.globalAlpha *= qrFade;
-
-      const qx = pML + Math.floor((pW - qrSz) / 2) + ctaSlideIn;
-      const qy = curY + 4;
-
-      // QR white card
-      ctx.fillStyle   = 'rgba(255,255,255,0.97)';
-      ctx.shadowBlur  = 22;
-      ctx.shadowColor = 'rgba(0,0,0,0.28)';
-      ctx.beginPath();
-      ctx.roundRect(qx - 9, qy - 9, qrSz + 18, qrSz + 18, 16);
-      ctx.fill();
-      ctx.strokeStyle = theme.accentColor + '28';
-      ctx.lineWidth   = 1;
-      ctx.stroke();
-
-      ctx.drawImage(qrCodeImage, qx, qy, qrSz, qrSz);
-
-      // "SCAN TO BUY" pill button (theme-colored)
-      const btnW  = isPortrait ? 185 : 155;
-      const btnH  = isPortrait ? 44 : 36;
-      const btnX  = qx + (qrSz - btnW) / 2;
-      const btnY  = qy + qrSz + (isPortrait ? 12 : 8);
-      const bsGrd = ctx.createLinearGradient(btnX, 0, btnX + btnW, 0);
-      bsGrd.addColorStop(0, theme.accentColor);
-      bsGrd.addColorStop(1, theme.ctaGradient[2]);
-      ctx.fillStyle   = bsGrd;
-      ctx.shadowBlur  = 15;
-      ctx.shadowColor = theme.accentColor + '50';
-      ctx.beginPath();
-      ctx.roundRect(btnX, btnY, btnW, btnH, btnH / 2);
-      ctx.fill();
-      ctx.fillStyle    = 'white';
-      ctx.font         = `900 ${isPortrait ? '19px' : '16px'} Inter, Segoe UI, sans-serif`;
-      ctx.textAlign    = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.shadowBlur   = 0;
-      ctx.letterSpacing = '1px';
-      ctx.fillText('SCAN TO BUY', btnX + btnW / 2, btnY + btnH / 2 + 1);
+      ctx.globalAlpha *= appear;
+      const chipW = isPortrait ? 420 : 300, chipH = isPortrait ? 64 : 48;
+      const cx = 44, cy = canvas.height - 44 - chipH - (isPortrait ? 140 : 18);
+      ctx.shadowColor = 'rgba(2,6,23,0.35)'; ctx.shadowBlur = 24; ctx.shadowOffsetY = 8;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.beginPath(); ctx.roundRect(cx, cy, chipW, chipH, chipH / 2); ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.fillStyle = theme.accentColor;
+      ctx.beginPath(); ctx.arc(cx + chipH / 2, cy + chipH / 2, chipH * 0.18, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#0F172A';
+      ctx.font = `700 ${isPortrait ? 24 : 18}px Inter, "Segoe UI", sans-serif`;
+      ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+      ctx.fillText("Today's price: link in description", cx + chipH * 0.9, cy + chipH / 2 + 1, chipW - chipH * 1.1);
       ctx.restore();
     }
-
-    ctx.restore();
   }
 
   // 5. Social Overlay - Modern YouTube style
@@ -756,8 +962,8 @@ export const drawRichOverlay = (
       ctx.fillStyle = '#0f172a';
       ctx.font = '900 24px Inter, sans-serif';
       ctx.textAlign = 'left';
-      const displayName = channelName ? `@${channelName}` : 'Join the Channel';
-      ctx.fillText(displayName.toUpperCase(), bannerX + 90, bannerY + 55);
+      const displayName = channelName ? `@${channelName.replace(/\s+/g, '')}` : 'Join the Channel';
+      ctx.fillText(displayName.toUpperCase(), bannerX + 90, bannerY + 55, btnX - (bannerX + 90) - 14); // never runs under SUBSCRIBE
       
       ctx.restore();
     }
@@ -891,6 +1097,55 @@ export const resetAudioContext = async () => {
   if (sharedAudioCtx && sharedAudioCtx.state === 'running') {
     try {
       await sharedAudioCtx.suspend();
+    } catch (e) {}
+  }
+};
+
+
+/**
+ * Creates an isolated AudioContext for rendering operations.
+ */
+export const createIsolatedAudioContext = async (): Promise<AudioContext> => {
+  const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
+  if (ctx.state === 'suspended') {
+    await ctx.resume();
+  }
+  return ctx;
+};
+
+/**
+ * Safely closes an AudioContext.
+ */
+export const closeAudioContextSafe = async (ctx: AudioContext | null): Promise<void> => {
+  if (!ctx) return;
+  try {
+    if (ctx.state !== 'closed') {
+      await ctx.close();
+    }
+  } catch (e) {
+    console.warn('Failed to close AudioContext:', e);
+  }
+};
+
+/**
+ * Converts linear volume to perceptual gain.
+ */
+export const getPerceptualGain = (linearVolume: number): number => {
+  return Math.pow(Math.max(0, Math.min(1, linearVolume)), 2);
+};
+
+/**
+ * Measures audio Blob duration.
+ */
+export const getAudioBlobDuration = async (audioBlob: Blob): Promise<number> => {
+  const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
+  try {
+    const arrayBuffer = await audioBlob.arrayBuffer();
+    const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
+    return audioBuffer.duration;
+  } finally {
+    try {
+      await ctx.close();
     } catch (e) {}
   }
 };
@@ -1039,14 +1294,70 @@ class RenderSemaphore {
 }
 
 export const renderMutex = new RenderSemaphore();
+
+// ── GPU / thermal helpers ────────────────────────────────────────────────────
+let cachedGpuName = '';
+/** The GPU the browser is actually rendering on (from WebGL), e.g. "NVIDIA GeForce RTX 3050". */
+export const getGpuName = (): string => {
+  if (cachedGpuName) return cachedGpuName;
+  try {
+    const gl = document.createElement('canvas').getContext('webgl');
+    const dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
+    const raw = dbg ? String(gl!.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : 'unknown';
+    const m = raw.match(/ANGLE \([^,]+,\s*([^(,]+)/);
+    cachedGpuName = (m ? m[1] : raw).trim();
+  } catch { cachedGpuName = 'unknown'; }
+  return cachedGpuName;
+};
+export const isDedicatedGpu = (): boolean => /nvidia|geforce|rtx|gtx|radeon rx|arc a\d/i.test(getGpuName());
+
+/**
+ * Render intensity (thermal guard):
+ *  - 'max':      unthrottled, no cool-down between videos.
+ *  - 'balanced': unthrottled per video, short cool-down between videos (default).
+ *  - 'cool':     caps rendering at 1.5x realtime (lower sustained heat/fan noise) + longer cool-down.
+ */
+export type RenderIntensity = 'max' | 'balanced' | 'cool';
+let renderIntensity: RenderIntensity = (() => {
+  try { const v = localStorage.getItem('renderIntensity'); if (v === 'max' || v === 'balanced' || v === 'cool') return v; } catch {}
+  return 'balanced';
+})();
+export const getRenderIntensity = () => renderIntensity;
+
+/** 'cpu' (default) or 'gpu' canvas backing for the WebCodecs renderer; override via localStorage 'renderCanvasMode'. */
+export const getRenderCanvasMode = (): 'cpu' | 'gpu' => {
+  try { const v = localStorage.getItem('renderCanvasMode'); if (v === 'cpu' || v === 'gpu') return v; } catch {}
+  return 'gpu'; // measured faster for real renders (drawing photos/shadows on the CPU costs more)
+};
+export const setRenderIntensity = (v: RenderIntensity) => {
+  renderIntensity = v;
+  try { localStorage.setItem('renderIntensity', v); } catch {}
+};
+/** Seconds to rest between consecutive renders in a batch (lets the laptop shed heat). */
+export const getCooldownSeconds = () => (renderIntensity === 'max' ? 0 : renderIntensity === 'cool' ? 45 : 12);
+
+async function applyRenderPacing(frameIndex: number, fps: number, t0: number) {
+  if (renderIntensity !== 'cool' || frameIndex % 30 !== 0) return;
+  const maxSpeed = 1.5; // x realtime
+  const targetMs = ((frameIndex + 1) / fps / maxSpeed) * 1000;
+  const ahead = targetMs - (performance.now() - t0);
+  if (ahead > 15) await new Promise(r => setTimeout(r, Math.min(ahead, 1000)));
+}
+
+function reportRenderStats(line: string) {
+  console.log('[Render] ' + line);
+  try {
+    fetch('/api/client-log', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tag: 'Render', message: line }) }).catch(() => {});
+  } catch {}
+}
 export const setGlobalConcurrency = (n: number) => renderMutex.setMaxConcurrent(n);
 
 export const renderVideoBlob = async (
   allImages: any[], 
   audioUrl: string, 
-  introVideo: File | null, 
-  outroVideo: File | null,
-  bgMusic: File | null,
+  introVideoInput: MediaInput, 
+  outroVideoInput: MediaInput,
+  bgMusicInput: MediaInput,
   onProgress: (progress: number, phase: string) => void,
   videoFormat: 'landscape' | 'portrait' = 'landscape',
   directStream?: FileSystemWritableFileStream | null,
@@ -1058,8 +1369,16 @@ export const renderVideoBlob = async (
   bgVideoUrls?: string[],
   videoThemeIndex: number = 0,
   ctaVariant: CTAVariant = { main: 'GET THE LINK', sub: 'Check description below' },
-  overlayLayout: OverlayLayout = 'classic'
+  overlayLayout: OverlayLayout = 'classic',
+  _targetFps: number = 30,
+  bgMusicVolume: number = 0.25
 ): Promise<Blob | null> => {
+  // Batch mode passes channel-asset URLs; normalise everything to Blobs (404 → null).
+  const [introVideo, outroVideo, bgMusic] = await Promise.all([
+    resolveMediaBlob(introVideoInput),
+    resolveMediaBlob(outroVideoInput),
+    resolveMediaBlob(bgMusicInput),
+  ]);
   const releaseLock = await renderMutex.acquire();
   
   // Hoist variables for finally block scope
@@ -1125,7 +1444,7 @@ export const renderVideoBlob = async (
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
 
-    const getVideoDuration = (file: File): Promise<number> => {
+    const getVideoDuration = (file: Blob): Promise<number> => {
       return new Promise((resolve) => {
         const video = document.createElement('video');
         video.onloadedmetadata = () => {
@@ -1318,7 +1637,15 @@ export const renderVideoBlob = async (
             chunks.push(data);
           }
         } catch (err) {
-          console.error('Video chunk write error', err);
+          console.error('Video chunk write error:', err);
+          // CRITICAL FIX: If OPFS write fails, switch to RAM immediately
+          if (opfsWritable) {
+            console.warn('OPFS write failed, switching to RAM accumulation');
+            try { await opfsWritable.close(); } catch {}
+            opfsWritable = null;
+            opfsFile = null;
+          }
+          if (data) chunks.push(data);
         }
       }
     } finally {
@@ -1355,11 +1682,16 @@ export const renderVideoBlob = async (
         } else if (opfsWritable && opfsFile) {
           try {
             await opfsWritable.close();
+            const file = await opfsFile.getFile();
+            resolve(file);
           } catch(e) {
-            console.error("Closing OPFS failed", e);
+            console.error('OPFS finalization failed, using RAM fallback:', e);
+            if (chunks.length > 0) {
+              resolve(new Blob(chunks, { type: extension }));
+            } else {
+              reject(new Error('OPFS failed and no RAM chunks available'));
+            }
           }
-          const file = await opfsFile.getFile();
-          resolve(file);
         } else {
           resolve(new Blob(chunks, { type: extension }));
         }
@@ -1395,13 +1727,13 @@ export const renderVideoBlob = async (
   // This is the single biggest fix for "FPS drops at beginning".
   onProgress(0, 'pre-processing');
   
-  const decodeFileAudio = async (file: File | null) => {
+  const decodeFileAudio = async (file: Blob | null) => {
     if (!file) return null;
     try {
       const buffer = await file.arrayBuffer();
       return await decodeAudioDataSafe(audioCtx, buffer);
     } catch (e) {
-      console.warn("Failed to pre-decode audio for file", file.name, e);
+      console.warn("Failed to pre-decode audio for intro/outro", e);
       return null;
     }
   };
@@ -1444,7 +1776,7 @@ export const renderVideoBlob = async (
   // Give the encoder ~300 ms to stabilize before audio/animation start.
   await new Promise(r => setTimeout(r, 300));
 
-  const playVideo = async (file: File, preDecodedAudio?: AudioBuffer | null) => {
+  const playVideo = async (file: Blob, preDecodedAudio?: AudioBuffer | null) => {
     return new Promise<void>((resolve) => {
       const video = document.createElement('video');
       video.playsInline = true;
@@ -1583,7 +1915,7 @@ export const renderVideoBlob = async (
         const maxDurationMs = effectiveDuration * 1000 + 3000;
         setTimeout(() => {
           if (!isDone) {
-            console.warn("Forcing intro/outro video end due to timeout:", file.name);
+            console.warn("Forcing intro/outro video end due to timeout");
             finishOnce();
           }
         }, maxDurationMs);
@@ -1694,7 +2026,7 @@ export const renderVideoBlob = async (
         try {
           bgGainNode = audioCtx.createGain();
           // Adjust background music volume: lower it if there's a voiceover, otherwise keep it at 25%
-          bgGainNode.gain.value = 0.25; 
+          bgGainNode.gain.value = Math.max(0, Math.min(1, bgMusicVolume)); 
           bgMediaSource.connect(bgGainNode);
           // Route through splitter→merger to guarantee stereo into the dest node
           connectStereo(bgGainNode, stereoMerger, audioCtx);
@@ -1828,7 +2160,7 @@ export const renderVideoBlob = async (
           }
         }
 
-        drawRichOverlay(ctx!, canvas!, elapsed, timePerImage, videoFormat, productFeatures, preloadedQrImage, showSocialOverlay, duration, channelName, VIDEO_THEMES[videoThemeIndex % VIDEO_THEMES.length], ctaVariant, overlayLayout);
+        drawRichOverlay(ctx!, canvas!, elapsed, timePerImage, videoFormat, productFeatures, preloadedQrImage, showSocialOverlay, duration, channelName, VIDEO_THEMES[videoThemeIndex % VIDEO_THEMES.length], ctaVariant, overlayLayout, formatLinkLabel(affiliateLink));
 
         // --- DRAW QR CODE (Final 15 seconds) ---
         // Handled inside drawRichOverlay for consistency and synchronous drawing
@@ -1878,7 +2210,9 @@ export const renderVideoBlob = async (
   }
 
   if (recorder && recorder.state !== 'inactive') recorder.stop();
-  return await recordingPromise; // returns whatever final blob comes from recorder
+  // Live recordings have no duration/seek index; remux so they play and seek immediately.
+  const recorded = await recordingPromise;
+  return await finalizeRecordedVideo(recorded);
 
   } finally {
     if (slideshowWorker) {
@@ -1943,12 +2277,23 @@ export const downloadFile = (data: Blob | string, filename: string) => {
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 };
 
+/**
+ * Smooth WebCodecs renderer (default "cpu"/export path).
+ *
+ * Timeline (all boundaries snapped to whole frames so audio and video never drift):
+ *   [ intro ]──xfade──[ slideshow + voiceover + ducked music ]──xfade──[ outro ]
+ *
+ * - Intro/outro/B-roll come from exact constant-frame-rate sequences (see frameSequence.ts),
+ *   so they play at true speed with no freezes or skipped frames.
+ * - Audio is decoded at the encoder's sample rate (no pitch/speed shift), with de-click fades,
+ *   music fade in/out, automatic ducking under the voice, and a soft limiter.
+ */
 export const renderVideoWebCodecs = async (
-  allImages: any[], 
-  audioUrl: string, 
-  introVideo: File | null, 
-  outroVideo: File | null,
-  bgMusic: File | null,
+  allImages: any[],
+  audioUrl: string,
+  introVideo: MediaInput,
+  outroVideo: MediaInput,
+  bgMusic: MediaInput,
   onProgress: (progress: number, phase: string) => void,
   videoFormat: 'landscape' | 'portrait' = 'landscape',
   directStream?: FileSystemWritableFileStream | null,
@@ -1961,206 +2306,258 @@ export const renderVideoWebCodecs = async (
   videoThemeIndex: number = 0,
   ctaVariant: CTAVariant = { main: 'GET THE LINK', sub: 'Check description below' },
   overlayLayout: OverlayLayout = 'classic',
-  targetFps: number = 30
+  targetFps: number = 30,
+  bgMusicVolume: number = 0.2
 ): Promise<Blob | null> => {
   const releaseLock = await renderMutex.acquire();
-  
+
   let encoderError: any = null;
   let videoEncoder: VideoEncoder | null = null;
   let audioEncoder: AudioEncoder | null = null;
-  let audioCtx: AudioContext | null = null;
   let muxer: any = null;
   let keepAliveOsc: OscillatorNode | null = null;
-
-  // Frame caches for zero-seek instant rendering
-  let bgFrames: ImageBitmap[] = [];
-  let introFrames: ImageBitmap[] = [];
-  let outroFrames: ImageBitmap[] = [];
+  const sequences: FrameSequence[] = [];
+  const slideBitmaps: ImageBitmap[] = [];
 
   let canvas: HTMLCanvasElement | null = null;
   let bgCanvas1: HTMLCanvasElement | null = null;
   let bgCanvas2: HTMLCanvasElement | null = null;
-  let cachedBgImg1: HTMLImageElement | null = null;
-  let cachedBgImg2: HTMLImageElement | null = null;
+  let layerCanvas: HTMLCanvasElement | null = null;
 
   try {
-    if (typeof VideoEncoder === 'undefined') {
-      throw new Error("WebCodecs (VideoEncoder) is not supported in this browser. Please use 'Live Recording' instead.");
+    if (typeof VideoEncoder === 'undefined' || typeof AudioEncoder === 'undefined') {
+      throw new Error("WebCodecs is not supported in this browser. Please use 'Live Recording' instead.");
     }
 
     const isPortrait = videoFormat === 'portrait';
     const width = isPortrait ? 1080 : 1920;
     const height = isPortrait ? 1920 : 1080;
     const fps = targetFps === 60 ? 60 : 30;
-    const timePerFrame = 1 / fps;
+    const VIDEO_BITRATE = fps === 60 ? 15_000_000 : 10_000_000;
 
-    // 1. Setup Canvas with GPU compositing context
     canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
-    const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
-    if (!ctx) throw new Error("Failed to get canvas context");
+    // Canvas backing: GPU by default (fastest drawing). Frames reach the encoder via ImageBitmap
+    // snapshots, which avoids Chrome's slow VideoFrame(canvas) path. See getRenderCanvasMode().
+    const cpuCanvas = getRenderCanvasMode() === 'cpu';
+    const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: cpuCanvas });
+    if (!ctx) throw new Error('Failed to get canvas context');
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
 
-    // Blurred background canvases for high-speed product slide cross-fading
-    bgCanvas1 = document.createElement('canvas');
-    bgCanvas1.width = width;
-    bgCanvas1.height = height;
-    const bgCtx1 = bgCanvas1.getContext('2d', { alpha: false });
-
-    bgCanvas2 = document.createElement('canvas');
-    bgCanvas2.width = width;
-    bgCanvas2.height = height;
-    const bgCtx2 = bgCanvas2.getContext('2d', { alpha: false });
-
-    const updateCachedBg = (bgCtx: CanvasRenderingContext2D, img: HTMLImageElement) => {
-      if (!bgCtx) return;
-      bgCtx.fillStyle = '#18181b';
-      bgCtx.fillRect(0, 0, width, height);
-      bgCtx.filter = 'blur(25px) brightness(0.35)';
-      const bgScale = Math.max(width / img.width, height / img.height);
-      const bgW = img.width * bgScale;
-      const bgH = img.height * bgScale;
-      bgCtx.drawImage(img, (width - bgW) / 2, (height - bgH) / 2, bgW, bgH);
-      bgCtx.filter = 'none';
-    };
-
-    // 2. Pre-fetch audio & parallel pre-decode video footage upfront
     onProgress(0, 'pre-processing');
-    audioCtx = getAudioContext();
-    if (audioCtx.state === 'suspended') {
-      try { await audioCtx.resume(); } catch(e) {}
-    }
 
-    // Keep tab awake in background
-    keepAliveOsc = audioCtx.createOscillator();
-    const keepAliveGain = audioCtx.createGain();
-    keepAliveGain.gain.value = 0.0001;
-    keepAliveOsc.connect(keepAliveGain);
-    keepAliveGain.connect(audioCtx.destination);
-    keepAliveOsc.start();
-
-    // Parallel pre-decoding of all audio buffers and video frame streams
-    const [
-      audioData, 
-      bgMusicBuffer, 
-      introAudioBuffer, 
-      outroAudioBuffer,
-      decodedBgFrames,
-      decodedIntroFrames,
-      decodedOutroFrames
-    ] = await Promise.all([
-      fetch(audioUrl).then(r => r.arrayBuffer()).then(b => audioCtx!.decodeAudioData(b)).then(b => trimSilence(audioCtx!, b)),
-      bgMusic ? bgMusic.arrayBuffer().then(b => audioCtx!.decodeAudioData(b)).catch(() => null) : Promise.resolve(null),
-      introVideo ? introVideo.arrayBuffer().then(b => audioCtx!.decodeAudioData(b)).catch(() => null) : Promise.resolve(null),
-      outroVideo ? outroVideo.arrayBuffer().then(b => audioCtx!.decodeAudioData(b)).catch(() => null) : Promise.resolve(null),
-      (bgVideoUrls && bgVideoUrls.length > 0) 
-        ? predecodeVideoFrames(bgVideoUrls[0], width, height, fps, 12) 
-        : Promise.resolve([] as ImageBitmap[]),
-      introVideo ? predecodeVideoFrames(introVideo, width, height, fps, 10) : Promise.resolve([] as ImageBitmap[]),
-      outroVideo ? predecodeVideoFrames(outroVideo, width, height, fps, 10) : Promise.resolve([] as ImageBitmap[])
-    ]);
-
-    bgFrames = decodedBgFrames;
-    introFrames = decodedIntroFrames;
-    outroFrames = decodedOutroFrames;
-
-    const totalSlideshowDuration = audioData.duration;
-    const introDuration = introVideo 
-      ? Math.max(introAudioBuffer?.duration || 0, introFrames.length > 0 ? introFrames.length / fps : 0) 
-      : 0;
-    const outroDuration = outroVideo 
-      ? Math.max(outroAudioBuffer?.duration || 0, outroFrames.length > 0 ? outroFrames.length / fps : 0) 
-      : 0;
-    
-    const totalVideoFrames = Math.max(1, Math.ceil((introDuration + totalSlideshowDuration + outroDuration) * fps));
-
-    // 3. Probing Supported Codecs for 100% Universal Playback (H.264/AAC for MP4, VP9/Opus for WebM)
-    const avcCandidates = [
-      'avc1.4d002a', // Main Profile, Level 4.2
-      'avc1.640028', // High Profile, Level 4.0
-      'avc1.64002a', // High Profile, Level 4.2
-      'avc1.420028', // Baseline Profile, Level 4.0
-      'avc1.42001f', // Baseline Profile, Level 3.1
-      'avc1.42e01f'  // Constrained Baseline
-    ];
-
-    let selectedVideoCodec = '';
-    let selectedHwAccel: 'prefer-hardware' | 'prefer-software' | 'no-preference' = 'prefer-hardware';
-    let isMP4 = false;
-
-    // Check AAC audio support
-    let aacSupported = false;
+    // Near-silent oscillator keeps Chrome from freezing/throttling the tab while it renders in the background.
     try {
-      const aacCheck = await AudioEncoder.isConfigSupported({
-        codec: 'mp4a.40.2',
-        numberOfChannels: 2,
-        sampleRate: 44100,
-        bitrate: 128_000
-      });
-      aacSupported = !!aacCheck.supported;
-    } catch {
-      aacSupported = false;
-    }
+      const liveCtx = getAudioContext();
+      if (liveCtx.state === 'suspended') await liveCtx.resume().catch(() => {});
+      keepAliveOsc = liveCtx.createOscillator();
+      const g = liveCtx.createGain();
+      g.gain.value = 0.0001;
+      keepAliveOsc.connect(g);
+      g.connect(liveCtx.destination);
+      keepAliveOsc.start();
+    } catch {}
 
-    if (aacSupported) {
-      for (const codec of avcCandidates) {
+    // ── 1. Codec selection (decides audio sample rate before we decode anything) ──
+    const avcCandidates = ['avc1.640028', 'avc1.64002a', 'avc1.4d002a', 'avc1.420028', 'avc1.42001f', 'avc1.42e01f'];
+    let selectedVideoCodec = '';
+    let selectedHwAccel: HardwareAcceleration = 'no-preference';
+    let isMP4 = false;
+    let audioSampleRate = 48000;
+
+    for (const rate of [48000, 44100]) {
+      try {
+        const check = await AudioEncoder.isConfigSupported({ codec: 'mp4a.40.2', numberOfChannels: 2, sampleRate: rate, bitrate: 192_000 });
+        if (check.supported) { audioSampleRate = rate; isMP4 = true; break; }
+      } catch {}
+    }
+    if (isMP4) {
+      isMP4 = false;
+      outer: for (const codec of avcCandidates) {
         for (const hw of ['prefer-hardware', 'no-preference', 'prefer-software'] as const) {
           try {
-            const check = await VideoEncoder.isConfigSupported({
-              codec,
-              width,
-              height,
-              bitrate: 8_000_000,
-              framerate: fps,
-              hardwareAcceleration: hw
-            });
-            if (check.supported) {
-              selectedVideoCodec = codec;
-              selectedHwAccel = hw;
-              isMP4 = true;
-              break;
-            }
+            const check = await VideoEncoder.isConfigSupported({ codec, width, height, bitrate: VIDEO_BITRATE, framerate: fps, hardwareAcceleration: hw });
+            if (check.supported) { selectedVideoCodec = codec; selectedHwAccel = hw; isMP4 = true; break outer; }
           } catch {}
         }
-        if (isMP4) break;
       }
     }
-
-    // Fallback to VP9 / WebM if MP4 / AVC is not supported
     if (!isMP4) {
-      const vp9Candidates = ['vp09.00.41.08', 'vp09.00.10.08', 'vp8'];
-      for (const codec of vp9Candidates) {
+      audioSampleRate = 48000; // Opus is always 48 kHz
+      for (const codec of ['vp09.00.41.08', 'vp09.00.10.08', 'vp8']) {
         try {
-          const check = await VideoEncoder.isConfigSupported({
-            codec,
-            width,
-            height,
-            bitrate: 8_000_000,
-            framerate: fps
-          });
-          if (check.supported) {
-            selectedVideoCodec = codec;
-            break;
-          }
+          const check = await VideoEncoder.isConfigSupported({ codec, width, height, bitrate: VIDEO_BITRATE, framerate: fps });
+          if (check.supported) { selectedVideoCodec = codec; break; }
         } catch {}
       }
       if (!selectedVideoCodec) selectedVideoCodec = 'vp09.00.41.08';
     }
 
-    const audioSampleRate = isMP4 ? 44100 : 48000;
-    const audioCodecString = isMP4 ? 'mp4a.40.2' : 'opus';
+    // ── 2. Resolve media + decode audio at the encoder's sample rate ──
+    const [voiceBlob, introBlob, outroBlob, musicBlob] = await Promise.all([
+      resolveMediaBlob(audioUrl),
+      resolveMediaBlob(introVideo),
+      resolveMediaBlob(outroVideo),
+      resolveMediaBlob(bgMusic),
+    ]);
+    if (!voiceBlob) throw new Error('Voiceover audio could not be loaded');
 
+    const trimCtx = new OfflineAudioContext(2, 1, audioSampleRate);
+    const [voiceRaw, introAudio, outroAudio, musicAudio] = await Promise.all([
+      decodeAudioAtRate(voiceBlob, audioSampleRate),
+      decodeAudioAtRate(introBlob, audioSampleRate),
+      decodeAudioAtRate(outroBlob, audioSampleRate),
+      decodeAudioAtRate(musicBlob, audioSampleRate),
+    ]);
+    if (!voiceRaw) throw new Error('Voiceover audio could not be decoded');
+    const voiceAudio = trimSilence(trimCtx as unknown as AudioContext, voiceRaw);
+
+    // ── 3. Load product images, pre-scaled once (sharper + much cheaper per frame) ──
+    const loadedImages = (await Promise.all(allImages.map(img => new Promise<HTMLImageElement | null>((resolve) => {
+      const image = new Image();
+      image.crossOrigin = 'anonymous';
+      image.onload = () => resolve(image.width > 0 && image.height > 0 ? image : null);
+      image.onerror = () => resolve(null);
+      const src = typeof img === 'string' ? img : img?.src;
+      if (!src) return resolve(null);
+      image.src = src.startsWith('data:') || src.startsWith('blob:') ? src : `/api/proxy-image?url=${encodeURIComponent(src)}`;
+    })))).filter((img): img is HTMLImageElement => img !== null);
+
+    for (const img of loadedImages) {
+      // Largest size the motion engine will ever draw this image at.
+      const s = Math.min((width * 0.86) / img.width, (height * 0.86) / img.height) * KEN_BURNS_MAX_ZOOM;
+      const rw = Math.max(1, Math.round(img.width * s));
+      const rh = Math.max(1, Math.round(img.height * s));
+      try {
+        slideBitmaps.push(await createImageBitmap(img, { resizeWidth: rw, resizeHeight: rh, resizeQuality: 'high' }));
+      } catch {
+        slideBitmaps.push(await createImageBitmap(img));
+      }
+    }
+
+    // ── 4. Frame-exact timeline ──
+    const slideDurationRaw = voiceAudio.duration;
+    const NS = Math.max(1, Math.round(slideDurationRaw * fps));
+    const slideDuration = NS / fps;
+
+    // B-roll: up to 4 clips, each covering an equal share of the slideshow.
+    const brollGroups = groupBrollCandidates(bgVideoUrls || [], 4);
+    const brollIsMain = slideBitmaps.length === 0;
+    const brollScale = brollIsMain ? 1 : 2 / 3; // B-roll behind product shots is dimmed — 720p is plenty
+    const brollW = Math.round((width * brollScale) / 2) * 2;
+    const brollH = Math.round((height * brollScale) / 2) * 2;
+    // (B-roll clips are extracted at a fixed 20 s and loop seamlessly to fill each segment.)
+
+    onProgress(0, 'preparing footage');
+    const [introSeq, outroSeq, ...brollSeqsRaw] = await Promise.all([
+      introBlob ? prepareFrameSequence(typeof introVideo === 'string' ? introVideo : introBlob, { width, height, fps, maxDuration: 60, fit: 'contain-blur' }, introBlob) : Promise.resolve(null),
+      outroBlob ? prepareFrameSequence(typeof outroVideo === 'string' ? outroVideo : outroBlob, { width, height, fps, maxDuration: 60, fit: 'contain-blur' }, outroBlob) : Promise.resolve(null),
+      ...brollGroups.map(async (candidates) => {
+        // Highest resolution first; fall back when a variant 404s or fails to decode.
+        for (const u of candidates) {
+          const seq = await prepareFrameSequence(u, { width: brollW, height: brollH, fps, maxDuration: 20 /* fixed so the server cache hits across videos & channels (was per-video -> re-extracted every render) */, fit: 'cover', quality: brollIsMain ? 3 : 4, maxCache: 24 }).catch(() => null);
+          if (seq && seq.frameCount > 1) return seq;
+          seq?.close();
+        }
+        return null;
+      }),
+    ]);
+    if (introSeq) sequences.push(introSeq);
+    if (outroSeq) sequences.push(outroSeq);
+    const brollSeqs = brollSeqsRaw.filter((s): s is FrameSequence => !!s && s.frameCount > 1);
+    sequences.push(...brollSeqs);
+
+    const introDur = introBlob ? Math.max(introSeq?.duration || 0, introAudio?.duration || 0) : 0;
+    const outroDur = outroBlob ? Math.max(outroSeq?.duration || 0, outroAudio?.duration || 0) : 0;
+    const NI = Math.round(introDur * fps);
+    const NO = Math.round(outroDur * fps);
+    const totalFrames = NI + NS + NO;
+    const XF_INTRO = NI > 0 ? Math.min(Math.round(fps * 0.5), Math.floor(NI / 4)) : 0;
+    const XF_OUTRO = NO > 0 ? Math.min(Math.round(fps * 0.5), Math.floor(NO / 4)) : 0;
+
+    // ── 5. Audio master mix ──
+    const sr = audioSampleRate;
+    const masterLength = Math.max(1, Math.ceil((totalFrames / fps) * sr));
+    const masterL = new Float32Array(masterLength);
+    const masterR = new Float32Array(masterLength);
+    const slideStartSample = Math.round((NI / fps) * sr);
+    const outroStartSample = Math.round(((NI + NS) / fps) * sr);
+
+    const mixIn = (src: AudioBuffer | null, offset: number, maxLen: number, gain = 1) => {
+      if (!src) return;
+      const L = src.getChannelData(0);
+      const R = src.getChannelData(src.numberOfChannels > 1 ? 1 : 0);
+      const n = Math.min(src.length, maxLen, masterLength - offset);
+      const fade = Math.min(Math.round(sr * 0.015), Math.floor(n / 2)); // 15 ms de-click
+      for (let i = 0; i < n; i++) {
+        let g = gain;
+        if (i < fade) g *= i / fade;
+        else if (i > n - fade) g *= (n - i) / fade;
+        masterL[offset + i] += L[i] * g;
+        masterR[offset + i] += R[i] * g;
+      }
+    };
+
+    mixIn(introAudio, 0, masterLength);
+    mixIn(voiceAudio, slideStartSample, outroStartSample - slideStartSample);
+    mixIn(outroAudio, outroStartSample, masterLength - outroStartSample);
+
+    if (musicAudio && bgMusicVolume > 0) {
+      // Voice envelope (10 ms blocks) → smooth ducking curve so music never fights the narration.
+      const vL = voiceAudio.getChannelData(0);
+      const block = Math.round(sr * 0.01);
+      const nBlocks = Math.ceil(voiceAudio.length / block);
+      const duck = new Float32Array(nBlocks);
+      let env = 0;
+      for (let b = 0; b < nBlocks; b++) {
+        let sum = 0;
+        const s0 = b * block, s1 = Math.min(voiceAudio.length, s0 + block);
+        for (let i = s0; i < s1; i++) sum += vL[i] * vL[i];
+        const active = Math.sqrt(sum / Math.max(1, s1 - s0)) > 0.02 ? 1 : 0;
+        env = active > env ? env + (active - env) * 0.35 : env + (active - env) * 0.04; // fast attack, slow release
+        duck[b] = env;
+      }
+      const mL = musicAudio.getChannelData(0);
+      const mR = musicAudio.getChannelData(musicAudio.numberOfChannels > 1 ? 1 : 0);
+      const mLen = musicAudio.length;
+      const span = outroStartSample - slideStartSample;
+      const fadeIn = Math.round(sr * 1.5);
+      const fadeOut = Math.min(Math.round(sr * 3), Math.floor(span / 3));
+      const base = Math.max(0, Math.min(1, bgMusicVolume));
+      for (let i = 0; i < span; i++) {
+        let g = base * (1 - 0.55 * duck[Math.min(nBlocks - 1, Math.floor(i / block))]);
+        if (i < fadeIn) g *= i / fadeIn;
+        if (i > span - fadeOut) g *= (span - i) / fadeOut;
+        const mi = i % mLen;
+        masterL[slideStartSample + i] += mL[mi] * g;
+        masterR[slideStartSample + i] += mR[mi] * g;
+      }
+    }
+
+    // Soft limiter: transparent below 0.8, smooth knee up to a -1 dBFS ceiling
+    // (headroom so AAC encoding never overshoots into clipping).
+    const limit = (x: number) => {
+      const a = Math.abs(x);
+      if (a <= 0.8) return x;
+      return Math.sign(x) * (0.8 + 0.09 * Math.tanh((a - 0.8) / 0.09));
+    };
+    for (let i = 0; i < masterLength; i++) {
+      masterL[i] = limit(masterL[i]);
+      masterR[i] = limit(masterR[i]);
+    }
+
+    // ── 6. Encoders + muxer ──
     let muxerTarget: any;
     if (isMP4) {
       muxerTarget = directStream ? new MP4FileTarget(directStream as any) : new MP4Target();
       muxer = new MP4Muxer({
         target: muxerTarget,
         video: { codec: 'avc', width, height, frameRate: fps },
-        audio: { codec: 'aac', sampleRate: 44100, numberOfChannels: 2 },
+        audio: { codec: 'aac', sampleRate: audioSampleRate, numberOfChannels: 2 },
         fastStart: 'in-memory',
-        firstTimestampBehavior: 'offset'
+        firstTimestampBehavior: 'offset',
       });
     } else {
       muxerTarget = directStream ? new WebMFileTarget(directStream as any) : new WebMTarget();
@@ -2168,44 +2565,37 @@ export const renderVideoWebCodecs = async (
         target: muxerTarget,
         video: { codec: 'V_VP9', width, height, frameRate: fps },
         audio: { codec: 'A_OPUS', sampleRate: audioSampleRate, numberOfChannels: 2 },
-        firstTimestampBehavior: 'offset'
+        firstTimestampBehavior: 'offset',
       });
     }
 
     videoEncoder = new VideoEncoder({
       output: (chunk, metadata) => muxer.addVideoChunk(chunk, metadata),
-      error: (e) => {
-        console.error("VideoEncoder error:", e);
-        encoderError = e;
-      }
+      error: (e) => { console.error('VideoEncoder error:', e); encoderError = e; },
     });
-
     videoEncoder.configure({
       codec: selectedVideoCodec,
       width,
       height,
-      bitrate: 8_000_000,
+      bitrate: VIDEO_BITRATE,
       framerate: fps,
       latencyMode: 'quality',
-      hardwareAcceleration: selectedHwAccel
+      hardwareAcceleration: selectedHwAccel,
+      ...(isMP4 ? { avc: { format: 'avc' as const } } : {}),
     });
 
     audioEncoder = new AudioEncoder({
       output: (chunk, metadata) => muxer.addAudioChunk(chunk, metadata),
-      error: (e) => {
-        console.error("AudioEncoder error:", e);
-        encoderError = e;
-      }
+      error: (e) => { console.error('AudioEncoder error:', e); encoderError = e; },
     });
-
     audioEncoder.configure({
-      codec: audioCodecString,
+      codec: isMP4 ? 'mp4a.40.2' : 'opus',
       numberOfChannels: 2,
       sampleRate: audioSampleRate,
-      bitrate: 128_000
+      bitrate: 192_000,
     });
 
-    // 4. Load Images & Prepare Assets
+    // ── 7. Overlay assets ──
     const qrDataUrl = showQRCode && affiliateLink ? await generateQRCode(affiliateLink, true) : '';
     let preloadedQrImage: HTMLImageElement | null = null;
     if (qrDataUrl) {
@@ -2216,334 +2606,304 @@ export const renderVideoWebCodecs = async (
         img.src = qrDataUrl;
       });
     }
+    const theme = VIDEO_THEMES[videoThemeIndex % VIDEO_THEMES.length];
 
-    const loadedImages = (await Promise.all(allImages.map(img => {
-      return new Promise<HTMLImageElement | null>((resolve) => {
-        const image = new Image();
-        image.crossOrigin = "anonymous";
-        image.onload = () => {
-          if (image.width === 0 || image.height === 0) resolve(null);
-          else resolve(image);
-        };
-        image.onerror = () => resolve(null);
-        image.src = img.src.startsWith('data:') ? img.src : `/api/proxy-image?url=${encodeURIComponent(img.src)}`;
-      });
-    }))).filter((img): img is HTMLImageElement => img !== null);
-
-    // Warm up first background blur canvas
-    if (loadedImages.length > 0 && bgCtx1) {
-      updateCachedBg(bgCtx1, loadedImages[0]);
-      cachedBgImg1 = loadedImages[0];
-    }
-
-    // 5. Audio Master Mixing
-    const masterLength = Math.max(1, Math.ceil((introDuration + totalSlideshowDuration + outroDuration) * audioSampleRate));
-    const masterL = new Float32Array(masterLength);
-    const masterR = new Float32Array(masterLength);
-
-    const mixIntoBuffer = (source: AudioBuffer | null, offsetSeconds: number) => {
-      if (!source) return;
-      const offsetSamples = Math.floor(offsetSeconds * audioSampleRate);
-      for (let channel = 0; channel < source.numberOfChannels; channel++) {
-        const targetHalf = channel === 0 ? masterL : masterR;
-        const sourceData = source.getChannelData(channel);
-        for (let i = 0; i < masterLength - offsetSamples; i++) {
-          if (i >= sourceData.length) break;
-          targetHalf[i + offsetSamples] += sourceData[i];
-        }
-      }
+    // Blurred-image backgrounds (used when there is no B-roll)
+    bgCanvas1 = document.createElement('canvas');
+    bgCanvas1.width = width; bgCanvas1.height = height;
+    bgCanvas2 = document.createElement('canvas');
+    bgCanvas2.width = width; bgCanvas2.height = height;
+    layerCanvas = document.createElement('canvas');
+    layerCanvas.width = width; layerCanvas.height = height;
+    const layerCtx = layerCanvas.getContext('2d', { willReadFrequently: cpuCanvas });
+    if (layerCtx) { layerCtx.imageSmoothingEnabled = true; layerCtx.imageSmoothingQuality = 'high'; }
+    const bgCtx1 = bgCanvas1.getContext('2d', { alpha: false, willReadFrequently: cpuCanvas })!;
+    const bgCtx2 = bgCanvas2.getContext('2d', { alpha: false, willReadFrequently: cpuCanvas })!;
+    let cachedBg1: ImageBitmap | null = null;
+    let cachedBg2: ImageBitmap | null = null;
+    const paintBlurBg = (bctx: CanvasRenderingContext2D, img: ImageBitmap) => {
+      bctx.fillStyle = '#18181b';
+      bctx.fillRect(0, 0, width, height);
+      bctx.filter = 'blur(28px) brightness(0.35)';
+      const s = Math.max(width / img.width, height / img.height) * 1.1;
+      bctx.drawImage(img, (width - img.width * s) / 2, (height - img.height * s) / 2, img.width * s, img.height * s);
+      bctx.filter = 'none';
     };
 
-    mixIntoBuffer(introAudioBuffer, 0);
-    mixIntoBuffer(audioData, introDuration);
-    mixIntoBuffer(outroAudioBuffer, introDuration + totalSlideshowDuration);
-
-    if (bgMusicBuffer) {
-      const bgVol = 0.25;
-      for (let i = 0; i < masterLength; i++) {
-        const bgIdx = i % bgMusicBuffer.length;
-        masterL[i] += bgMusicBuffer.getChannelData(0)[bgIdx] * bgVol;
-        masterR[i] += bgMusicBuffer.getChannelData(1 % bgMusicBuffer.numberOfChannels)[bgIdx] * bgVol;
-      }
-    }
-
-    // 6. Ultra-Reliable Frame & Audio Submission
-    onProgress(0, 'rendering');
-
+    // ── 8. Frame composition ──
     const timePerImage = 4;
-    const fadeDuration = 0.5;
-    const easeInOutSine = (x: number) => -(Math.cos(Math.PI * x) - 1) / 2;
+    const fadeDuration = 0.6;
 
-    const drawIntroFrame = (frameIdx: number, elapsed: number) => {
-      if (introFrames.length > 0) {
-        const bmp = introFrames[Math.min(frameIdx, introFrames.length - 1)];
-        ctx.drawImage(bmp, 0, 0, width, height);
-        drawFilmGrain(ctx, canvas!, elapsed);
-      } else {
-        drawAutoIntro(ctx, canvas!, elapsed, channelName, videoFormat);
+    /** Frames needed from a looping clip at local time t, with a crossfaded loop seam. */
+    const loopLayers = (seq: FrameSequence, t: number): { idx: number; alpha: number }[] => {
+      const L = seq.frameCount;
+      const n = Math.max(0, Math.floor(t * fps + 1e-6));
+      if (n < L && L < fps * 2) return [{ idx: n, alpha: 1 }];
+      const X = Math.max(1, Math.min(Math.round(fps * 0.8), Math.floor(L / 3)));
+      const P = Math.max(1, L - X);
+      if (n < P) return [{ idx: n, alpha: 1 }];
+      const pass = Math.floor(n / P);
+      const m = n % P;
+      if (pass > 0 && m < X) {
+        return [{ idx: m, alpha: 1 }, { idx: P + m, alpha: 1 - (m + 1) / (X + 1) }];
       }
+      return [{ idx: m, alpha: 1 }];
     };
 
-    const drawOutroFrame = (frameIdx: number, elapsed: number) => {
-      if (outroFrames.length > 0) {
-        const bmp = outroFrames[Math.min(frameIdx, outroFrames.length - 1)];
-        ctx.drawImage(bmp, 0, 0, width, height);
-        drawFilmGrain(ctx, canvas!, elapsed);
-      } else {
-        ctx.fillStyle = '#18181b';
-        ctx.fillRect(0, 0, width, height);
-        drawFilmGrain(ctx, canvas!, elapsed);
+    const brollLayers = (elapsed: number): { seq: FrameSequence; idx: number; alpha: number }[] => {
+      if (brollSeqs.length === 0) return [];
+      const seg = slideDuration / brollSeqs.length;
+      const c = Math.min(brollSeqs.length - 1, Math.floor(elapsed / seg));
+      const local = elapsed - c * seg;
+      const layers = loopLayers(brollSeqs[c], local).map(l => ({ seq: brollSeqs[c], ...l }));
+      const CF = 0.8;
+      if (c > 0 && local < CF) {
+        // Crossfade from the previous clip, which keeps playing underneath.
+        const prev = brollSeqs[c - 1];
+        const a = easeInOutSine(local / CF);
+        const prevLayers = loopLayers(prev, local + seg).map(l => ({ seq: prev, ...l }));
+        // previous at full, current fading in on top
+        return [...prevLayers, ...layers.map(l => ({ ...l, alpha: l.alpha * a }))];
       }
+      return layers;
     };
 
-    const drawSlideshowFrame = (frameIdx: number, elapsed: number) => {
-      if (bgFrames.length > 0) {
-        // Stock video footage background (instant texture lookup)
-        const bgBmp = bgFrames[frameIdx % bgFrames.length];
-        ctx.drawImage(bgBmp, 0, 0, width, height);
-        ctx.fillStyle = 'rgba(0,0,0,0.35)';
-        ctx.fillRect(0, 0, width, height);
-      } else {
-        // High-speed cached blurred image background
-        if (loadedImages.length > 0 && bgCanvas1) {
-          const imgIndex = Math.floor(elapsed / timePerImage) % loadedImages.length;
-          const currentImg = loadedImages[imgIndex];
-          if (cachedBgImg1 !== currentImg) {
-            updateCachedBg(bgCtx1!, currentImg);
-            cachedBgImg1 = currentImg;
-          }
-          ctx.drawImage(bgCanvas1, 0, 0);
-        } else {
-          ctx.fillStyle = '#18181b';
-          ctx.fillRect(0, 0, width, height);
+    const drawBitmapCover = (bmp: ImageBitmap, alpha: number) => {
+      ctx.globalAlpha = alpha;
+      ctx.drawImage(bmp, 0, 0, width, height);
+      ctx.globalAlpha = 1;
+    };
+
+    const ensureSlideshow = async (elapsed: number) => {
+      const layers = brollLayers(elapsed);
+      const bySeq = new Map<FrameSequence, number[]>();
+      layers.forEach(l => bySeq.set(l.seq, [...(bySeq.get(l.seq) || []), l.idx]));
+      await Promise.all([...bySeq.entries()].map(([s, ids]) => s.ensure(ids)));
+      return layers;
+    };
+
+    const drawSlideshow = (elapsed: number, layers: { seq: FrameSequence; idx: number; alpha: number }[]) => {
+      ctx.globalAlpha = 1;
+      ctx.filter = 'none';
+      ctx.shadowBlur = 0;
+      ctx.shadowColor = 'transparent';
+
+      const n = slideBitmaps.length;
+      const slideIdx = Math.floor(elapsed / timePerImage);
+      const timeIntoSlide = elapsed - slideIdx * timePerImage;
+      const img = n > 0 ? slideBitmaps[slideIdx % n] : null;
+      const nextImg = n > 1 ? slideBitmaps[(slideIdx + 1) % n] : null;
+      const inFade = !!nextImg && timeIntoSlide >= timePerImage - fadeDuration && elapsed + (timePerImage - timeIntoSlide) < slideDuration;
+      const fadeA = inFade ? easeInOutSine((timeIntoSlide - (timePerImage - fadeDuration)) / fadeDuration) : 0;
+
+      // Background
+      if (layers.length > 0) {
+        for (const l of layers) {
+          const bmp = l.seq.get(l.idx);
+          if (bmp) drawBitmapCover(bmp, l.alpha);
         }
+        ctx.fillStyle = brollIsMain ? 'rgba(0,0,0,0.12)' : 'rgba(0,0,0,0.38)';
+        ctx.fillRect(0, 0, width, height);
+      } else if (img) {
+        if (cachedBg1 !== img) { paintBlurBg(bgCtx1, img); cachedBg1 = img; }
+        ctx.drawImage(bgCanvas1!, 0, 0);
+        if (inFade && nextImg) {
+          if (cachedBg2 !== nextImg) { paintBlurBg(bgCtx2, nextImg); cachedBg2 = nextImg; }
+          ctx.globalAlpha = fadeA;
+          ctx.drawImage(bgCanvas2!, 0, 0);
+          ctx.globalAlpha = 1;
+        }
+      } else {
+        ctx.fillStyle = '#0b0f19';
+        ctx.fillRect(0, 0, width, height);
       }
 
-      // Ultra-Smooth, Rock-Solid Ken Burns Motion
-      if (loadedImages.length > 0) {
-        const imgIndex = Math.floor(elapsed / timePerImage) % loadedImages.length;
-        const nextImgIndex = (imgIndex + 1) % loadedImages.length;
-        const img = loadedImages[imgIndex];
-        const nextImg = loadedImages[nextImgIndex];
-
-        const timeIntoSlide = elapsed % timePerImage;
-        const rect1 = getKenBurnsTransform(
-          imgIndex,
-          timeIntoSlide,
-          timePerImage,
-          width,
-          height,
-          img.width,
-          img.height
-        );
-        // Draw crisp foreground product image with clean studio shadow for high-end depth
+      // Product shot(s) with gentle continuous camera motion + cross-dissolve
+      const drawProduct = (bmp: ImageBitmap, index: number, t: number, alpha: number) => {
+        const r = getKenBurnsTransform(index, t, timePerImage, width, height, bmp.width / KEN_BURNS_MAX_ZOOM, bmp.height / KEN_BURNS_MAX_ZOOM);
         ctx.save();
-        ctx.shadowColor = 'rgba(0, 0, 0, 0.40)';
-        ctx.shadowBlur = 24;
-        ctx.shadowOffsetY = 6;
-        ctx.drawImage(img, rect1.x, rect1.y, rect1.w, rect1.h);
+        ctx.globalAlpha = alpha;
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+        ctx.shadowBlur = 28;
+        ctx.shadowOffsetY = 8;
+        ctx.drawImage(bmp, r.x, r.y, r.w, r.h);
         ctx.restore();
-
-        // Cross-fade to next image at end of slide (seamless alignment at time 0)
-        if (timeIntoSlide >= (timePerImage - fadeDuration) && loadedImages.length > 1) {
-          let alpha = (timeIntoSlide - (timePerImage - fadeDuration)) / fadeDuration;
-          alpha = easeInOutSine(alpha);
-
-          if (bgFrames.length === 0 && bgCanvas2) {
-            if (cachedBgImg2 !== nextImg) {
-              updateCachedBg(bgCtx2!, nextImg);
-              cachedBgImg2 = nextImg;
-            }
-            ctx.globalAlpha = alpha;
-            ctx.drawImage(bgCanvas2, 0, 0);
-          }
-
-          ctx.globalAlpha = alpha;
-          const rect2 = getKenBurnsTransform(
-            nextImgIndex,
-            0,
-            timePerImage,
-            width,
-            height,
-            nextImg.width,
-            nextImg.height
-          );
-          ctx.save();
-          ctx.shadowColor = 'rgba(0, 0, 0, 0.40)';
-          ctx.shadowBlur = 24;
-          ctx.shadowOffsetY = 6;
-          ctx.drawImage(nextImg, rect2.x, rect2.y, rect2.w, rect2.h);
-          ctx.restore();
-          ctx.globalAlpha = 1.0;
-        }
+      };
+      if (img && inFade && nextImg && layerCtx) {
+        // True dissolve: out*(1-a) + in*a, composed on a transparent layer so the outgoing
+        // image's edges also fade (previously a larger outgoing photo stayed fully visible
+        // around the incoming one and then vanished in a single frame).
+        const r1 = getKenBurnsTransform(slideIdx, timeIntoSlide, timePerImage, width, height, img.width / KEN_BURNS_MAX_ZOOM, img.height / KEN_BURNS_MAX_ZOOM);
+        const r2 = getKenBurnsTransform(slideIdx + 1, 0, timePerImage, width, height, nextImg.width / KEN_BURNS_MAX_ZOOM, nextImg.height / KEN_BURNS_MAX_ZOOM);
+        layerCtx.globalCompositeOperation = 'source-over';
+        layerCtx.globalAlpha = 1;
+        layerCtx.clearRect(0, 0, width, height);
+        layerCtx.globalAlpha = 1 - fadeA;
+        layerCtx.drawImage(img, r1.x, r1.y, r1.w, r1.h);
+        layerCtx.globalCompositeOperation = 'lighter';
+        layerCtx.globalAlpha = fadeA;
+        layerCtx.drawImage(nextImg, r2.x, r2.y, r2.w, r2.h);
+        layerCtx.globalCompositeOperation = 'source-over';
+        layerCtx.globalAlpha = 1;
+        ctx.save();
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+        ctx.shadowBlur = 28;
+        ctx.shadowOffsetY = 8;
+        ctx.drawImage(layerCanvas!, 0, 0);
+        ctx.restore();
+      } else if (img) {
+        drawProduct(img, slideIdx, timeIntoSlide, 1);
       }
 
-      drawRichOverlay(
-        ctx, 
-        canvas!, 
-        elapsed, 
-        timePerImage, 
-        videoFormat, 
-        productFeatures, 
-        preloadedQrImage, 
-        showSocialOverlay, 
-        totalSlideshowDuration, 
-        channelName, 
-        VIDEO_THEMES[videoThemeIndex % VIDEO_THEMES.length], 
-        ctaVariant, 
-        overlayLayout
-      );
+      drawRichOverlay(ctx, canvas!, elapsed, timePerImage, videoFormat, productFeatures, preloadedQrImage, showSocialOverlay, slideDuration, channelName, theme, ctaVariant, overlayLayout, formatLinkLabel(affiliateLink));
     };
 
-    // Sequential 1024-sample audio chunk encoder
-    const AUDIO_CHUNK_SIZE = 1024;
-    const totalAudioChunks = Math.ceil(masterLength / AUDIO_CHUNK_SIZE);
-    let submittedAudioChunks = 0;
-
-    const sendAudioChunk = (chunkIndex: number) => {
-      const startSample = chunkIndex * AUDIO_CHUNK_SIZE;
-      const endSample = Math.min(startSample + AUDIO_CHUNK_SIZE, masterLength);
-      const frameCount = endSample - startSample;
-      if (frameCount <= 0) return;
-
-      const interleaved = new Float32Array(frameCount * 2);
-      for (let j = 0; j < frameCount; j++) {
-        interleaved[j * 2] = masterL[startSample + j] || 0;
-        interleaved[j * 2 + 1] = masterR[startSample + j] || 0;
-      }
-
-      const timestampUs = Math.round((startSample / audioSampleRate) * 1_000_000);
-      const audioDataChunk = new AudioData({
-        format: 'f32',
+    // ── 9. Encode loop ──
+    onProgress(0, 'rendering');
+    const AUDIO_CHUNK = 1024;
+    const totalAudioChunks = Math.ceil(masterLength / AUDIO_CHUNK);
+    let sentAudio = 0;
+    const sendAudioChunk = (k: number) => {
+      const s0 = k * AUDIO_CHUNK;
+      const s1 = Math.min(s0 + AUDIO_CHUNK, masterLength);
+      const count = s1 - s0;
+      if (count <= 0) return;
+      // Planar f32: one copy, no interleave loop.
+      const planar = new Float32Array(count * 2);
+      planar.set(masterL.subarray(s0, s1), 0);
+      planar.set(masterR.subarray(s0, s1), count);
+      const ad = new AudioData({
+        format: 'f32-planar',
         sampleRate: audioSampleRate,
-        numberOfFrames: frameCount,
+        numberOfFrames: count,
         numberOfChannels: 2,
-        timestamp: timestampUs,
-        data: interleaved
+        timestamp: Math.round((s0 / audioSampleRate) * 1_000_000),
+        data: planar,
       });
-
-      audioEncoder!.encode(audioDataChunk);
-      audioDataChunk.close();
+      audioEncoder!.encode(ad);
+      ad.close();
     };
 
-    const frameDurationUs = Math.round(timePerFrame * 1_000_000);
+    const waitForEncoder = async () => {
+      while ((videoEncoder!.encodeQueueSize > 12 || audioEncoder!.encodeQueueSize > 48) && !encoderError) {
+        await new Promise<void>((resolve) => {
+          let done = false;
+          const finish = () => { if (!done) { done = true; resolve(); } };
+          try { videoEncoder!.addEventListener('dequeue', finish, { once: true } as any); } catch {}
+          yieldToEventLoop().then(() => setTimeout(finish, 4));
+        });
+      }
+    };
 
-    for (let i = 0; i < totalVideoFrames; i++) {
+    const frameDurationUs = Math.round(1_000_000 / fps);
+    const finalSlideElapsed = Math.max(0, slideDuration - 1 / fps);
+
+    // Performance accounting (printed to the server terminal when the render finishes).
+    const perf = { io: 0, draw: 0, submit: 0, encWait: 0, t0: performance.now() };
+    const io = async <T,>(p: Promise<T>): Promise<T> => { const t = performance.now(); const r = await p; perf.io += performance.now() - t; return r; };
+    const ensureSlideshowTimed = (e: number) => io(ensureSlideshow(e));
+
+    for (let i = 0; i < totalFrames; i++) {
       if (encoderError) throw encoderError;
+      const tFrame = performance.now();
+      const ioBefore = perf.io;
 
-      const timestamp = i * timePerFrame;
-      const timestampUs = Math.round(timestamp * 1_000_000);
-
-      if (timestamp < introDuration) {
-        drawIntroFrame(i, timestamp);
-      } else if (timestamp < (introDuration + totalSlideshowDuration)) {
-        const slideElapsed = timestamp - introDuration;
-        const slideFrameIdx = i - Math.floor(introDuration * fps);
-        drawSlideshowFrame(slideFrameIdx, slideElapsed);
+      if (i < NI) {
+        // INTRO (+ dissolve into the first slideshow frame)
+        const blendStart = NI - XF_INTRO;
+        if (introSeq) await io(introSeq.ensure([i]));
+        let introAlpha = 1;
+        if (XF_INTRO > 0 && i >= blendStart) {
+          const layers = await ensureSlideshowTimed(0);
+          drawSlideshow(0, layers);
+          introAlpha = 1 - easeInOutSine((i - blendStart + 1) / (XF_INTRO + 1));
+        }
+        const bmp = introSeq?.get(i);
+        if (bmp) drawBitmapCover(bmp, introAlpha);
+        else if (introAlpha === 1) drawAutoIntro(ctx, canvas, i / fps, channelName, videoFormat);
+      } else if (i < NI + NS) {
+        const elapsed = (i - NI) / fps;
+        const layers = await ensureSlideshowTimed(elapsed);
+        drawSlideshow(elapsed, layers);
       } else {
-        const outroElapsed = timestamp - introDuration - totalSlideshowDuration;
-        const outroFrameIdx = i - Math.floor((introDuration + totalSlideshowDuration) * fps);
-        drawOutroFrame(outroFrameIdx, outroElapsed);
+        // OUTRO (dissolving in over the last slideshow frame)
+        const o = i - NI - NS;
+        if (outroSeq) await io(outroSeq.ensure([o]));
+        let outroAlpha = 1;
+        if (XF_OUTRO > 0 && o < XF_OUTRO) {
+          const layers = await ensureSlideshowTimed(finalSlideElapsed);
+          drawSlideshow(finalSlideElapsed, layers);
+          outroAlpha = easeInOutSine((o + 1) / (XF_OUTRO + 1));
+        }
+        const bmp = outroSeq?.get(o);
+        if (bmp) drawBitmapCover(bmp, outroAlpha);
+        else if (outroAlpha === 1) { ctx.fillStyle = '#0b0f19'; ctx.fillRect(0, 0, width, height); }
       }
 
-      // Submit video frame
-      const frame = new VideoFrame(canvas, { timestamp: timestampUs, duration: frameDurationUs });
-      const keyFrame = i % (fps * 2) === 0; // Keyframe every 2 seconds
-      videoEncoder.encode(frame, { keyFrame });
+      const tDrawn = performance.now();
+      perf.draw += (tDrawn - tFrame) - (perf.io - ioBefore);
+      // Snapshot the canvas into an ImageBitmap and encode THAT. Measured on this laptop:
+      // VideoFrame(canvas) stalls Chrome's GPU->encoder path to ~18 fps under sustained load,
+      // while VideoFrame(ImageBitmap) holds ~144 fps for thousands of frames.
+      const snapshot = await createImageBitmap(canvas);
+      const frame = new VideoFrame(snapshot, { timestamp: i * frameDurationUs, duration: frameDurationUs });
+      videoEncoder.encode(frame, { keyFrame: i % (fps * 2) === 0 });
       frame.close();
+      snapshot.close();
 
-      // Submit audio chunks proportionally
-      const targetAudioChunks = Math.min(
-        totalAudioChunks,
-        Math.ceil(((i + 1) / totalVideoFrames) * totalAudioChunks)
-      );
-      while (submittedAudioChunks < targetAudioChunks) {
-        sendAudioChunk(submittedAudioChunks);
-        submittedAudioChunks++;
-      }
+      const targetAudio = Math.min(totalAudioChunks, Math.ceil(((i + 1) / totalFrames) * totalAudioChunks));
+      while (sentAudio < targetAudio) sendAudioChunk(sentAudio++);
+      const tSubmitted = performance.now();
+      perf.submit += tSubmitted - tDrawn;
 
-      // Backpressure to prevent unbounded memory growth
-      while (videoEncoder.encodeQueueSize > 30 || audioEncoder.encodeQueueSize > 30) {
-        if (encoderError) throw encoderError;
-        await new Promise(r => setTimeout(r, 1));
-      }
+      await waitForEncoder();
+      perf.encWait += performance.now() - tSubmitted;
+      await applyRenderPacing(i, fps, perf.t0);
 
-      // Smooth progress update & UI yielding every 30 frames
-      if (i % 30 === 0 || i === totalVideoFrames - 1) {
-        onProgress(Math.round((i / totalVideoFrames) * 100), 'rendering');
-        await new Promise(r => setTimeout(r, 0));
+      if (i % 15 === 0 || i === totalFrames - 1) {
+        onProgress(Math.round((i / totalFrames) * 100), 'rendering');
+        await yieldToEventLoop();
       }
     }
-
-    // Submit any remaining audio chunks to guarantee 100% audio coverage
-    while (submittedAudioChunks < totalAudioChunks) {
-      sendAudioChunk(submittedAudioChunks);
-      submittedAudioChunks++;
-    }
-
-    try { keepAliveOsc.stop(); } catch(e) {}
+    while (sentAudio < totalAudioChunks) sendAudioChunk(sentAudio++);
 
     if (encoderError) throw encoderError;
-
     onProgress(100, 'finalizing');
+    {
+      const wall = (performance.now() - perf.t0) / 1000;
+      const pct = (ms: number) => `${Math.round((ms / 1000 / Math.max(wall, 0.001)) * 100)}%`;
+      reportRenderStats(
+        `${totalFrames} frames (${(totalFrames / fps).toFixed(0)}s video) in ${wall.toFixed(0)}s = ${(totalFrames / wall).toFixed(1)} fps (${((totalFrames / fps) / wall).toFixed(2)}x realtime) | ` +
+        `drawing ${pct(perf.draw)}, frame loading ${pct(perf.io)}, encode submit ${pct(perf.submit)}, waiting on encoder ${pct(perf.encWait)} | ` +
+        `encoder ${selectedVideoCodec} (${selectedHwAccel}) | canvas: ${cpuCanvas ? 'cpu' : 'gpu'} | GPU: ${getGpuName()} | intensity: ${renderIntensity}`
+      );
+    }
 
-    const flushWithTimeout = (promise: Promise<void>, label: string, ms = 30000) => {
-      return Promise.race([
-        promise,
-        new Promise<void>((_, reject) => setTimeout(() => reject(new Error(`${label} flush timed out after ${ms/1000}s`)), ms))
-      ]);
-    };
-
+    const flushWithTimeout = (p: Promise<void>, label: string, ms = 60000) => Promise.race([
+      p,
+      new Promise<void>((_, reject) => setTimeout(() => reject(new Error(`${label} flush timed out after ${ms / 1000}s`)), ms)),
+    ]);
     await Promise.all([
       flushWithTimeout(videoEncoder.flush(), 'VideoEncoder'),
-      flushWithTimeout(audioEncoder.flush(), 'AudioEncoder')
+      flushWithTimeout(audioEncoder.flush(), 'AudioEncoder'),
     ]);
-
     muxer.finalize();
 
-    if (directStream) {
-      return null;
-    }
-
+    if (directStream) return null;
     return new Blob([muxerTarget.buffer], { type: isMP4 ? 'video/mp4' : 'video/webm' });
-
   } catch (err: any) {
-    console.error("WebCodecs Export Error:", err);
+    console.error('WebCodecs Export Error:', err);
     throw err;
   } finally {
-    // Complete resource deallocation
-    bgFrames.forEach(b => { try { b.close(); } catch(e) {} });
-    introFrames.forEach(b => { try { b.close(); } catch(e) {} });
-    outroFrames.forEach(b => { try { b.close(); } catch(e) {} });
-    bgFrames.length = 0;
-    introFrames.length = 0;
-    outroFrames.length = 0;
-
-    if (keepAliveOsc) {
-      try { keepAliveOsc.stop(); } catch(e) {}
-    }
-    if (videoEncoder && videoEncoder.state !== 'closed') {
-      try { videoEncoder.close(); } catch(e) {}
-    }
-    if (audioEncoder && audioEncoder.state !== 'closed') {
-      try { audioEncoder.close(); } catch(e) {}
-    }
-    if (canvas) {
-      canvas.width = 0;
-      canvas.height = 0;
-    }
-    if (bgCanvas1) {
-      bgCanvas1.width = 0;
-      bgCanvas1.height = 0;
-    }
-    if (bgCanvas2) {
-      bgCanvas2.width = 0;
-      bgCanvas2.height = 0;
-    }
-    if (audioCtx && audioCtx.state === 'running') {
-      try { await audioCtx.suspend(); } catch(e) {}
-    }
+    if (keepAliveOsc) { try { keepAliveOsc.stop(); keepAliveOsc.disconnect(); } catch {} }
+    sequences.forEach(s => { try { s.close(); } catch {} });
+    slideBitmaps.forEach(b => { try { b.close(); } catch {} });
+    if (videoEncoder && videoEncoder.state !== 'closed') { try { videoEncoder.close(); } catch {} }
+    if (audioEncoder && audioEncoder.state !== 'closed') { try { audioEncoder.close(); } catch {} }
+    if (canvas) { canvas.width = 0; canvas.height = 0; }
+    if (bgCanvas1) { bgCanvas1.width = 0; bgCanvas1.height = 0; }
+    if (bgCanvas2) { bgCanvas2.width = 0; bgCanvas2.height = 0; }
+    if (layerCanvas) { layerCanvas.width = 0; layerCanvas.height = 0; }
     releaseLock();
   }
 };
-

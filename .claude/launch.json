@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "app-test",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": ["/c", "set PORT=4100&& set OPEN_BROWSER=false&& set DISABLE_BACKGROUND_JOBS=true&& npx tsx server.ts"],
+      "port": 4100
+    }
+  ]
+}

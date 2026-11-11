@@ -9,3 +9,6 @@ coverage/
 service-account.json
 *-service-account*.json
 ci-workspace/
+test_output/
+pending_comments.json
+data/pron_audition/
