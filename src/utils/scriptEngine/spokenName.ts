@@ -79,6 +79,8 @@ export function buildSpokenNameV2(
   let pronounceable = '';
   for (const t of tokens) {
     if (isPurePartNumber(t.raw)) continue;
+    // Spec tokens describe the product, they don't name it ("4K", "1080P", "HDR10", "5G", "USB3").
+    if (/^(?:\d{1,2}K|\d{3,4}P|HDR\d*|[2-6]G|USB\d*|WIFI\d*|DDR\d|PCIE\d*|\d+HZ|\d+W)$/i.test(t.raw.replace(/-/g, ''))) continue;
     // "M18", "R1280T", "WH-1000XM5" — short, has letters, <= 12 chars after removing hyphens
     const compact = t.raw.replace(/-/g, '');
     if (compact.length <= 12) {

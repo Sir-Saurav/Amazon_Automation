@@ -60,12 +60,16 @@ export function extractBrandMisspellings(text: string): ExtractedEntity[] {
   const seen = new Set<string>();
   for (const w of words) {
     let cleaned = w.replace(/['+&.-]+$/g, '').replace(/['’]s$/i, '');
+    // Contractions ("You're", "They've", "Don't") are English, never brands.
+    if (/['’]/.test(cleaned)) continue;
     if (NOT_BRANDS.has(cleaned.toLowerCase())) continue;
     if (canonicalBrand(cleaned)) continue; // correctly spelled brand
     const key = brandKey(cleaned);
     if (seen.has(key)) continue;
-    const hit = closestKnownBrand(cleaned, 5, 2);
-    if (hit) {
+    // Short words sit within 2 edits of many brands ("Power"→Polar), so allow only 1 edit under
+    // 7 letters. Real misspellings keep the first letter ("Milwaukey", "Macasis"), so require it.
+    const hit = closestKnownBrand(cleaned, 5, key.length >= 7 ? 2 : 1);
+    if (hit && brandKey(hit.brand)[0] === key[0]) {
       seen.add(key);
       out.push({ raw: cleaned, kind: 'brand_misspelled', misspelledOf: hit.brand });
     }
@@ -88,7 +92,11 @@ export function extractModelTokens(text: string): ExtractedEntity[] {
   PART_NUMBER_RE.lastIndex = 0;
   while ((m = PART_NUMBER_RE.exec(text)) !== null) push(m[0], 'part_number');
   MODEL_TOKEN_RE.lastIndex = 0;
-  while ((m = MODEL_TOKEN_RE.exec(text)) !== null) push(m[0], 'model');
+  while ((m = MODEL_TOKEN_RE.exec(text)) !== null) {
+    // The regex lookaheads can see past the token ("65-Inch" yields "65"), so require the
+    // matched token itself to contain both a letter and a digit.
+    if (/[A-Z]/.test(m[0]) && /\d/.test(m[0])) push(m[0], 'model');
+  }
   DIGIT_RUN_RE.lastIndex = 0;
   while ((m = DIGIT_RUN_RE.exec(text)) !== null) push(m[0], 'digit_run');
 

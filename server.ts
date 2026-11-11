@@ -3610,7 +3610,7 @@ async function startServer() {
       }
     }, AI_ROUTE_TIMEOUT_MS);
 
-    const { provider, prompt } = req.body;
+    const { provider, prompt, noCache } = req.body;
     if (!prompt) {
       clearTimeout(routeTimer);
       return res.status(400).json({ error: 'Prompt is required' });
@@ -3622,7 +3622,8 @@ async function startServer() {
 
     // Check Token Optimization Cache
     const promptCacheKey = prompt.trim();
-    const cachedResp = aiResponseCache.get(promptCacheKey);
+    // noCache: the client is retrying for a fresh draft, so don't replay the cached answer.
+    const cachedResp = noCache ? undefined : aiResponseCache.get(promptCacheKey);
     if (cachedResp && (Date.now() - cachedResp.timestamp < AI_CACHE_TTL_MS)) {
       console.log(`AI: [CACHE HIT] Serving response for [${cachedResp.provider}:${cachedResp.model}] (saved API tokens!)`);
       clearTimeout(routeTimer);

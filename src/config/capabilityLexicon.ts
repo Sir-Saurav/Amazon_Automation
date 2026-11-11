@@ -104,6 +104,9 @@ export const CAPABILITY_GROUPS: Record<string, CapabilityGroup> = {
   },
 };
 
+/** A cooling fan as a component — excludes people ("sports fan", "fan of", "fans love"). */
+export const FAN_PART_RE = /\bfan\b(?!\s+of\b)(?<!\b(?:sports|movie|film|music|big|huge|true|die-hard|tech|gaming|anime|football|soccer|basketball|nba|nfl)\s+fan)(?!s?\s+(?:love|say|will|who|enjoy))/i;
+
 /** Flat, synonym-normalized list of every capability term, longest first. */
 export const ALL_CAPABILITY_TERMS: Array<{ term: string; group: string; re: RegExp }> = (() => {
   const entries: Array<{ term: string; group: string; re: RegExp }> = [];
@@ -112,7 +115,13 @@ export const ALL_CAPABILITY_TERMS: Array<{ term: string; group: string; re: RegE
       const esc = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       // Terms containing letters match case-insensitively with word boundaries;
       // symbol-ish terms (% etc.) are matched literally.
-      const re = new RegExp(`(?<![a-z0-9])${esc}(?![a-z0-9])`, 'i');
+      let re = new RegExp(`(?<![a-z0-9])${esc}(?![a-z0-9])`, 'i');
+      // "matter" is an everyday word ("facts that matter"); only the smart-home standard counts.
+      if (term === 'matter') {
+        re = /\bMatter(?:[- ](?:compatible|certified|enabled|support(?:ed)?|standard|protocol|devices?|over thread))|\b(?:with|via|supports?|over|and) Matter\b/;
+      }
+      // "fan" the cooling part, not "sports fan" / "a fan of" / "fans love it".
+      if (term === 'fan') re = FAN_PART_RE;
       entries.push({ term, group, re });
     }
   }
@@ -131,6 +140,37 @@ export function normalizeCapabilityTerm(raw: string): string {
     }
   }
   return lower;
+}
+
+/**
+ * Capability terms the product obviously has even when the listing never spells the word out:
+ * a TV or monitor has a screen/display, "4K" is a resolution, "120Hz" is a refresh rate.
+ * Lets the gates accept "the screen" on a TV while still rejecting it on a speaker.
+ */
+export function impliedCapabilityTerms(sourceText: string): Set<string> {
+  const s = String(sourceText || '').toLowerCase();
+  const out = new Set<string>();
+  if (/\b(tv|tvs|television|monitor|laptop|notebook|chromebook|tablet|ipad|smartphone|oled|qled|mini[- ]?led|lcd|e-?reader|kindle|smartwatch)\b/.test(s)) {
+    out.add('screen');
+    out.add('display');
+  }
+  if (/\b(4k|8k|uhd|fhd|qhd|1080p|1440p|2160p|720p)\b/.test(s)) out.add('resolution');
+  if (/\b\d{2,3}\s?hz\b/.test(s)) out.add('refresh rate');
+  if (/\bhdr\d*\+?\b|\bdolby vision\b|\bhdr10\b/.test(s)) out.add('hdr');
+  if (/\b(alexa|google assistant|bixby|siri|voice remote|hey google)\b/.test(s)) {
+    out.add('voice control');
+    out.add('voice assistant');
+  }
+  if (/\bsmart tv\b|\btizen\b|\bwebos\b|\bgoogle tv\b|\broku tv\b|\bfire tv\b/.test(s)) {
+    out.add('smart');
+    out.add('app');
+    out.add('remote');
+  }
+  if (/\b(laptop|notebook|chromebook|computer|desktop|mini pc)\b/.test(s)) {
+    out.add('processor');
+    out.add('keyboard');
+  }
+  return out;
 }
 
 /** All capability terms present in a sentence (normalized, deduplicated). */

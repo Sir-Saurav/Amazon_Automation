@@ -12,6 +12,7 @@
 import { generateText, type AIProvider } from '../aiUtils';
 import type { FactSheet, ScriptStatus } from './types';
 import { factLines } from './factSheet';
+import { impliedCapabilityTerms } from '../../config/capabilityLexicon';
 
 // ── Prompt builders (plan 4.1 / 4.2 verbatim contracts) ─────────────────────
 
@@ -172,6 +173,23 @@ export interface ProfileV2Result {
  * Category profile V2 from the Fact Sheet (Phase 4.1). One AI call, one retry.
  * `never_mention` is also written into `components_absent` for compatibility.
  */
+/**
+ * The model sometimes lists features the product DOES have as "never mention" (e.g. "HDR" for a TV
+ * titled "OLED HDR+", "voice control" for one with Alexa built in), which then bans true sentences.
+ * Drop any item the listing itself states or the product type implies.
+ */
+export function pruneNeverMention(items: string[], sourceText: string): string[] {
+  const src = ` ${String(sourceText || '').toLowerCase().replace(/[^a-z0-9+]+/g, ' ')} `;
+  const implied = impliedCapabilityTerms(sourceText);
+  return items.filter((item) => {
+    const it = item.toLowerCase().replace(/[^a-z0-9+]+/g, ' ').trim();
+    if (!it) return false;
+    if (implied.has(it)) return false;
+    if (src.includes(` ${it} `) || src.includes(` ${it}+ `) || src.includes(` ${it}s `)) return false;
+    return true;
+  });
+}
+
 export async function generateProfileV2(
   provider: AIProvider,
   sheet: FactSheet,
@@ -189,7 +207,7 @@ export async function generateProfileV2(
       const raw = await generateText(provider, buildProfilePromptV2(sheet));
       const parsed = parseJsonObject(raw);
       if (parsed && String(parsed.product_type || '').trim().length >= 3) {
-        const neverMention = cleanStringArray(parsed.never_mention);
+        const neverMention = pruneNeverMention(cleanStringArray(parsed.never_mention), sheet.sourceText);
         return {
           profile: {
             product_type: String(parsed.product_type).trim(),
@@ -219,7 +237,7 @@ export async function generateProfileV2(
     profile: {
       product_type: fallback.product_type,
       components_present: fallback.components_present,
-      never_mention: fallback.components_absent || [],
+      never_mention: pruneNeverMention(fallback.components_absent || [], sheet.sourceText),
       buyer_decision_factors: [],
       vocabulary: fallback.vocabulary,
       primary_keyword: '',

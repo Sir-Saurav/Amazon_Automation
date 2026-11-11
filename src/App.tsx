@@ -4,7 +4,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import BatchMode, { DiscoveredBatchItemPayload, BatchGroupSummary } from './BatchMode';
 import AmazonProductDiscoveryModal, { AmazonDiscoveredProduct } from './components/AmazonProductDiscoveryModal';
 import { BackgroundVideoPreview } from './components/BackgroundVideoPreview';
-import { generateText, generateMetadata, generateScriptByAngleV2, AIProvider, extractFeatures, generateChapters } from './utils/aiUtils';
+import { generateText, generateMetadata, generateScriptByAngleV2, AIProvider, extractFeatures, generateChapters, setAiCacheBypass } from './utils/aiUtils';
 import { runShortsEngine, recheckScriptGates, type ScrapedProductData } from './utils/dynamicScriptEngine';
 import type { GateReport } from './utils/scriptEngine/types';
 import { generateContentDNA } from './utils/contentDNA';
@@ -359,6 +359,14 @@ export default function App() {
           ? { status: scriptResult.status, report: scriptResult.gateReport }
           : null);
         if (scriptResult.status === 'needs_review') {
+          // Facts were all fine but the writing scored low: draft once more from scratch (bypassing
+          // the AI response cache so it really is a new draft). Fact failures are never retried here.
+          const factClean = scriptResult.gateReport ? scriptResult.gateReport.blockingIssues.length === 0 : false;
+          if (factClean && attempts === 1) {
+            console.warn('[Gate] Script quality below the bar — generating one fresh draft...');
+            setAiCacheBypass(true);
+            continue;
+          }
           console.warn('[Gate] Script flagged needs_review — TTS/render blocked until Re-check passes.');
           return null;
         }
@@ -427,6 +435,7 @@ export default function App() {
       setError(err.message || "Failed to generate AI voiceover");
       return null;
     } finally {
+      setAiCacheBypass(false);
       setGeneratingAudio(false);
     }
   };
@@ -1667,8 +1676,11 @@ export default function App() {
                   <div className="min-w-0 flex-1">
                     <h3 className="font-semibold text-red-100">Script needs human review</h3>
                     <p className="text-sm opacity-90 mt-1">
-                      The generated script failed the fact-grounding gates, so audio and video
-                      generation are blocked. Nothing was shipped with unverified claims.
+                      {scriptGate.report.blockingIssues.length > 0
+                        ? 'The generated script failed the fact-grounding gates, so audio and video generation are blocked. Nothing was shipped with unverified claims.'
+                        : scriptGate.report.judge
+                          ? `Every fact checked out, but the writing-quality judge scored it ${scriptGate.report.judge.average.toFixed(1)}/10 (lowest criterion ${scriptGate.report.judge.min}), below the bar needed to voice it. Generate again for a new draft.`
+                          : 'The script could not be completed or scored, so audio and video generation are blocked. Generate again for a new draft.'}
                     </p>
                     {scriptGate.report.blockingIssues.length > 0 && (
                       <ul className="mt-2 space-y-1 text-xs opacity-90 max-h-40 overflow-y-auto">

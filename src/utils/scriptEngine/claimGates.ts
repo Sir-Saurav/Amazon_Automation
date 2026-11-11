@@ -36,7 +36,7 @@ import {
   sourceModelKeys,
 } from './entities';
 
-import { findCapabilityTerms } from '../../config/capabilityLexicon';
+import { findCapabilityTerms, impliedCapabilityTerms } from '../../config/capabilityLexicon';
 
 // ── Local style regexes (same rules as dynamicScriptEngine V5_*, kept module-local
 //    so the gates have no import cycle with the engine) ──
@@ -49,6 +49,30 @@ const SUPERLATIVE_RE = /\b(the only|only one|first ever|best|fastest|strongest|l
 const MECHANISM_RE = /\b(ensures|prevents|protects against|could (?:damage|overcharge|overheat|undercharge)|won'?t overheat|without overheating|extends (?:the )?(?:battery )?life|safer|guarantees|prevents damage)\b/i;
 const SOCIAL_RE = /\b(buyers (?:say|report|mention|love|praise|complain)|customers (?:say|love|report|praise|complain)|reviewers (?:say|report|rate|praise)|users (?:say|report|love)|people (?:say|love|report)|contractors (?:say|report|rate)|owners (?:say|report|rate)|rated|stars?|out of 5|out of \d+)\b/i;
 const ABSENCE_CUE_RE = /\b(no|not|never|lacks?|lacking|without|doesn'?t have|does not have|has no|missing|absent|isn'?t included|not included|no longer|won'?t)\b/i;
+const STRONG_ABSENCE_RE = /\b(lacks?|lacking|doesn'?t (?:have|come with|include|support)|does not (?:have|come with|include|support)|has no|missing|absent|isn'?t included|not included|no longer (?:has|includes?|supports?))\b/i;
+
+/**
+ * True when a sentence claims the product LACKS a feature ("lacks a microphone", "there is no
+ * USB-C port"). Weak cues ("no", "not", "won't", "without") only count when a feature word follows
+ * within a few words, so benefit lines ("you won't have to close the curtains", "without glare")
+ * are not mistaken for absence claims.
+ */
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function isAbsenceClaim(sentence: string): boolean {
+  if (STRONG_ABSENCE_RE.test(sentence)) return true;
+  const re = new RegExp(ABSENCE_CUE_RE.source, 'gi');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(sentence)) !== null) {
+    const after = sentence.slice(m.index + m[0].length).split(/\s+/).filter(Boolean).slice(0, 5).join(' ');
+    if (/^(?:need|have to|worry|matter|wonder|exception|doubt|surprise|fluff|hassle)\b/i.test(after)) continue;
+    if (findCapabilityTerms(after).length > 0 || /\b(port|jack|slot|feature|support|option)s?\b/i.test(after)) return true;
+  }
+  return false;
+}
+
 const DERIVED_NUMBER_RE = /\b(cuts?|halves?|doubles?|reduces?|saves?|twice as fast|half the (?:time|price|cost)|three times faster|2x)\b[^.?!]*\b(time|charging|price|hours?|faster|speed)\b/i;
 const ORDINAL_RE = /\b(first|second|third|fourth|fifth)\b/i;
 const SCORE_RE = /\b\d+(?:\.\d+)?\s+out of\s+\d+\b/i;
@@ -254,6 +278,7 @@ export function runClaimGates(
 ): GateIssue[] {
   const issues: GateIssue[] = [];
   const src = normText(sheet.sourceText);
+  const impliedTerms = impliedCapabilityTerms(sheet.sourceText);
   const srcModels = sourceModelKeys(sheet.sourceText);
   const productBrandKey = brandKey(sheet.productBrand || '');
   const factQuantities = collectFactQuantities(sheet.facts.map((f) => `${f.text} ${f.quote}`));
@@ -304,14 +329,24 @@ export function runClaimGates(
 
     // ── G2: Capabilities ──
     {
+      // NEVER_MENTION is matched as a whole phrase in the sentence. (Substring matching made an
+      // unconfirmed "HDR10+" ban every plain "HDR", and "HDMI 2.1" ban "HDMI".)
+      const bannedHere = neverMention.filter((nm) => nm && new RegExp(`(?<![a-z0-9])${escapeRegExp(nm)}(?![a-z0-9])`).test(norm));
+      for (const nm of bannedHere) {
+        if (containsTerm(citedBlob, nm)) continue; // a cited fact confirms it after all
+        add('G2', 'hard', `"${nm}" is on the NEVER_MENTION list for this product — remove it entirely (do not even say it is missing)`);
+      }
       for (const { term } of findCapabilityTerms(s)) {
+        if (bannedHere.some((nm) => nm === term)) continue; // already reported above
+        // Grounded if the cited facts say it, the listing says it anywhere (e.g. "Processor" in the
+        // title), or the product type implies it (a TV has a screen). Invented features — a screen
+        // on a speaker, an app the listing never mentions — still fail.
         const supported =
           containsTerm(citedBlob, term) ||
+          containsTerm(src, term) ||
+          impliedTerms.has(term) ||
           (isRole(ws, 'limit') && containsTerm(src, term) && (cited.length > 0 || hasAbsenceFact(sheet, term)));
-        const banned = neverMention.some((nm) => nm.includes(term) || term.includes(nm));
-        if (banned) {
-          add('G2', 'hard', `"${term}" is on the NEVER_MENTION list for this product — remove it entirely (do not even say it is missing)`);
-        } else if (!supported) {
+        if (!supported) {
           add('G2', 'hard', `listing never mentions "${term}"; remove it or cite the fact that confirms it`);
         }
       }
@@ -319,7 +354,7 @@ export function runClaimGates(
 
     // ── G2b: Absence claims ──
     {
-      const m = s.match(ABSENCE_CUE_RE);
+      const m = isAbsenceClaim(s);
       if (m && !isRole(ws, 'cta', 'disclosure')) {
         const absenceFacts = cited.filter((f) => f.kind === 'absence' || f.kind === 'warning');
         const hasAbsence = absenceFacts.length > 0;
@@ -457,7 +492,8 @@ export function runClaimGates(
       // (b) same question twice
       if (/\?\s*$/.test(s)) {
         const normQ = normText(s);
-        const dup = state.allSentences.some((p) => /\?\s*$/.test(p) && normText(p) === normQ);
+        // `s` itself was already pushed onto allSentences above, so a real repeat means 2+ matches.
+        const dup = state.allSentences.filter((p) => /\?\s*$/.test(p) && normText(p) === normQ).length > 1;
         if (dup) add('G9', 'hard', 'the same question was already asked earlier in the script');
       }
       // (d) two consecutive sentences starting with the same word

@@ -2,6 +2,7 @@
 import type { ChannelPersona } from './channelPersonas';
 import { detectProductCategory, getCategoryBlueprint, type TechCategory } from './productCategory';
 import { getForbiddenTermsForCategory } from '../config/categoryForbiddenTerms';
+import { impliedCapabilityTerms, FAN_PART_RE } from '../config/capabilityLexicon';
 import { runClaimGates, runWholeScriptGates, toWriterSentences } from './scriptEngine/claimGates';
 import { generateFactSheet, type FactSheetResult } from './scriptEngine/factSheet';
 import { buildSpokenNameV2, isPurePartNumber } from './scriptEngine/spokenName';
@@ -236,7 +237,10 @@ export function cleanRawScrapeText(text: string): string {
   cleaned = cleaned.replace(/.*(?:customers also bought|sponsored|frequently bought together|recommended for you|customers who viewed this item also viewed).*/gi, '');
 
   // 3. UI navigation / keyboard shortcut artifacts
-  cleaned = cleaned.replace(/\[?(?:Search alt\+\/|Cart shift\+alt\+C|Home shift\+alt\+H|Orders shift\+alt\+O|Add to cart shift\+alt\+K|Product summary shift\+alt\+D|Show\/Hide shortcuts shift\+alt\+Z|Copy Link|Email|Pinterest|Facebook|X)\]?(?:\(javascript:void\(0\)\))?/gi, '');
+  cleaned = cleaned.replace(/\[?(?:Search alt\+\/|Cart shift\+alt\+C|Home shift\+alt\+H|Orders shift\+alt\+O|Add to cart shift\+alt\+K|Product summary shift\+alt\+D|Show\/Hide shortcuts shift\+alt\+Z)\]?(?:\(javascript:void\(0\)\))?/gi, '');
+  // Share-button labels only in their link form ("[Facebook](javascript:void(0))", "[X]").
+  // Unanchored, the old pattern deleted every letter "x" in the listing ("Alexa" → "Alea").
+  cleaned = cleaned.replace(/\[(?:Copy Link|Email|Pinterest|Facebook|X)\](?:\(javascript:void\(0\)\))?|\b(?:Copy Link|Email|Pinterest|Facebook|X)\(javascript:void\(0\)\)/g, '');
   cleaned = cleaned.replace(/javascript:void\(0\)/gi, '');
 
   // 4. Any headline or sentence claiming first-person testing
@@ -638,7 +642,11 @@ export function buildSpokenName(title: string, brandHint?: string, modelHint?: s
       const after = clean.slice(clean.toLowerCase().indexOf(brand.toLowerCase()) + brand.length).split(/,/)[0];
       const toks = after.trim().split(/\s+/).filter(Boolean);
       const picked: string[] = [];
-      for (const t of toks) {
+      for (let ti = 0; ti < toks.length; ti++) {
+        const t = toks[ti];
+        if (/^\d+(?:\.\d+)?\s*["”″]$/.test(t)) break; // 65" (normalized 65-Inch) is a screen size, not a name
+        // "65 inch", "15.6 in", "27 Zoll": a bare number followed by a size unit is a spec, not a name
+        if (/^\d+(?:\.\d+)?$/.test(t) && /^(?:inch|inches|in|"|”|cm|mm|zoll|class)$/i.test(toks[ti + 1] || '')) break;
         const tok = t.replace(/["'()”″]/g, '');
         if (picked.length > 0 && /^gaming$/i.test(tok)) continue; // "TUF Gaming A15" -> "TUF A15"
         if (!tok || GENERIC_WORDS.test(tok)) break;
@@ -1495,11 +1503,12 @@ export function groundingValidation(
   const lowScript = norm(scriptText);
   const lowSrc = norm(sourceText);
   const lowAbsent = absentOk.map((a) => norm(a));
+  const implied = impliedCapabilityTerms(sourceText);
 
   for (const t of CAT_TERMS) {
-    const termRegex = new RegExp(`\\b${t}\\b`, 'i');
+    const termRegex = t === 'fan' ? FAN_PART_RE : new RegExp(`\\b${t}\\b`, 'i');
     if (termRegex.test(lowScript)) {
-      const inSrc = lowSrc.includes(t);
+      const inSrc = lowSrc.includes(t) || implied.has(t);
       const isAbsentMention = lowAbsent.some((a) => a.includes(t));
       if (!inSrc && !isAbsentMention) {
         issues.push(`unsupported component: "${t}" was not found in scraped data`);
@@ -1681,6 +1690,19 @@ export function enforceFinalIntegrity(fullScript: string, productNoun: string = 
 // STAGE 6: AI JUDGE PASS (STRICT RUBRIC SCORING)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * Minimum writing-quality judge average for a script to be voiced. Fact gates stay strict no
+ * matter what (any hard issue blocks). Default 6.0 — free models rarely reach the old 8.5 bar.
+ * Override with VITE_SCRIPT_JUDGE_MIN in .env (browser) or SCRIPT_JUDGE_MIN (Node scripts / CI).
+ */
+export function scriptJudgeMin(): number {
+  let raw: unknown;
+  try { raw = (import.meta as any).env?.VITE_SCRIPT_JUDGE_MIN; } catch { /* not in Vite */ }
+  if (raw === undefined && typeof process !== 'undefined') raw = process.env?.SCRIPT_JUDGE_MIN || process.env?.VITE_SCRIPT_JUDGE_MIN;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 && n <= 10 ? n : 6.0;
+}
+
 export function buildStage6JudgePrompt(briefJsonStr: string, scriptText: string): string {
   return `You are a strict YouTube editor. Score this script 1-10 on each criterion using the brief. Be harsh.
 1. Hook: stops a scrolling buyer of this product (first 2 sentences).
@@ -1699,18 +1721,17 @@ ${briefJsonStr}
 SCRIPT TO JUDGE:
 ${scriptText}
 
-Return JSON strictly in this format:
+Return JSON strictly in this format, one integer 1-10 per criterion above (10 = best):
 {
-  "product_identity": 9,
-  "hook": 9,
-  "feature_coverage": 9,
-  "benefit_translation": 9,
-  "honesty": 9,
-  "flow_and_momentum": 9,
-  "spoken_quality": 9,
-  "verdict": 9,
-  "risk": 9,
-  "average": 9.0,
+  "hook": 0,
+  "self_identification": 0,
+  "feature_density": 0,
+  "benefit_translation": 0,
+  "flow_and_momentum": 0,
+  "spoken_naturalness": 0,
+  "honest_balance": 0,
+  "verdict_clarity": 0,
+  "seo": 0,
   "worst_lines": [
     {"line":"exact line from script","problem":"why it is weak","rewrite":"improved line"}
   ]
@@ -1734,33 +1755,50 @@ export async function runStage6JudgePass(
     raw = await generateText(provider, prompt);
     const parsed = parseJsonLoose<any>(raw, 'object');
     if (parsed) {
-      const scores = [
-        parsed.product_identity || 8,
-        parsed.hook || 8,
-        parsed.feature_coverage || 8,
-        parsed.benefit_translation || 8,
-        parsed.honesty || 8,
-        parsed.flow_and_momentum || 8,
-        parsed.spoken_quality || 8,
-        parsed.verdict || 8,
-        parsed.risk || 8,
-      ];
-      const avg = scores.reduce((a, b) => a + b, 0) / scores.length;
-      const minScore = Math.min(...scores);
+      // Keys now match the nine criteria in the prompt. (The old keys — "risk", "product_identity"…
+      // — didn't, so models guessed: a low "risk" score dragged honest scripts down.) Older key
+      // names are still accepted. Scores may arrive as strings.
+      const num = (...keys: string[]) => {
+        for (const k of keys) {
+          const v = Number(parsed[k]);
+          if (Number.isFinite(v) && v >= 1 && v <= 10) return v;
+        }
+        return NaN;
+      };
+      const crit = {
+        hook: num('hook'),
+        self_identification: num('self_identification', 'product_identity'),
+        feature_density: num('feature_density', 'feature_coverage'),
+        benefit_translation: num('benefit_translation'),
+        flow_and_momentum: num('flow_and_momentum', 'flow'),
+        spoken_naturalness: num('spoken_naturalness', 'spoken_quality'),
+        honest_balance: num('honest_balance', 'honesty'),
+        verdict_clarity: num('verdict_clarity', 'verdict'),
+        seo: num('seo'),
+      };
+      const vals = Object.values(crit);
+      if (vals.filter((v) => Number.isFinite(v)).length < 7) {
+        console.warn(`[DynamicEngine] Stage 6 Judge returned too few criterion scores (attempt ${attempt}).`);
+        continue;
+      }
+      const filled = vals.map((v) => (Number.isFinite(v) ? v : 8));
+      const avg = filled.reduce((x, y) => x + y, 0) / filled.length;
+      const minScore = Math.min(...filled);
       const passed = avg >= 9.0 && minScore >= 8;
+      console.log('[DynamicEngine] Stage 6 Judge criteria:', JSON.stringify(crit));
 
       return {
-        product_identity: parsed.product_identity || 8,
-        hook: parsed.hook || 8,
-        feature_coverage: parsed.feature_coverage || 8,
-        benefit_translation: parsed.benefit_translation || 8,
-        honesty: parsed.honesty || 8,
-        flow_and_momentum: parsed.flow_and_momentum || 8,
-        spoken_quality: parsed.spoken_quality || 8,
-        verdict: parsed.verdict || 8,
-        risk: parsed.risk || 8,
+        product_identity: filled[1],
+        hook: filled[0],
+        feature_coverage: filled[2],
+        benefit_translation: filled[3],
+        honesty: filled[6],
+        flow_and_momentum: filled[4],
+        spoken_quality: filled[5],
+        verdict: filled[7],
+        risk: filled[8],
         average: parseFloat(avg.toFixed(2)),
-        worst_lines: parsed.worst_lines || [],
+        worst_lines: Array.isArray(parsed.worst_lines) ? parsed.worst_lines : [],
         passed,
       };
     }
@@ -1898,10 +1936,21 @@ SOURCE TEXT SNIPPET: ${stage0.sourceText.slice(0, 900)}`;
         .filter((o: any) => o && typeof o.sentence === 'string' && o.sentence.trim())
         .map((o: any) => {
           let t = o.sentence.trim().replace(/\s+/g, ' ');
+          // Weaker models sometimes write their citations into the spoken text ("as noted in fact
+          // F101", "fact_ids [F11, F17]"). Move them into fact_ids and strip them from the sentence.
+          const leakedIds = (t.match(/\bF\d{1,3}\b/g) || []).filter((id: string) => allFactIds.includes(id));
+          t = t
+            .replace(/,?\s*\(?\b(?:as (?:noted|stated|shown|listed) in |per |see |according to )?(?:fact_ids?|facts?)\s*:?\s*\[?\s*F\d{1,3}(?:\s*,\s*F\d{1,3})*\s*\]?\)?,?/gi, '')
+            .replace(/\s*\[\s*F\d{1,3}(?:\s*,\s*F\d{1,3})*\s*\]/g, '')
+            .replace(/\s*\(\s*F\d{1,3}(?:\s*,\s*F\d{1,3})*\s*\)/g, '')
+            .replace(/\s+([,.!?])/g, '$1')
+            .replace(/\s{2,}/g, ' ')
+            .trim();
           if (!/[.!?]["')”]?$/.test(t)) t += '.';
-          const factIds = Array.isArray(o.fact_ids)
-            ? o.fact_ids.map(String).filter((id: string) => allFactIds.includes(id))
-            : [];
+          const factIds = Array.from(new Set([
+            ...(Array.isArray(o.fact_ids) ? o.fact_ids.map(String).filter((id: string) => allFactIds.includes(id)) : []),
+            ...leakedIds,
+          ]));
           return {
             sentence: t,
             feature_ids: factIds, // feature_ids now carries the cited fact ids
@@ -1968,7 +2017,10 @@ SOURCE TEXT SNIPPET: ${stage0.sourceText.slice(0, 900)}`;
     const keptText = kept.map((x) => x.sentence).join(' ').trim();
     const keptWords = keptText.split(/\s+/).filter(Boolean).length;
     const wordFloor = Math.max(1, Math.floor(sectionSpec.min_words * 0.7));
-    if (!keptText || keptWords < wordFloor) {
+    // The word floor only applies when ungrounded sentences were cut out. A section that passed
+    // every fact gate but came out a little short is kept: dropping it left holes that pushed
+    // whole scripts into needs_review even though nothing in them was wrong.
+    if (!keptText || (hardIssues.length > 0 && keptWords < wordFloor)) {
       console.warn(`[DynamicEngine] Section "${sectionSpec.section}" failed fact gates after ${MAX_ATTEMPTS} attempts and cannot be salvaged (${keptWords}/${wordFloor} words); dropped.`);
       return null;
     }
@@ -2593,7 +2645,7 @@ Return ONLY the rewritten sentence, nothing else.`;
     status: 'ready',
   };
   const gatesClean = hardIssues.length === 0;
-  const judgeOk = !judgeScores || (judgeScores.average >= 8.5);
+  const judgeOk = !judgeScores || (judgeScores.average >= scriptJudgeMin());
   const status: ScriptStatus = gatesClean && judgeOk && !judgeError ? 'ready' : 'needs_review';
   gateReport.status = status;
 
@@ -2888,7 +2940,7 @@ Return ONLY valid JSON:
         honesty: parsed.honesty || 8,
         average: parseFloat(avg.toFixed(2)),
         worst_lines: parsed.worst_lines || [],
-        passed: avg >= 8.5 && Math.min(...scores) >= 7,
+        passed: avg >= scriptJudgeMin(),
       };
     }
     // Fail closed (Phase 8.4): no parseable JSON → throw so the caller marks
@@ -3054,7 +3106,7 @@ export async function runShortsEngine(
     hardIssues.push({ gate: 'J', severity: 'hard', sentence: '', detail: 'shorts quality judge failed after retry' });
   }
   const softIssues = allGateIssues.filter((g) => g.severity === 'soft');
-  const status: ScriptStatus = hardIssues.length === 0 && (!judgeScores || judgeScores.average >= 8.5) && !judgeError ? 'ready' : 'needs_review';
+  const status: ScriptStatus = hardIssues.length === 0 && (!judgeScores || judgeScores.average >= scriptJudgeMin()) && !judgeError ? 'ready' : 'needs_review';
   const gateReport: GateReport = {
     blockingIssues: hardIssues,
     softIssues,

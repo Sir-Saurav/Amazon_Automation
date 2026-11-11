@@ -86,6 +86,13 @@ function getApiBase(): string {
   return '';
 }
 
+// When true, AI calls ask the server for a fresh answer instead of its 1-hour response cache.
+// Used for the automatic retry after a script scores too low, which otherwise replays the same draft.
+let aiCacheBypass = false;
+export function setAiCacheBypass(on: boolean): void {
+  aiCacheBypass = on;
+}
+
 export async function generateText(provider: AIProvider, prompt: string): Promise<string> {
   // 150-second client-side abort guard matching the server route timeout.
   const abort = new AbortController();
@@ -97,7 +104,7 @@ export async function generateText(provider: AIProvider, prompt: string): Promis
     response = await fetch(`${apiBase}/api/generate-text`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ provider, prompt }),
+      body: JSON.stringify({ provider, prompt, ...(aiCacheBypass ? { noCache: true } : {}) }),
       signal: abort.signal,
     });
   } catch (err: any) {
