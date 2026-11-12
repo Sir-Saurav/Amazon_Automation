@@ -522,7 +522,7 @@ export default function AmazonProductDiscoveryModal({
   ) => {
     const groups = availableGroups && availableGroups.length > 0
       ? availableGroups
-      : [{ id: 'default', name: 'Group 1', channelName: 'All Channels (11 Channels)', itemCount: 0 }];
+      : [{ id: 'default', name: 'Group 1', channelName: 'All Channels (13 Channels)', itemCount: 0 }];
 
     const queuedSet = product ? queuedGroupsMap[product.asin] : undefined;
     const isQueuedAll = queuedSet?.has('all');
@@ -569,7 +569,7 @@ export default function AmazonProductDiscoveryModal({
                   🌟 ALL {groups.length} Groups
                 </span>
                 <span className="text-[9px] uppercase tracking-wider font-extrabold px-1.5 py-0.5 bg-amber-400/20 text-amber-300 rounded border border-amber-400/30">
-                  11 Channels
+                  13 Channels
                 </span>
               </div>
               <p className="text-[11px] text-zinc-400 mt-0.5 leading-tight">

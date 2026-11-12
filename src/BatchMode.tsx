@@ -1,8 +1,10 @@
-﻿import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { Play, Plus, Trash2, Loader2, CheckCircle2, AlertCircle, FolderOutput, ChevronDown, ChevronRight, Copy, ListPlus, RefreshCw, Youtube, ExternalLink, Film, Info, ShieldCheck, AlertTriangle, Key, Check, HelpCircle, Layers, ClipboardList, CheckCheck, Sparkles, X, ArrowRightLeft, FileSpreadsheet, Clock, Volume2 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { renderVideoBlob, renderVideoWebCodecs, downloadFile, getAudioContext, resetAudioContext, clearOldOpfsFiles, setGlobalConcurrency, getAudioBlobDuration, getGpuName, isDedicatedGpu, getRenderIntensity, setRenderIntensity, getCooldownSeconds, type RenderIntensity } from './utils/videoUtils';
-import { generateText, generateMetadata, generateScriptByAngleV2, AIProvider, extractFeatures, cleanScript, generateChapters, getSeoProductName, extractShortProductName, generateStage1SellingBrief, type SellingBrief } from './utils/aiUtils';
+import { generateText, generateMetadata, generateScriptByAngleV2, AIProvider, extractFeatures, cleanScript, generateChapters, getSeoProductName, extractShortProductName, registerScriptSections } from './utils/aiUtils';
+import { generateFittedScriptAndAudio } from './utils/durationFitter';
+import { buildLeanProductData } from './utils/leanScript';
 import { generateContentDNA, describeDNA } from './utils/contentDNA';
 import { recheckScriptGates } from './utils/dynamicScriptEngine';
 import { saveHandle, getHandle } from './utils/idbUtils';
@@ -28,7 +30,9 @@ export const DEFAULT_CHANNELS: YouTubeChannelConfig[] = [
   { id: 'gadget-labs', name: 'Gadget Labs', channelId: 'UCFG0oTi0DmxQQk_ZR5aR0Wg', apiKey: import.meta.env.VITE_YT_API_KEY_GADGET_LABS || '', dailyLimit: 6, uploadsToday: 0, lastUploadDate: '' },
   { id: 'review-states', name: 'Review States', channelId: 'UC6oUXzQuGxG-LEV5YSpA0AQ', apiKey: import.meta.env.VITE_YT_API_KEY_REVIEW_STATES || '', dailyLimit: 6, uploadsToday: 0, lastUploadDate: '' },
   { id: 'review-galaxy', name: 'Review Galaxy', channelId: 'UCTMElujOFtnC75ELD54Ym8w', apiKey: import.meta.env.VITE_YT_API_KEY_REVIEW_GALAXY || '', dailyLimit: 6, uploadsToday: 0, lastUploadDate: '' },
-  { id: 'tech-verdict', name: 'Tech Verdict', channelId: 'UC1EtYCKh4vvu4tD7oKfU5aw', apiKey: import.meta.env.VITE_YT_API_KEY_TECH_VERDICT || '', dailyLimit: 6, uploadsToday: 0, lastUploadDate: '' }
+  { id: 'tech-verdict', name: 'Tech Verdict', channelId: 'UC1EtYCKh4vvu4tD7oKfU5aw', apiKey: import.meta.env.VITE_YT_API_KEY_TECH_VERDICT || '', dailyLimit: 6, uploadsToday: 0, lastUploadDate: '' },
+  { id: 'tech-authority', name: 'Tech Authority', channelId: 'UCojpBz8q4LNLRnJN1Wcek7Q', apiKey: import.meta.env.VITE_YT_API_KEY_TECH_AUTHORITY || '', dailyLimit: 6, uploadsToday: 0, lastUploadDate: '' },
+  { id: 'gadget-scope', name: 'Gadget Scope', channelId: 'UCuOoBLCQE1f7MxNw_-Rn2VA', apiKey: import.meta.env.VITE_YT_API_KEY_GADGET_SCOPE || '', dailyLimit: 6, uploadsToday: 0, lastUploadDate: '' }
 ];
 
 const sessionUploadedChannelKeys = new Set<string>();
@@ -619,7 +623,7 @@ export default function BatchMode({
     outroVideo: null,
     bgMusic: null,
     bgMusicVolume: 0.20,
-    channelName: 'All Channels (11 Channels)',
+    channelName: 'All Channels (13 Channels)',
     targetChannelId: 'all-channels',
     autoUploadToYouTube: true,
     autoUploadShortsToYouTube: false,
@@ -727,7 +731,7 @@ export default function BatchMode({
             outroVideo: null,
             bgMusic: null,
             bgMusicVolume: 0.20,
-            channelName: 'All Channels (11 Channels)',
+            channelName: 'All Channels (13 Channels)',
             targetChannelId: 'all-channels',
             autoUploadToYouTube: true,
             autoUploadShortsToYouTube: false,
@@ -1148,20 +1152,7 @@ export default function BatchMode({
       let youtubeUploadFailed = false;
       let youtubeErrorMsg = '';
       const effectiveContentType = group.contentType || contentType || 'standard';
-      let sharedSellingBrief: SellingBrief | undefined = undefined;
-      if (effectiveContentType === 'long') {
-        try {
-          updateItem(group.id, item.id, {
-            status: 'generating_audio',
-            phase: 'Analyzing product data (Stage 1 Selling Brief)...'
-          });
-          console.log(`[Batch] Pre-generating Stage 1 Selling Brief for "${productTitle}"...`);
-          sharedSellingBrief = await generateStage1SellingBrief(aiProvider, scrapeData);
-          console.log(`[Batch] Stage 1 Selling Brief created successfully for "${sharedSellingBrief.product_name_spoken}"`);
-        } catch (briefErr) {
-          console.warn('[Batch] Stage 1 Selling Brief generation error, continuing with fallback:', briefErr);
-        }
-      }
+      // (The separate Stage 1 Selling Brief call was dropped: the lean writer reads the scrape directly.)
 
       // ── 3. GENERATE SEPARATE DEDICATED VIDEO FOR EACH ELIGIBLE CHANNEL ────────
       let lastMainScript = ''; // best grounded source for the Short
@@ -1180,114 +1171,51 @@ export default function BatchMode({
           phase: `[${cIdx + 1}/${activeChannels.length}: ${chName}] Script & Audio...`
         });
 
-        // 3A. Generate Channel-Specific Script and Voiceover
-        let attempts = 0;
-        const MAX_ATTEMPTS = 2; // Fast & efficient: max 1 retry if narration is truncated
+        // 3A. Channel-specific script + voiceover. Lean one-call writer + duration fitter: the real
+        // voiceover lands in the target window (standard = 3:45–4:05) and always ends with the
+        // verdict, disclosure and CTA. (Replaces the slow 8-stage engine + "retry if < 130 s".)
         let script = '';
         let channelAudioBlob: Blob | null = null;
         let channelAudioUrl = '';
-
-        while (attempts < MAX_ATTEMPTS) {
-          attempts++;
-          // Phase 1.5: V2 returns the gate outcome. A needs_review script is
-          // never voiced, rendered or uploaded — the channel is skipped.
-          const scriptResult = await generateScriptByAngleV2(
-            aiProvider,
-            productTitle,
-            effectiveContentType,
-            dna.scriptAngle,
-            attempts,
-            persona,
-            {
-              price: scrapeData.price,
-              verifiedSpecs: (scrapeData.specsList && scrapeData.specsList.length > 0) ? scrapeData.specsList : scrapeData.featureBullets,
-              drawbacks: scrapeData.drawbacks,
-              brief: sharedSellingBrief,
+        try {
+          // This channel's intro/outro length, so the finished video (not just the voiceover) hits the window.
+          const [chIntroDur, chOutroDur] = await Promise.all([
+            getBatchFileDuration(group.introVideo || `/api/channels/${chKey}/assets/intro`),
+            getBatchFileDuration(group.outroVideo || `/api/channels/${chKey}/assets/outro`),
+          ]);
+          const fitted = await generateFittedScriptAndAudio({
+            extraSeconds: (chIntroDur || 0) + (chOutroDur || 0),
+            provider: aiProvider,
+            data: buildLeanProductData({
+              title: productTitle,
               bullets: scrapeData.featureBullets,
+              specs: scrapeData.specsList,
               description: scrapeData.productDescription,
               reviewsSummary: scrapeData.reviewsSummary,
               reviewSnippets: scrapeData.userReviewSnippets,
-              rating: scrapeData.rating,
-              reviewCount: scrapeData.reviewCount,
-            }
-          );
-          if (scriptResult.status === 'needs_review') {
-            const detail = (scriptResult.gateReport?.blockingIssues || [])
-              .slice(0, 3)
-              .map((i) => `[${i.gate}] ${i.detail}`)
-              .join(' | ');
-            console.warn(`[Batch] [${chName}] Script flagged needs_review — channel skipped (no TTS/render/upload). ${detail}`);
-            updateItem(group.id, item.id, {
-              status: 'error',
-              error: `[${chName}] Script failed the fact-grounding gates (needs_review) — skipped. ${detail}`
-            });
-            script = '';
-            break; // next channel (fail-closed: never voice an unverified script)
-          }
-          script = scriptResult.script;
+            }),
+            contentType: effectiveContentType === 'long' ? 'long' : 'standard',
+            voice: persona.recommendedVoice || 'en-US-AndrewMultilingualNeural',
+            personaRate: persona.rateAdjust,
+            persona,
+            onPhase: (p) => updateItem(group.id, item.id, { phase: `[${cIdx + 1}/${activeChannels.length}: ${chName}] ${p}` }),
+          });
+          script = fitted.script.script;
           lastMainScript = script;
-
-          let ttsRes: Response | null = null;
-          let lastTtsErr: any = null;
-
-          for (let ttsAttempt = 1; ttsAttempt <= 2; ttsAttempt++) {
-            const ttsAbort = new AbortController();
-            const ttsAbortTimer = setTimeout(() => ttsAbort.abort(), 300_000);
-            try {
-              ttsRes = await fetch('/api/tts', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  text: script,
-                  voice: persona.recommendedVoice || 'en-US-AndrewMultilingualNeural',
-                  rate: persona.rateAdjust,
-                }),
-                signal: ttsAbort.signal,
-              });
-              clearTimeout(ttsAbortTimer);
-              if (ttsRes.ok) break;
-              const errBody = await ttsRes.text().catch(() => '');
-              console.warn(`TTS attempt ${ttsAttempt} failed for "${chName}" (${ttsRes.status}):`, errBody);
-            } catch (fetchErr: any) {
-              clearTimeout(ttsAbortTimer);
-              lastTtsErr = fetchErr;
-              console.warn(`TTS attempt ${ttsAttempt} error for "${chName}":`, fetchErr.message);
-            }
-            if (ttsAttempt < 2) await new Promise((r) => setTimeout(r, 1500));
-          }
-
-          if (ttsRes && ttsRes.ok) {
-            channelAudioBlob = await ttsRes.blob();
-            if (channelAudioBlob.size < 1000) {
-              console.warn(`TTS returned corrupted/truncated blob (${channelAudioBlob.size} bytes) for "${chName}". Retrying...`);
-              channelAudioBlob = null;
-              continue;
-            }
-            // Duration validation: verify that scripts reach targeted lengths (>=350s for long, >=200s for standard)
-            const actualDuration = await getAudioBlobDuration(channelAudioBlob);
-            console.log(`[Batch] [${chName}] Audio duration: ${Math.floor(actualDuration / 60)}m ${Math.floor(actualDuration % 60)}s (${Math.round(actualDuration)}s)`);
-            if (effectiveContentType === 'long') {
-              if (actualDuration < 240 && attempts < MAX_ATTEMPTS) {
-                console.warn(`Script duration (${Math.round(actualDuration)}s) below 240s for ${chName} in long-form mode. Retrying with expanded narration...`);
-                continue;
-              }
-            } else if (effectiveContentType === 'standard') {
-              if (actualDuration < 130 && attempts < MAX_ATTEMPTS) {
-                console.warn(`Script duration (${Math.round(actualDuration)}s) below 130s for ${chName} in standard mode. Retrying with expanded narration...`);
-                continue;
-              }
-            }
-            channelAudioUrl = URL.createObjectURL(channelAudioBlob);
-            break;
-          } else {
-            console.error(`TTS failed for "${chName}" after all attempts`);
-          }
+          registerScriptSections(fitted.script.sections);
+          channelAudioBlob = fitted.audioBlob;
+          channelAudioUrl = URL.createObjectURL(channelAudioBlob);
+          console.log(`[Batch] [${chName}] Voiceover ${Math.floor(fitted.duration / 60)}m ${Math.round(fitted.duration % 60)}s (${fitted.script.wordCount} words)${fitted.inRange ? '' : ' — closest achievable length'}`);
+        } catch (scriptErr: any) {
+          console.error(`[Batch] [${chName}] script/voiceover failed:`, scriptErr);
+          updateItem(group.id, item.id, { status: 'error', error: `[${chName}] Script/voiceover failed: ${scriptErr?.message || scriptErr}` });
+          script = '';
         }
 
-        // Phase 1.5 fail-closed: the script was flagged needs_review — skip
-        // this channel entirely (no TTS, render, save or upload) and move on
-        // to the next channel. Other channels still get their own gate-checked
-        // script; the item-level error above records why this one was skipped.
+        // Empty script (AI returned nothing) — skip
+        // this channel and move on to the next one. (Gate findings no longer
+        // block: strict mode is off.)
+        //
         if (!script) continue;
 
         if (!channelAudioUrl || !channelAudioBlob) {
@@ -1518,10 +1446,9 @@ export default function BatchMode({
             customersSay: scrapeData.reviewsSummary,
             reviews: scrapeData.userReviewSnippets,
           }, cleanedShortScript);
+          // Strict mode is off: gate findings on the short are logged, never blocking.
           if (shortsGate.status === 'needs_review') {
-            const detail = shortsGate.blockingIssues.slice(0, 3).map((i) => `[${i.gate}] ${i.detail}`).join(' | ');
-            console.warn(`[Batch] Short script flagged needs_review — short skipped. ${detail}`);
-            throw new Error(`Short script failed the fact-grounding gates — not rendered. ${detail}`);
+            console.warn('[Batch] Short script gate findings (not blocking):', shortsGate.blockingIssues.slice(0, 3).map((i) => `[${i.gate}] ${i.detail}`).join(' | '));
           }
 
           for (let sAttempt = 1; sAttempt <= 2; sAttempt++) {
@@ -1724,7 +1651,7 @@ export default function BatchMode({
       outroVideo: null,
       bgMusic: null,
       bgMusicVolume: 0.20,
-      channelName: localStorage.getItem('channelName') || 'All Channels (11 Channels)',
+      channelName: localStorage.getItem('channelName') || 'All Channels (13 Channels)',
       targetChannelId: 'all-channels',
       autoUploadToYouTube: true,
       showSocialOverlay: localStorage.getItem('showSocialOverlay') !== 'false',
@@ -2225,7 +2152,7 @@ export default function BatchMode({
             onClick={() => {
               if (confirm('Are you sure you want to clear all groups and items?')) {
                 processedBatchKeysRef.current.clear();
-                setGroups([{ id: Math.random().toString(36).substring(7), items: [{ id: Math.random().toString(36).substring(7), amazonUrl: '', affiliateLink: '', alibabaAffiliateLink: '', status: 'idle' }], isExpanded: true, name: 'Main Category', channelName: 'All Channels (11 Channels)', targetChannelId: 'all-channels', autoUploadToYouTube: true, createShorts: true, showSocialOverlay: true, showQRCode: true, showStockFootage: true, exportMethod: 'cpu', introVideo: null, outroVideo: null, bgMusic: null, bgMusicVolume: 0.20 }]);
+                setGroups([{ id: Math.random().toString(36).substring(7), items: [{ id: Math.random().toString(36).substring(7), amazonUrl: '', affiliateLink: '', alibabaAffiliateLink: '', status: 'idle' }], isExpanded: true, name: 'Main Category', channelName: 'All Channels (13 Channels)', targetChannelId: 'all-channels', autoUploadToYouTube: true, createShorts: true, showSocialOverlay: true, showQRCode: true, showStockFootage: true, exportMethod: 'cpu', introVideo: null, outroVideo: null, bgMusic: null, bgMusicVolume: 0.20 }]);
               }
             }}
 
@@ -2705,8 +2632,8 @@ export default function BatchMode({
                               }}
                               className="w-full px-3 py-1.5 bg-zinc-900/90 border border-zinc-700/80 rounded-lg text-xs text-white focus:ring-1 focus:ring-indigo-500 outline-none font-semibold"
                             >
-                              <option value="standard">Standard (~4 Mins, 480-550 words)</option>
-                              <option value="long">Long-Form (~6-7 Mins, 800-920 words)</option>
+                              <option value="standard">Standard (4 min: 3:45–4:05)</option>
+                              <option value="long">Long-Form (6:15–7:00)</option>
                             </select>
                           </div>
 

@@ -157,17 +157,12 @@ export function buildAmazonDeepLinks(
       ? `https://www.${effectiveDomain}/dp/${asin}${tagParam}`
       : normalizeHttpsUrl(rawAffiliateLink) || rawAffiliateLink);
 
-  // 2. Android Intent Scheme (Launches Amazon Shopping app package directly)
-  // com.amazon.mShop.android.shopping
-  const androidIntentUrl = asin
-    ? `intent://www.${effectiveDomain}/dp/${asin}/${tagParam}#Intent;scheme=https;package=com.amazon.mShop.android.shopping;S.browser_fallback_url=${encodeURIComponent(desktopUrl)};end;`
-    : `intent://${rawAffiliateLink.replace(/^https?:\/\//, '')}#Intent;scheme=https;package=com.amazon.mShop.android.shopping;S.browser_fallback_url=${encodeURIComponent(rawAffiliateLink)};end;`;
-
-  // 3. iOS Deep Link Scheme
-  // com.amazon.mobile.shopping.web or amazon://
-  const iosDeepLinkUrl = asin
-    ? `com.amazon.mobile.shopping.web://www.${effectiveDomain}/dp/${asin}${tagParam}`
-    : `com.amazon.mobile.shopping.web://${rawAffiliateLink.replace(/^https?:\/\//, '')}`;
+  // 2/3. App links: the plain https URL IS the app link. Amazon documents iOS Universal Links and
+  // Android App Links (plain https amazon.com URLs) as opening the Amazon Shopping app with Associates
+  // attribution preserved. Custom schemes (com.amazon.mobile.shopping.web://, intent://) are
+  // undocumented for Associates and are deliberately no longer generated.
+  const androidIntentUrl = desktopUrl;
+  const iosDeepLinkUrl = desktopUrl;
 
   // Check if an origin is a local loopback/private network that cannot be reached by external mobile devices
   const isLocalOrigin = (urlStr: string) => {

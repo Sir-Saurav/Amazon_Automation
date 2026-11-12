@@ -140,6 +140,26 @@ export const CHANNEL_BRANDING_PROFILES: Record<string, ChannelBranding> = {
     badgeStyle: 'solid',
     personality: 'review',
   },
+  'tech-authority': {
+    id: 'tech-authority',
+    name: 'Tech Authority',
+    primaryColor: '#ef4444', // Authority Crimson Red
+    secondaryColor: '#18181b', // Carbon Slate
+    accentColor: '#f59e0b', // Benchmark Gold
+    fontFamily: '"Montserrat", "Arial Black", sans-serif',
+    badgeStyle: 'solid',
+    personality: 'tech',
+  },
+  'gadget-scope': {
+    id: 'gadget-scope',
+    name: 'Gadget Scope',
+    primaryColor: '#10b981', // Emerald Scope Green
+    secondaryColor: '#064e3b', // Deep Forest
+    accentColor: '#38bdf8', // Scope Cyan
+    fontFamily: '"Montserrat", "Arial Black", sans-serif',
+    badgeStyle: 'neon',
+    personality: 'tech',
+  },
 };
 
 export function getChannelBranding(channelNameOrId?: string): ChannelBranding {

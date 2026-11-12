@@ -4,7 +4,9 @@ import { motion, AnimatePresence } from 'motion/react';
 import BatchMode, { DiscoveredBatchItemPayload, BatchGroupSummary } from './BatchMode';
 import AmazonProductDiscoveryModal, { AmazonDiscoveredProduct } from './components/AmazonProductDiscoveryModal';
 import { BackgroundVideoPreview } from './components/BackgroundVideoPreview';
-import { generateText, generateMetadata, generateScriptByAngleV2, AIProvider, extractFeatures, generateChapters, setAiCacheBypass } from './utils/aiUtils';
+import { generateText, generateMetadata, generateScriptByAngleV2, AIProvider, extractFeatures, generateChapters, registerScriptSections } from './utils/aiUtils';
+import { generateFittedScriptAndAudio } from './utils/durationFitter';
+import { buildLeanProductData } from './utils/leanScript';
 import { runShortsEngine, recheckScriptGates, type ScrapedProductData } from './utils/dynamicScriptEngine';
 import type { GateReport } from './utils/scriptEngine/types';
 import { generateContentDNA } from './utils/contentDNA';
@@ -341,6 +343,42 @@ export default function App() {
         console.log(`Generating script (Attempt ${attempts})...`);
         // Use Content DNA for script angle and voice variety
         const dna = generateContentDNA(result.productTitle);
+
+        // Standard (4 min) and long reviews: one-call lean script + duration fitter, so the
+        // voiceover lands in the target window (3:45–4:05 for standard) and always ends properly.
+        if (contentType === 'standard' || contentType === 'long') {
+          const featuresPromise = extractFeatures(aiProvider, result.productTitle).catch(() => [] as string[]);
+          const [introSec, outroSec] = await Promise.all([
+            introVideo ? getMediaDurationSafe(introVideo, 20000).catch(() => 0) : Promise.resolve(0),
+            outroVideo ? getMediaDurationSafe(outroVideo, 20000).catch(() => 0) : Promise.resolve(0),
+          ]);
+          const fitted = await generateFittedScriptAndAudio({
+            extraSeconds: (introSec || 0) + (outroSec || 0),
+            provider: aiProvider,
+            data: buildLeanProductData({
+              title: result.productTitle,
+              bullets: result.featureBullets,
+              specs: result.specsList,
+              description: result.productDescription,
+              reviewsSummary: result.reviewsSummary,
+              reviewSnippets: result.userReviewSnippets,
+            }),
+            contentType,
+            voice: ttsVoice || dna.voice.voice,
+          });
+          generatedScriptRef.current = fitted.script.script;
+          registerScriptSections(fitted.script.sections);
+          setScriptGate(null);
+          const features = await featuresPromise;
+          setProductFeatures(features);
+          const url = URL.createObjectURL(fitted.audioBlob);
+          setAudioUrl(prev => {
+            if (prev) URL.revokeObjectURL(prev);
+            return url;
+          });
+          return { url, features };
+        }
+
         // Phase 1.5: V2 returns the gate outcome. A needs_review script is
         // never voiced — it stops here and the red banner offers a Re-check.
         const scriptResult = await generateScriptByAngleV2(aiProvider, result.productTitle, contentType, dna.scriptAngle, attempts, undefined, {
@@ -358,18 +396,8 @@ export default function App() {
         setScriptGate(scriptResult.status && scriptResult.gateReport
           ? { status: scriptResult.status, report: scriptResult.gateReport }
           : null);
-        if (scriptResult.status === 'needs_review') {
-          // Facts were all fine but the writing scored low: draft once more from scratch (bypassing
-          // the AI response cache so it really is a new draft). Fact failures are never retried here.
-          const factClean = scriptResult.gateReport ? scriptResult.gateReport.blockingIssues.length === 0 : false;
-          if (factClean && attempts === 1) {
-            console.warn('[Gate] Script quality below the bar — generating one fresh draft...');
-            setAiCacheBypass(true);
-            continue;
-          }
-          console.warn('[Gate] Script flagged needs_review — TTS/render blocked until Re-check passes.');
-          return null;
-        }
+        // Strict mode is off: every generated script is voiced. Gate findings are logged only.
+        if (!script || !script.trim()) throw new Error('The AI returned an empty script. Please try again.');
 
         const featuresPromise = extractFeatures(aiProvider, result.productTitle);
 
@@ -435,7 +463,6 @@ export default function App() {
       setError(err.message || "Failed to generate AI voiceover");
       return null;
     } finally {
-      setAiCacheBypass(false);
       setGeneratingAudio(false);
     }
   };
@@ -901,15 +928,12 @@ export default function App() {
       };
       setShortsPhase('Stage S1: Category profile & angle pick...');
       const shortsOutput = await runShortsEngine(aiProvider, scrapedData);
-      // Phase 1.5 fail-closed: a needs_review short is never voiced or rendered.
+      // Strict mode is off: a short with gate findings is still voiced and rendered.
       if (shortsOutput.status === 'needs_review') {
-        const detail = (shortsOutput.gateReport?.blockingIssues || [])
-          .slice(0, 3)
-          .map((i) => `[${i.gate}] ${i.detail}`)
-          .join(' | ');
-        throw new Error(
-          `Short script flagged needs_review by the fact gates — not rendered. ${detail}`
-        );
+        console.warn('[Shorts] gate findings (not blocking):', (shortsOutput.gateReport?.blockingIssues || []).slice(0, 3).map((i) => `[${i.gate}] ${i.detail}`).join(' | '));
+      }
+      if (!shortsOutput.ttsScript || !shortsOutput.ttsScript.trim()) {
+        throw new Error('The AI returned an empty short script. Please try again.');
       }
       setShortsPhase('Synthesizing voiceover...');
       let ttsRes: Response | null = null;
@@ -1330,9 +1354,9 @@ export default function App() {
                       }}
                       className="w-full px-4 py-2 bg-white/10 border border-white/20 text-white rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-400 transition-all"
                     >
-                      <option value="standard">Standard Review (2-3 mins)</option>
+                      <option value="standard">Standard Review (4 min: 3:45–4:05)</option>
                       <option value="short">Viral Short (&lt; 60s)</option>
-                      <option value="long">Extended In-Depth (6 mins)</option>
+                      <option value="long">Extended In-Depth (6:15–7:00)</option>
                     </select>
                   </div>
                 </div>

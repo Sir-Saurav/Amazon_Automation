@@ -221,19 +221,13 @@ async function prepareJob(product: ProductInput, index: number): Promise<string>
     const gateResult = await generateScriptByAngleV2(AI_PROVIDER, productTitle, CONTENT_TYPE, dna.scriptAngle, attempt);
     script = gateResult.script;
     scriptGate = gateResult.gateReport;
-    // Fail closed (Phase 1.5): needs_review scripts are never rendered or uploaded.
-    if (gateResult.status === 'needs_review') {
-      console.error(`[${index + 1}] ❌ Script failed fact checks — SKIPPING render/upload for "${productTitle}"`);
-      for (const issue of (scriptGate?.blockingIssues || []).slice(0, 8)) {
-        console.error(`[${index + 1}]    [${issue.gate}] ${issue.detail}`);
-      }
-      const failedDir = path.join(WORKSPACE, '_needs_review');
-      fs.mkdirSync(failedDir, { recursive: true });
-      fs.writeFileSync(
-        path.join(failedDir, `${(productTitle || 'product').replace(/[^a-z0-9]+/gi, '_').slice(0, 60)}.txt`),
-        `# NEEDS REVIEW — ${productTitle}\n\nREASON: ${JSON.stringify(scriptGate?.blockingIssues || [], null, 2)}\n\n--- SCRIPT ---\n${script}`
-      );
+    // Strict mode is off: every script is rendered; gate findings are logged only.
+    if (!script || !script.trim()) {
+      console.error(`[${index + 1}] ❌ AI returned an empty script — skipping "${productTitle}"`);
       return null;
+    }
+    if ((scriptGate?.blockingIssues || []).length > 0) {
+      console.warn(`[${index + 1}] ⚠ ${scriptGate!.blockingIssues.length} gate finding(s) — rendering anyway (strict mode off).`);
     }
     audioBuffer = await apiTts(script, dna.voice.voice);
     if (CONTENT_TYPE !== 'long' || audioBuffer.length / 24_000 >= 300) break;

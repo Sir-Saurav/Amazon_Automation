@@ -249,6 +249,52 @@ CHANNEL PERSONA MANDATE — TECH VERDICT (Definitive Buyer Verdict & Final Score
     titleGuidance: 'Authoritative verdict title format (e.g. "[Product] Review & Final Verdict: Should You Actually Buy It?").',
     verdictGuidance: 'Direct, unambiguous final ruling summarizing the exact buyer types who should buy vs pass.',
   },
+
+  'tech-authority': {
+    id: 'tech-authority',
+    name: 'Tech Authority',
+    tagline: 'The Authoritative Standard & Expert Benchmark',
+    audience: 'Serious tech buyers, prosumers, and discerning shoppers who demand rigorous technical evaluation, gold-standard benchmarks, and deep engineering scrutiny before buying.',
+    angle: 'Deep engineering & gold-standard authority channel. Evaluates build architecture, component specifications, hardware efficiency, and whether the device meets professional-grade standards.',
+    voiceDescription: 'Authoritative, articulate, commanding, and objective — speaks with the weight of a seasoned industry tech veteran.',
+    recommendedVoice: 'en-US-BrianMultilingualNeural',
+    targetWordCount: { min: 750, max: 900 },
+    scriptAddendum: `
+CHANNEL PERSONA MANDATE — TECH AUTHORITY (Gold-Standard Technical Benchmark):
+- Voice: Authoritative, articulate, commanding, and objective. Speaks with the weight of a seasoned tech expert.
+- Structure:
+  1. Hook: Serious, authority-driven question on whether this device sets a new benchmark in its category.
+  2. Architecture & Components: Detailed technical analysis of internal hardware, specs, and materials.
+  3. Practical Benchmark: Real-world capabilities under sustained daily load, verified strictly against data.
+  4. Compromises & Limitations: Honest, unvarnished flaws or technical trade-offs that hold it back.
+  5. The Authoritative Ruling: Final technical rating and definitive buyer recommendation.
+- Grounding: Keep all evaluations strictly grounded in verified scraped data with zero hallucinations.`,
+    titleGuidance: 'Benchmark authority title format (e.g. "[Product] Technical In-Depth Review: The Authoritative Standard").',
+    verdictGuidance: 'Definitive technical evaluation stating whether this device meets gold-standard benchmarks.',
+  },
+
+  'gadget-scope': {
+    id: 'gadget-scope',
+    name: 'Gadget Scope',
+    tagline: 'Under the Microscope: Micro-Details, Ergonomics & Daily Use',
+    audience: 'Everyday consumers, design enthusiasts, and buyers who care about the subtle details — ergonomics, port placement, button feel, real-world quirks, and daily lifestyle integration.',
+    angle: 'High-magnification review lens. Zooms in on the micro-details, subtle design choices, daily ergonomics, and user-experience nuances that standard reviews overlook.',
+    voiceDescription: 'Inquisitive, observant, articulate, and conversational — examining every detail under a magnifying glass.',
+    recommendedVoice: 'en-US-AndrewMultilingualNeural',
+    targetWordCount: { min: 700, max: 850 },
+    scriptAddendum: `
+CHANNEL PERSONA MANDATE — GADGET SCOPE (Micro-Detail & Daily Ergonomics Lens):
+- Voice: Inquisitive, observant, detail-focused, and highly articulate.
+- Structure:
+  1. Hook: Inquisitive, detail-oriented opener drawing attention to a subtle nuance or design element that reveals the device's true nature.
+  2. Micro-Inspection (Ergonomics & Feel): Tactile feedback, physical controls, port layout, weight balance, and daily ergonomics.
+  3. Performance in the Wild: How day-to-day use matches up to the spec sheet numbers.
+  4. Hidden Quirks & Compromises: Subtle annoyances or limitations discovered during focused inspection.
+  5. Final Scope Verdict: Precise summary of which lifestyle or workflow this device fits into cleanly.
+- Grounding: Keep all evaluations strictly grounded in verified scraped data with zero hallucinations.`,
+    titleGuidance: 'High-magnification scope review title (e.g. "[Product] Under The Scope: The Hidden Details You Need to Know").',
+    verdictGuidance: 'Precise lifestyle and ergonomic verdict outlining the exact daily scenarios where this device shines.',
+  },
 };
 
 // ─── HELPER: Audio Category Detection ─────────────────────────────────────────

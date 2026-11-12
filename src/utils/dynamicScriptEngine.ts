@@ -2014,15 +2014,18 @@ SOURCE TEXT SNIPPET: ${stage0.sourceText.slice(0, 900)}`;
       const badSentences = new Set(hardIssues.map((g) => g.sentence).filter(Boolean));
       kept = best.sentences.filter((x) => !badSentences.has(x.sentence));
     }
-    const keptText = kept.map((x) => x.sentence).join(' ').trim();
+    let keptText = kept.map((x) => x.sentence).join(' ').trim();
     const keptWords = keptText.split(/\s+/).filter(Boolean).length;
     const wordFloor = Math.max(1, Math.floor(sectionSpec.min_words * 0.7));
     // The word floor only applies when ungrounded sentences were cut out. A section that passed
     // every fact gate but came out a little short is kept: dropping it left holes that pushed
     // whole scripts into needs_review even though nothing in them was wrong.
     if (!keptText || (hardIssues.length > 0 && keptWords < wordFloor)) {
-      console.warn(`[DynamicEngine] Section "${sectionSpec.section}" failed fact gates after ${MAX_ATTEMPTS} attempts and cannot be salvaged (${keptWords}/${wordFloor} words); dropped.`);
-      return null;
+      // Strict mode is off: rather than dropping the whole section, keep the best draft as written.
+      if (!best.text.trim()) return null;
+      console.warn(`[DynamicEngine] Section "${sectionSpec.section}" still has gate issues after ${MAX_ATTEMPTS} attempts — keeping the best draft anyway.`);
+      kept = best.sentences;
+      keptText = best.text.trim();
     }
     if (hardIssues.length > 0) {
       console.warn(`[DynamicEngine] Section "${sectionSpec.section}" kept ${keptWords}/${best.text.split(/\s+/).length} words after dropping ${best.sentences.length - kept.length} ungrounded sentences.`);
@@ -2328,8 +2331,13 @@ export async function generateFullDynamicScript(
   const factSheetResult = await getOrBuildFactSheet(provider, rawData, stage0.cleanData);
   const factSheet = factSheetResult.sheet;
   console.log('[DynamicEngine] Fact Sheet: %d verified facts (dropped %d unverified quotes)', factSheet.facts.length, factSheetResult.droppedCount);
-  if (factSheetResult.status === 'needs_review' || factSheet.facts.length === 0) {
+  // Strict mode is off: a thin fact sheet is only a warning. Only zero facts stops the engine
+  // (the caller then falls back to a simple direct script).
+  if (factSheet.facts.length === 0) {
     return buildNeedsReview(factSheetResult.reason || 'fact sheet has no verified facts (thin listing)');
+  }
+  if (factSheetResult.status === 'needs_review') {
+    console.warn('[DynamicEngine] thin fact sheet — continuing anyway:', factSheetResult.reason || '');
   }
 
   // Stage 1: Category Profile — V2 from the Fact Sheet (Phase 4.1), falling
@@ -2357,15 +2365,15 @@ export async function generateFullDynamicScript(
   (profile as any).primary_keyword = profileV2.profile.primary_keyword;
   console.log('[DynamicEngine] Stage 1 (V2):', profile.product_type, '| Confidence:', profile.confidence, '| never_mention:', profileV2.profile.never_mention.length, 'items');
   if (profile.confidence === 'low') {
-    return buildNeedsReview(`category profile confidence is low (${profile.conflict || 'facts disagree'}); human review required`);
+    console.warn(`[DynamicEngine] category profile confidence is low (${profile.conflict || 'facts disagree'}) — continuing anyway`);
   }
 
   // Stage 1.6: Buyer Map (Phase 4.2) — grounded personas for self-identification.
   const buyerMapResult = await generateBuyerMap(provider, factSheet, profile.product_type);
   if (buyerMapResult && buyerMapResult.status === 'needs_review') {
-    return buildNeedsReview(buyerMapResult.reason || 'buyer map could not ground 2 personas');
+    console.warn('[DynamicEngine]', buyerMapResult.reason || 'buyer map could not ground 2 personas', '— continuing anyway');
   }
-  const buyerMap = buyerMapResult!.map;
+  const buyerMap = buyerMapResult?.map || { personas: [], not_for: [] };
   console.log('[DynamicEngine] Buyer Map: %d personas, %d not-for', buyerMap.personas.length, buyerMap.not_for.length);
 
   // Stage 2: Evidence Brief
@@ -2425,9 +2433,11 @@ export async function generateFullDynamicScript(
   }
   // Fail closed (Phase 1.3): never throw into the ungated legacy fallbacks.
   // A missing hook or verdict, or too many holes, means the script would feel broken.
-  if (sectionOutputs.length === 0 || failedSections > Math.floor(outline.length / 3)
-      || !sectionOutputs.some((o) => o.section === outline[0].section)
-      || !sectionOutputs.some((o) => o.section === outline[outline.length - 1].section)) {
+  // Strict mode is off: missing sections are a warning; only a script with no sections at all stops.
+  if (failedSections > 0) {
+    console.warn(`[DynamicEngine] ${failedSections}/${outline.length} sections produced nothing — continuing with the rest`);
+  }
+  if (sectionOutputs.length === 0) {
     const partial = sectionOutputs.map((o) => o.text).join(' ').trim();
     return buildNeedsReview(
       `Stage 4 failed on ${failedSections}/${outline.length} sections (including hook or verdict)`,
@@ -2646,7 +2656,11 @@ Return ONLY the rewritten sentence, nothing else.`;
   };
   const gatesClean = hardIssues.length === 0;
   const judgeOk = !judgeScores || (judgeScores.average >= scriptJudgeMin());
-  const status: ScriptStatus = gatesClean && judgeOk && !judgeError ? 'ready' : 'needs_review';
+  // Strict mode is off (user request 2026-11-11): findings are reported, never blocking.
+  const status: ScriptStatus = 'ready';
+  if (!gatesClean || !judgeOk || judgeError) {
+    console.warn(`[DynamicEngine] ${hardIssues.length} gate issue(s), judge ${judgeScores?.average ?? 'n/a'} — approved anyway (strict mode off).`);
+  }
   gateReport.status = status;
 
   const usedFacts = new Set<string>();
@@ -2988,7 +3002,8 @@ export async function runShortsEngine(
   const factSheetResult = await getOrBuildFactSheet(provider, rawData, stage0.cleanData);
   const factSheet = factSheetResult.sheet;
   console.log('[ShortsEngine] Fact Sheet: %d verified facts', factSheet.facts.length);
-  if (factSheetResult.status === 'needs_review' || factSheet.facts.length === 0) {
+  // Strict mode is off: a thin fact sheet is only a warning; zero facts still stops.
+  if (factSheet.facts.length === 0) {
     return buildNeedsReview(factSheetResult.reason || 'fact sheet has no verified facts', null);
   }
 
@@ -3020,6 +3035,7 @@ export async function runShortsEngine(
     productType: profile.product_type,
   };
   let accepted: { sentences: ShortsWriterSentence[]; beats: ShortsBeats } | null = null;
+  let bestDraft: { sentences: ShortsWriterSentence[]; beats: ShortsBeats } | null = null;
   const allGateIssues: GateIssue[] = [];
   let lastStructural: string[] = [];
   for (let attempt = 1; attempt <= 3 && !accepted; attempt++) {
@@ -3031,6 +3047,7 @@ export async function runShortsEngine(
       const raw = await generateText(provider, prompt);
       const parsed = parseShortsOutput(raw);
       if (!parsed) { console.warn(`[ShortsEngine] S3 attempt ${attempt}: unparseable output`); continue; }
+      if (!bestDraft || parsed.sentences.length > bestDraft.sentences.length) bestDraft = { sentences: parsed.sentences, beats: parsed.beats };
       const validation = validateShortsScriptV2(parsed.sentences, factSheet, shortsCtx);
       if (validation.passed) {
         accepted = { sentences: parsed.sentences, beats: parsed.beats };
@@ -3046,8 +3063,12 @@ export async function runShortsEngine(
   }
 
   if (!accepted) {
-    return buildNeedsReview('shorts writer failed fact gates after 3 attempts', null);
+    // Strict mode is off: use the best draft even though it has gate findings.
+    if (!bestDraft) return buildNeedsReview('shorts writer returned no usable output after 3 attempts', null);
+    console.warn('[ShortsEngine] no draft passed every gate — using the best draft anyway (strict mode off).');
+    accepted = bestDraft;
   }
+  const beforeVerifier = accepted;
 
   // Fact Verifier V1 on the shorts sentences (Phase 8.2 — same truth machine).
   const verifierResults: VerifierResult[] = [];
@@ -3072,7 +3093,9 @@ export async function runShortsEngine(
   // Word floor after drops (Phase 1.2 rules): 70% of 120.
   const keptWords = accepted.sentences.map((s) => s.sentence).join(' ').split(/\s+/).filter(Boolean).length;
   if (keptWords < 84) {
-    return buildNeedsReview(`shorts script fell below 84 words after verifier drops (${keptWords} kept)`, null);
+    // Strict mode is off: if the verifier cut too much, keep the draft as written.
+    console.warn(`[ShortsEngine] verifier left only ${keptWords} words — keeping the unfiltered draft (strict mode off).`);
+    accepted = beforeVerifier;
   }
 
   // Assemble the display script + a legacy-shaped ShortsScriptOutput for callers.
@@ -3106,7 +3129,11 @@ export async function runShortsEngine(
     hardIssues.push({ gate: 'J', severity: 'hard', sentence: '', detail: 'shorts quality judge failed after retry' });
   }
   const softIssues = allGateIssues.filter((g) => g.severity === 'soft');
-  const status: ScriptStatus = hardIssues.length === 0 && (!judgeScores || judgeScores.average >= scriptJudgeMin()) && !judgeError ? 'ready' : 'needs_review';
+  // Strict mode is off (user request 2026-11-11): findings are reported, never blocking.
+  const status: ScriptStatus = 'ready';
+  if (hardIssues.length > 0 || (judgeScores && judgeScores.average < scriptJudgeMin())) {
+    console.warn(`[ShortsEngine] ${hardIssues.length} gate issue(s), judge ${judgeScores?.average ?? 'n/a'} — approved anyway.`);
+  }
   const gateReport: GateReport = {
     blockingIssues: hardIssues,
     softIssues,

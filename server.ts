@@ -12,6 +12,7 @@ import ffmpegPath from 'ffmpeg-static';
 import { google } from 'googleapis';
 import multer from 'multer';
 import { cleanScript } from './src/utils/aiUtils';
+import { guardAffiliateLinks } from './src/utils/affiliateGuard';
 import {
   prepSpeech,
   buildSpeechChunks,
@@ -127,7 +128,7 @@ function reloadEnv() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// YOUTUBE MULTI-CHANNEL SYSTEM & DIRECT UPLOAD MANAGER (11 Channels)
+// YOUTUBE MULTI-CHANNEL SYSTEM & DIRECT UPLOAD MANAGER (13 Channels)
 // ═══════════════════════════════════════════════════════════════════════════
 
 export interface YouTubeChannelRecord {
@@ -362,7 +363,7 @@ async function processPendingComments(): Promise<void> {
         const youtube = google.youtube({ version: 'v3', auth: getOAuth2Client(channel) });
         await youtube.commentThreads.insert({
           part: ['snippet'],
-          requestBody: { snippet: { videoId: item.videoId, topLevelComment: { snippet: { textOriginal: item.text } } } },
+          requestBody: { snippet: { videoId: item.videoId, topLevelComment: { snippet: { textOriginal: (await guardAffiliateLinks(item.text)).text } } } },
         });
         console.log(`[Comments] ✓ Posted queued verdict comment on ${item.videoId} (${channel.name}). Pin it in YouTube Studio for best results.`);
         (item as any).done = true;
@@ -1402,12 +1403,18 @@ function benchModel(key: string, model: string, status: number | string, msg: st
   let reason: string;
   const retrySec = parseRetrySeconds(msg);
   const daily = /per.?day|PerDay|daily|tokens per day|TPD|RPD/i.test(msg);
-  if (status === 429 && (daily || (retrySec && retrySec > 600))) {
+  if (status === 429 && /per month|\/ ?month|monthly|calls \/ month/i.test(msg)) {
+    ms = 24 * 3600_000;
+    reason = 'monthly quota used up';
+  } else if (status === 429 && (daily || (retrySec && retrySec > 600))) {
     ms = retrySec ? Math.min(24 * 3600_000, retrySec * 1000) : msUntilPacificMidnight();
     reason = 'daily quota used up';
   } else if (status === 429) {
     ms = Math.min(10 * 60_000, Math.max(15_000, (retrySec || 60) * 1000));
     reason = 'rate limited';
+  } else if (status === 402) {
+    ms = 30 * 60_000;
+    reason = 'no credit';
   } else if (status === 404 || status === 410 || (status === 400 && /DEGRADED|not found|does not exist|no longer available|end of life/i.test(msg))) {
     ms = 6 * 60 * 60_000;
     reason = 'model unavailable';
@@ -1589,10 +1596,11 @@ function buildAiProviders(): AiProviderConfig[] {
       name: 'mistral',
       url: 'https://api.mistral.ai/v1/chat/completions',
       key: process.env.MISTRAL_API_KEY || '',
-      model: process.env.MISTRAL_MODEL || 'mistral-small-latest',
+      // open-mistral-nemo answers on this account (≈8s) while mistral-small-latest is usually 429.
+      model: process.env.MISTRAL_MODEL || 'open-mistral-nemo',
       fallbackModels: [
-        'mistral-small-latest',
         'open-mistral-nemo',
+        'mistral-small-latest',
         'mistral-medium-latest',
         'codestral-latest',
         'ministral-8b-latest',
@@ -1652,7 +1660,7 @@ function buildAiProviders(): AiProviderConfig[] {
         'nvidia/nemotron-3.5-super-vl-120b-a12b',
       ],
       maxTokens: 8192,
-      timeoutMs: 30000,
+      timeoutMs: 20000,
     },
   ];
 
@@ -3662,6 +3670,21 @@ async function startServer() {
     // Pass 1 honours the provider breaker and model benching. If nothing answered, pass 2 retries the
     // skipped providers and any model benched for a transient reason (overload/slow) — but never a
     // model whose daily quota is known to be used up, since that is a guaranteed 429.
+    // Round 2 only happens when every usable model was briefly rate-limited (e.g. Groq's
+    // 1,000-tokens-per-minute cap): wait for the soonest one to clear instead of failing the video.
+    for (let round = 1; round <= 2; round++) {
+    if (round === 2) {
+      if (res.headersSent) break;
+      const soonest = providers
+        .flatMap((p) => providerModels(p).map((m) => isModelCoolingDown(p.key, m)))
+        .filter((c): c is { until: number; reason: string } => !!c && /rate limited|overloaded/.test(c.reason))
+        .map((c) => c.until - Date.now())
+        .sort((a, b) => a - b)[0];
+      if (soonest === undefined || soonest > 70_000 || soonest > remainingMs() - 20_000) break;
+      console.log(`AI: all usable models briefly rate-limited — waiting ${Math.ceil(soonest / 1000)}s, then retrying`);
+      await sleep(Math.max(0, soonest) + 500);
+      skippedByBreaker.length = 0;
+    }
     for (let pass = 1; pass <= 2; pass++) {
     const queue = pass === 1 ? ordered : skippedByBreaker.splice(0);
     if (pass === 2 && queue.length) console.log(`AI: Last-resort pass for: ${queue.map((q) => q.name).join(', ')}`);
@@ -3677,7 +3700,9 @@ async function startServer() {
         ? modelsForRequest(p)
         : providerModels(p).filter((m) => {
             const c = isModelCoolingDown(p.key, m);
-            return !c || !/daily|unavailable/.test(c.reason);
+            // Only retry models benched for short rate limits/overload. Slow or empty-reply models
+            // just burned 20-30s each again in the last-resort pass, which is what made videos stall.
+            return !c || /rate limited|overloaded/.test(c.reason);
           });
       if (!modelsToTry.length) {
         if (pass === 1) skippedByBreaker.push(p);
@@ -3768,6 +3793,8 @@ async function startServer() {
           if (status === 402 && !isFreeModel(modelName)) {
             const nextFree = modelsToTry.findIndex((m, i) => i > mi && isFreeModel(m));
             if (nextFree !== -1) {
+              // No credit: bench every paid model of this provider so later calls go straight to the free ones.
+              for (const m of providerModels(p)) if (!isFreeModel(m)) benchModel(p.key, m, 402, fullMsg);
               errors.push(`${p.name}:${modelName} (402): ${msg}`);
               console.log(`AI: ${p.name} has no credit for paid models — switching to free model ${modelsToTry[nextFree]}`);
               mi = nextFree - 1;
@@ -3786,6 +3813,10 @@ async function startServer() {
 
           errors.push(`${p.name}:${modelName} (${status}): ${msg}`);
 
+          // "Request too large … Limit 1000, Requested 1079": this request can never fit that model's
+          // per-minute cap, so waiting is pointless — move straight to the next model without benching.
+          if (status === 429 && /request too large/i.test(fullMsg)) break;
+
           if (status === 429 || status === 503) {
             // Short per-second/minute limits (Groq TPM "try again in 2.5s"): wait once and retry
             const waitSec = parseRetrySeconds(fullMsg);
@@ -3803,6 +3834,9 @@ async function startServer() {
             || (status === 400 && /DEGRADED|not found|does not exist|no longer available|end of life/i.test(fullMsg))) {
             benchModel(p.key, modelName, status, fullMsg);
           }
+          // A timeout usually means the whole provider is slow right now (NVIDIA free tier):
+          // don't spend another 20-30s on its next model in this same request.
+          if (status === 'timeout') mi = modelsToTry.length;
           break;
         }
         } // attempt loop
@@ -3810,6 +3844,7 @@ async function startServer() {
     }
     if (res.headersSent) break;
     } // pass loop
+    } // round loop
 
     clearTimeout(routeTimer);
     if (!res.headersSent) {
@@ -3991,7 +4026,7 @@ async function startServer() {
 
   // ── YouTube Multi-Channel Management & Direct Upload API ──────────────────
 
-  // GET /api/youtube/channels → list all 11 channels with live token validation & accurate 24h quota
+  // GET /api/youtube/channels → list all 13 channels with live token validation & accurate 24h quota
   app.get('/api/youtube/channels', async (req, res) => {
     reloadEnv();
     const forceCheck = req.query.forceCheck === 'true';
@@ -4465,7 +4500,10 @@ async function startServer() {
         : (originalName.endsWith('.webm') || rawMime.includes('webm') ? 'video/webm' : 'video/mp4');
 
       const { channelId = 'gadget-verse', title, description = '', privacyStatus = 'public', amazonUrl, allowDuplicate, pinnedComment, comment } = req.body;
-      const targetComment = String(pinnedComment || comment || '').trim();
+      // Affiliate guard: every Amazon link in the pinned comment must credit the owner's tag.
+      const commentGuard = await guardAffiliateLinks(String(pinnedComment || comment || '').trim());
+      for (const c of commentGuard.changes) console.warn(`[AffiliateGuard] comment: ${c.reason}: ${c.from} → ${c.to}`);
+      const targetComment = commentGuard.text;
 
       let tags: string[] = [];
       try {
@@ -4565,7 +4603,10 @@ async function startServer() {
       // YouTube rejects '<' and '>' in titles/descriptions, and rejects the whole upload
       // ("invalid video keywords") when tags break its rules. Sanitise defensively here.
       const safeTitle = String(title).replace(/[<>]/g, '').replace(/\s+/g, ' ').substring(0, 100).trim();
-      const safeDescription = String(description).replace(/</g, '‹').replace(/>/g, '›').substring(0, 5000).trim();
+      // Affiliate guard: every Amazon link in the description must credit the owner's tag.
+      const descGuard = await guardAffiliateLinks(String(description));
+      for (const c of descGuard.changes) console.warn(`[AffiliateGuard] description: ${c.reason}: ${c.from} → ${c.to}`);
+      const safeDescription = descGuard.text.replace(/</g, '‹').replace(/>/g, '›').substring(0, 5000).trim();
       const safeTags = sanitizeYouTubeTags(tags);
 
       const videoMetadata = {
