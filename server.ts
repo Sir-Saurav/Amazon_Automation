@@ -13,6 +13,7 @@ import { google } from 'googleapis';
 import multer from 'multer';
 import { cleanScript } from './src/utils/aiUtils';
 import { guardAffiliateLinks } from './src/utils/affiliateGuard';
+import { registerPinterestRoutes } from './src/pinterest/studio';
 import {
   prepSpeech,
   buildSpeechChunks,
@@ -1799,6 +1800,9 @@ async function startServer() {
   });
 
   app.use(express.json({ limit: '50mb' }));
+
+  // BelleBliss Fashions — Pinterest studio (video/image pins, queue, analytics).
+  registerPinterestRoutes(app, PORT);
   
   app.get('/api/ping', (req, res) => {
     res.json({ status: 'ok', timestamp: Date.now() });
@@ -3240,6 +3244,7 @@ async function startServer() {
       let productDescription = '';
       const featureBullets: string[] = [];
       const specsList: string[] = [];
+      const colorImages: string[] = [];
       let reviewsSummary = '';
       const userReviewSnippets: string[] = [];
       const mainImages: { src: string; alt: string; isCustomerPhoto?: boolean }[] = [];
@@ -3332,6 +3337,62 @@ async function startServer() {
             featureBullets.push(t.replace(/\s+/g, ' '));
           }
         });
+
+        // Apparel / fashion layout: "About this item" + "Product details" live in the product-facts block.
+        if (featureBullets.length === 0) {
+          $('#productFactsDesktopExpander ul li span.a-list-item, #productFactsDesktop_feature_div ul li span.a-list-item, #pqv-feature-bullets li, #feature-bullets-btf li span.a-list-item').each((_, el) => {
+            const t = $(el).text().trim().replace(/\s+/g, ' ');
+            if (t && t.length > 12 && !/make sure this fits|see more product details/i.test(t)) featureBullets.push(t);
+          });
+        }
+        $('#productFactsDesktopExpander .product-facts-detail, #productFactsDesktop_feature_div .product-facts-detail, [id^="productFactsDesktop"] .a-fixed-left-grid').each((_, el) => {
+          const key = $(el).find('.a-col-left').first().text().trim().replace(/\s+/g, ' ');
+          const val = $(el).find('.a-col-right').first().text().trim().replace(/\s+/g, ' ');
+          if (key && val && key.length < 40 && val.length < 160) specsList.push(`${key}: ${val}`);
+        });
+        $('#productOverview_feature_div tr').each((_, el) => {
+          const cells = $(el).find('td');
+          const key = cells.eq(0).text().trim().replace(/\s+/g, ' ');
+          const val = cells.eq(1).text().trim().replace(/\s+/g, ' ');
+          if (key && val && key.length < 40 && val.length < 160) specsList.push(`${key}: ${val}`);
+        });
+        $('#detailBullets_feature_div li span.a-list-item').each((_, el) => {
+          const key = $(el).find('span.a-text-bold').first().text().replace(/[:‎‏\s]+$/g, '').replace(/\s+/g, ' ').trim();
+          const val = $(el).children('span').last().text().trim().replace(/\s+/g, ' ');
+          if (key && val && key !== val && key.length < 40 && val.length < 160 && !/customer reviews|best sellers rank/i.test(key)) specsList.push(`${key}: ${val}`);
+        });
+
+        // Selected colour's own gallery (hi-res). Fashion listings mix every colour's photos elsewhere.
+        try {
+          const at = html.search(/['"]colorImages['"]\s*:\s*\{\s*['"]initial['"]\s*:\s*\[/);
+          const open = at >= 0 ? html.indexOf('[', at) : -1;
+          let close = -1;
+          if (open >= 0) {
+            // Bracket-match the array (items contain nested [w,h] arrays and quoted URLs).
+            let depth = 0, inStr = false;
+            for (let i = open; i < Math.min(html.length, open + 200_000); i++) {
+              const ch = html[i];
+              if (inStr) { if (ch === '\\') i++; else if (ch === '"') inStr = false; continue; }
+              if (ch === '"') inStr = true;
+              else if (ch === '[') depth++;
+              else if (ch === ']' && --depth === 0) { close = i; break; }
+            }
+          }
+          if (close > open) {
+            const arr = JSON.parse(html.slice(open, close + 1));
+            for (const it of arr) {
+              const u = it?.hiRes || it?.large;
+              if (typeof u === 'string' && u.startsWith('http')) colorImages.push(u);
+            }
+          }
+          if (colorImages.length === 0) {
+            // Image block JSON lists the selected colour's gallery as "hiRes" entries, in order.
+            for (const m of html.matchAll(/"hiRes"\s*:\s*"(https:[^"]+)"/g)) {
+              if (colorImages.length >= 12) break;
+              colorImages.push(m[1]);
+            }
+          }
+        } catch { /* optional */ }
 
         // Technical Specs
         $('#productDetails_techSpec_section_1 tr, #prodDetails table tr, table.techSpecRow tr, #technicalSpecifications_section_1 tr').each((_, el) => {
@@ -3587,7 +3648,7 @@ async function startServer() {
         productTitle: cleanTitle, 
         fullContext: fullContext,
         featureBullets: featureBullets,
-        specsList: specsList,
+        specsList: Array.from(new Set(specsList)),
         reviewsSummary: reviewsSummary,
         userReviewSnippets: userReviewSnippets,
         productDescription: productDescription,
@@ -3595,6 +3656,7 @@ async function startServer() {
         customerPhotos: uniqueCust,
         relatedImages: uniqueMain.slice(0, 6),
         productVideos: finalProxiedVideos.slice(0, 10),
+        colorImages: Array.from(new Set(colorImages)).slice(0, 12),
         provider: successProvider
       });
     } catch (error: any) {

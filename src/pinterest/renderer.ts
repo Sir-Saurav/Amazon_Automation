@@ -1,0 +1,236 @@
+/**
+ * Frame-perfect renderer: a headless browser (Playwright bundled Chromium → installed Edge → Chrome)
+ * loads a template page, pauses every CSS animation and seeks it to each frame time; each frame is
+ * screenshotted and piped into ffmpeg (H.264 High, yuv420p, faststart — what Pinterest recommends).
+ */
+import fs from 'fs';
+import path from 'path';
+import { spawn } from 'child_process';
+import axios from 'axios';
+import ffmpegStatic from 'ffmpeg-static';
+import type { Browser } from 'playwright';
+import type { RenderImage } from './templates';
+import { MUSIC_DIR } from './store';
+
+const FFMPEG = (ffmpegStatic as unknown as string) || 'ffmpeg';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+
+let browserPromise: Promise<Browser> | null = null;
+
+async function launchBrowser(): Promise<Browser> {
+  const { chromium } = await import('playwright');
+  const attempts: Array<Record<string, unknown>> = [{}, { channel: 'msedge' }, { channel: 'chrome' }];
+  let lastErr: any;
+  for (const opts of attempts) {
+    try {
+      const b = await chromium.launch({ ...opts, headless: true, args: ['--force-color-profile=srgb', '--hide-scrollbars', '--disable-lcd-text'] });
+      console.log(`[Pinterest] Renderer browser ready (${(opts as any).channel || 'bundled chromium'} ${b.version()})`);
+      return b;
+    } catch (e) { lastErr = e; }
+  }
+  throw new Error(`No browser for rendering. Install Microsoft Edge or run "npx playwright install chromium". (${lastErr?.message?.split('\n')[0]})`);
+}
+
+export async function getBrowser(): Promise<Browser> {
+  if (!browserPromise) browserPromise = launchBrowser();
+  try {
+    const b = await browserPromise;
+    if (!b.isConnected()) throw new Error('disconnected');
+    return b;
+  } catch {
+    browserPromise = launchBrowser();
+    return browserPromise;
+  }
+}
+
+// One render at a time keeps memory flat and frame timing stable.
+let chain: Promise<unknown> = Promise.resolve();
+function serial<T>(fn: () => Promise<T>): Promise<T> {
+  const run = chain.then(fn, fn);
+  chain = run.catch(() => undefined);
+  return run;
+}
+
+/** Amazon serves any size from the same image id; ask for the 1500px master. */
+export function upgradeAmazonImage(url: string): string {
+  return url.replace(/\._[A-Z0-9,_]+_\.(jpg|jpeg|png|webp)(\?.*)?$/i, '._AC_SL1500_.$1');
+}
+
+function unproxy(url: string): string {
+  try {
+    if (url.startsWith('/api/proxy-image')) {
+      const u = new URL(url, 'http://x');
+      return u.searchParams.get('url') || url;
+    }
+  } catch { /* keep */ }
+  return url;
+}
+
+/** Download, de-duplicate and classify product photos (studio white background vs lifestyle). */
+export async function loadImages(urls: string[], max = 7): Promise<RenderImage[]> {
+  const seen = new Set<string>();
+  const datas: string[] = [];
+  for (const raw of urls) {
+    if (datas.length >= max) break;
+    const url = upgradeAmazonImage(unproxy(raw));
+    const key = url.replace(/\._[^/]+_\./, '.');
+    if (seen.has(key) || !/^https?:/i.test(url)) continue;
+    seen.add(key);
+    try {
+      const r = await axios.get(url, { responseType: 'arraybuffer', timeout: 15000, headers: { 'User-Agent': UA, Accept: 'image/avif,image/webp,image/*' } });
+      const buf = Buffer.from(r.data);
+      if (buf.length < 12_000) continue; // thumbnails / sprites
+      const type = String(r.headers['content-type'] || 'image/jpeg').split(';')[0];
+      datas.push(`data:${type};base64,${buf.toString('base64')}`);
+    } catch (e: any) {
+      try {
+        // Upgraded size may not exist for every id — retry the original URL once.
+        const orig = unproxy(raw);
+        if (orig === url) throw e;
+        const r = await axios.get(orig, { responseType: 'arraybuffer', timeout: 15000, headers: { 'User-Agent': UA } });
+        const buf = Buffer.from(r.data);
+        if (buf.length >= 12_000) datas.push(`data:${String(r.headers['content-type'] || 'image/jpeg').split(';')[0]};base64,${buf.toString('base64')}`);
+      } catch { /* skip image */ }
+    }
+  }
+  if (!datas.length) return [];
+
+  const browser = await getBrowser();
+  const page = await browser.newPage();
+  try {
+    const info: Array<{ w: number; h: number; studio: boolean; ok: boolean }> = await page.evaluate(async (list: string[]) => {
+      const out: Array<{ w: number; h: number; studio: boolean; ok: boolean }> = [];
+      for (const src of list) {
+        try {
+          const img = new Image();
+          img.src = src;
+          await img.decode();
+          const c = document.createElement('canvas');
+          const S = 96;
+          c.width = S; c.height = S;
+          const g = c.getContext('2d')!;
+          g.drawImage(img, 0, 0, S, S);
+          const d = g.getImageData(0, 0, S, S).data;
+          let white = 0, total = 0;
+          for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+            if (x > 4 && x < S - 5 && y > 4 && y < S - 5) continue; // border ring only
+            const i = (y * S + x) * 4;
+            total++;
+            if (d[i] > 236 && d[i + 1] > 236 && d[i + 2] > 236) white++;
+          }
+          out.push({ w: img.naturalWidth, h: img.naturalHeight, studio: white / total > 0.5, ok: img.naturalWidth >= 400 });
+        } catch {
+          out.push({ w: 0, h: 0, studio: false, ok: false });
+        }
+      }
+      return out;
+    }, datas);
+    return datas.map((dataUrl, i) => ({ dataUrl, ...info[i] })).filter((x) => x.ok).map(({ ok, ...rest }) => rest);
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
+function pickMusic(seed: number): string | null {
+  try {
+    const files = fs.readdirSync(MUSIC_DIR).filter((f) => /\.(mp3|m4a|wav|aac|ogg)$/i.test(f)).sort();
+    if (!files.length) return null;
+    return path.join(MUSIC_DIR, files[Math.abs(seed) % files.length]);
+  } catch {
+    return null;
+  }
+}
+
+async function preparePage(html: string, width: number, height: number) {
+  const browser = await getBrowser();
+  const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+  await page.setContent(html, { waitUntil: 'load', timeout: 60_000 });
+  await page.evaluate(async () => {
+    await (document as any).fonts.ready;
+    // Decode every background image up front so no frame paints a blank photo.
+    const urls = new Set<string>();
+    document.querySelectorAll<HTMLElement>('*').forEach((el) => {
+      const bg = getComputedStyle(el).backgroundImage;
+      const m = bg && bg.match(/url\("?(.*?)"?\)/);
+      if (m && m[1].startsWith('data:image')) urls.add(m[1]);
+    });
+    await Promise.all(Array.from(urls).map((u) => { const i = new Image(); i.src = u; return i.decode().catch(() => {}); }));
+    const anims = document.getAnimations();
+    anims.forEach((an) => an.pause());
+    (window as any).__anims = anims;
+    (window as any).__seek = (ms: number) => { for (const an of (window as any).__anims as Animation[]) an.currentTime = ms; };
+  });
+  return page;
+}
+
+export interface VideoRenderResult { videoPath: string; coverPath: string; seconds: number; frames: number; renderMs: number; music: string | null }
+
+export function renderVideo(html: string, opts: { duration: number; coverTime: number; outPath: string; fps?: number; musicSeed?: number; onProgress?: (pct: number) => void }): Promise<VideoRenderResult> {
+  return serial(async () => {
+    const fps = opts.fps || 30;
+    const total = Math.round(opts.duration * fps);
+    const coverFrame = Math.min(total - 1, Math.round(opts.coverTime * fps));
+    const coverPath = opts.outPath.replace(/\.mp4$/i, '_cover.jpg');
+    const music = pickMusic(opts.musicSeed ?? 0);
+    const t0 = Date.now();
+    const page = await preparePage(html, 1080, 1920);
+
+    const args = ['-y', '-hide_banner', '-loglevel', 'error',
+      '-f', 'image2pipe', '-c:v', 'mjpeg', '-framerate', String(fps), '-i', 'pipe:0'];
+    if (music) args.push('-stream_loop', '-1', '-i', music);
+    else args.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo');
+    const fadeOutStart = Math.max(0, opts.duration - 1.6).toFixed(2);
+    args.push('-filter_complex',
+      music
+        ? `[1:a]atrim=0:${opts.duration},asetpts=N/SR/TB,loudnorm=I=-18:TP=-2:LRA=11,afade=t=in:d=0.6,afade=t=out:st=${fadeOutStart}:d=1.6[a]`
+        : `[1:a]atrim=0:${opts.duration}[a]`,
+      '-map', '0:v', '-map', '[a]', '-t', opts.duration.toFixed(3),
+      '-c:v', 'libx264', '-preset', 'medium', '-crf', '17', '-profile:v', 'high', '-level', '4.1', '-pix_fmt', 'yuv420p',
+      '-r', String(fps), '-g', String(fps * 2), '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-movflags', '+faststart', opts.outPath);
+
+    const ff = spawn(FFMPEG, args, { windowsHide: true });
+    let ffErr = '';
+    ff.stderr.on('data', (d) => { ffErr += d.toString(); });
+    const done = new Promise<void>((resolve, reject) => {
+      ff.on('error', reject);
+      ff.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}: ${ffErr.slice(-600)}`))));
+    });
+    let pipeErr: Error | null = null;
+    ff.stdin.on('error', (e) => { pipeErr = e; });
+    const write = (buf: Buffer) => new Promise<void>((resolve, reject) => {
+      if (pipeErr) return reject(pipeErr);
+      if (!ff.stdin.write(buf)) ff.stdin.once('drain', resolve); else resolve();
+    });
+
+    try {
+      for (let f = 0; f < total; f++) {
+        await page.evaluate((ms) => (window as any).__seek(ms), (f / fps) * 1000);
+        const shot = await page.screenshot({ type: 'jpeg', quality: 94, animations: 'allow', caret: 'initial' });
+        if (f === coverFrame) fs.writeFileSync(coverPath, shot);
+        await write(shot);
+        if (opts.onProgress && f % 15 === 0) opts.onProgress(Math.round((f / total) * 100));
+      }
+      ff.stdin.end();
+      await done;
+    } catch (e) {
+      try { ff.kill('SIGKILL'); } catch { /* ignore */ }
+      throw e;
+    } finally {
+      await page.close().catch(() => {});
+    }
+    return { videoPath: opts.outPath, coverPath, seconds: opts.duration, frames: total, renderMs: Date.now() - t0, music: music ? path.basename(music) : null };
+  });
+}
+
+export function renderStill(html: string, opts: { width: number; height: number; outPath: string }): Promise<string> {
+  return serial(async () => {
+    const page = await preparePage(html, opts.width, opts.height);
+    try {
+      const shot = await page.screenshot({ type: opts.outPath.endsWith('.png') ? 'png' : 'jpeg', ...(opts.outPath.endsWith('.png') ? {} : { quality: 93 }) });
+      fs.writeFileSync(opts.outPath, shot);
+      return opts.outPath;
+    } finally {
+      await page.close().catch(() => {});
+    }
+  });
+}

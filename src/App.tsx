@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Search, Image as ImageIcon, AlertCircle, Loader2, Package, Link as LinkIcon, Play, X, Download, Layers, MonitorPlay, Settings, ChevronDown, Cpu, Zap, Sparkles, Mic, Volume2 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import BatchMode, { DiscoveredBatchItemPayload, BatchGroupSummary } from './BatchMode';
+import PinterestStudio from './PinterestStudio';
 import AmazonProductDiscoveryModal, { AmazonDiscoveredProduct } from './components/AmazonProductDiscoveryModal';
 import { BackgroundVideoPreview } from './components/BackgroundVideoPreview';
 import { generateText, generateMetadata, generateScriptByAngleV2, AIProvider, extractFeatures, generateChapters, registerScriptSections } from './utils/aiUtils';
@@ -66,7 +67,8 @@ export const CURATED_VOICES = [
 ];
 
 export default function App() {
-  const [mode, setMode] = useState<'single' | 'batch'>('single');
+  const [mode, setMode] = useState<'single' | 'batch' | 'pinterest'>(() => (localStorage.getItem('appMode') === 'pinterest' ? 'pinterest' : 'single'));
+  useEffect(() => { try { localStorage.setItem('appMode', mode); } catch { /* ignore */ } }, [mode]);
   const [url, setUrl] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1177,6 +1179,14 @@ export default function App() {
                 <Layers size={16} />
                 Batch
               </button>
+              <button
+                onClick={() => setMode('pinterest')}
+                className={`px-3 py-1.5 text-sm font-medium rounded-md flex items-center gap-2 transition-colors ${mode === 'pinterest' ? 'bg-rose-500/30 shadow-sm text-white' : 'text-zinc-400 hover:text-white'
+                  }`}
+              >
+                <Sparkles size={16} />
+                Pinterest
+              </button>
             </div>
             <button
               onClick={() => setShowSettings(true)}
@@ -1412,7 +1422,9 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {mode === 'batch' ? (
+      {mode === 'pinterest' ? (
+        <PinterestStudio />
+      ) : mode === 'batch' ? (
         <BatchMode
         scrapingBeeKey={customScrapeKey}
         aiProvider={aiProvider}

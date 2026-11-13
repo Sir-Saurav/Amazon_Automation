@@ -12,3 +12,7 @@ ci-workspace/
 test_output/
 pending_comments.json
 data/pron_audition/
+
+# Pinterest studio: tokens, queue, rendered media
+data/pinterest/
+channel_assets/bellebliss/music/

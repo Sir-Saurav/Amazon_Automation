@@ -684,6 +684,14 @@ export const CATEGORY_DEFINITIONS: Record<string, CategoryDefinition> = {
     searchIndex: 'All',
     estimatedCommissionRate: 0.04,
   },
+  women_fashion: {
+    label: "Women's Fashion (Pinterest)",
+    icon: '👗',
+    defaultKeywords: ['women dress', 'women sweater', 'women cardigan'],
+    seeds: ['women dress', 'women cardigan', 'women sweater', 'women wide leg pants', 'women blazer', 'women lounge set', 'women jeans', 'women blouse', 'women maxi skirt', 'women shacket'],
+    searchIndex: 'FashionWomen',
+    estimatedCommissionRate: 0.04,
+  },
   personal_care_tech: {
     label: 'Personal Care Tech',
     icon: '🪥',
