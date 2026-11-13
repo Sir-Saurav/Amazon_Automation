@@ -345,7 +345,7 @@ export function registerPinterestRoutes(app: Express, port: number) {
     try { music = fs.readdirSync(MUSIC_DIR).filter((f) => /\.(mp3|m4a|wav|aac|ogg)$/i.test(f)); } catch { /* none */ }
     res.json({
       brand: BRAND, profileKit: PROFILE_KIT, disclosure: DISCLOSURE,
-      publisher: settings.publisher, ready: S.publisherReady(settings),
+      publisher: settings.publisher, ready: S.publisherReady(settings), guard: S.guardStatus(),
       zernio: { hasKey: !!Z.zernioKey(), ...Z.loadZernio() },
       connected: !!auth.accessToken, sandbox: auth.sandbox, user: auth.user || null, source: auth.source || null,
       tokenExpiresAt: auth.expiresAt || null,
@@ -412,6 +412,15 @@ export function registerPinterestRoutes(app: Express, port: number) {
     if (!a) return res.status(404).json({ error: 'That Pinterest account is not connected in Zernio' });
     Z.saveZernio({ accountId: a._id, username: a.username, displayName: a.displayName, connectedAt: new Date().toISOString() });
     res.json({ ok: true, account: a });
+  }));
+
+  app.get('/api/pinterest/guard', (_req, res) => { res.json(S.guardStatus()); });
+
+  app.post('/api/pinterest/guard/check', wrap(async (_req, res) => { res.json(await S.refreshAccountCheck()); }));
+
+  app.post('/api/pinterest/guard/resume', wrap(async (_req, res) => {
+    S.resumeGuard();
+    res.json(await S.refreshAccountCheck());
   }));
 
   app.post('/api/pinterest/zernio/disconnect', wrap(async (_req, res) => {

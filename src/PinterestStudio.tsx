@@ -16,6 +16,7 @@ interface Pack {
 }
 interface Status {
   brand: { name: string; tagline: string }; profileKit: { displayName: string; usernameIdeas: string[]; bio: string; category: string }; disclosure: string;
+  guard: { paused: boolean; pausedUntil: string | null; pauseKind: string | null; pauseReason: string | null; failuresLastHour: number; sentLast24h: number; plannedNext24h: number; safeDailyCap: number; zernioDailyCap: number; account: { ok: boolean; canPost: boolean; needsReconnect: boolean; cooldownUntil?: string; issues: string[]; checkedAt: string } | null };
   publisher: 'zernio' | 'pinterest'; ready: boolean; zernio: { hasKey: boolean; accountId?: string; username?: string; displayName?: string };
   connected: boolean; sandbox: boolean; user: any; hasAppCreds: boolean; appId: string; redirectUri: string; scopes: string[];
   settings: any; capToday: number; queue: { scheduled: number; published: number; failed: number }; musicFiles: string[]; musicDir: string;
@@ -409,6 +410,7 @@ function QueueTab({ status, queue, refresh, setError, setNotice }: { status: Sta
           {status.settings.autopublish ? <><Pause size={15} /> Pause auto-publish</> : <><Play size={15} /> Turn on auto-publish</>}
         </button>
       </div>
+      {status.publisher === 'zernio' && <GuardPanel status={status} refresh={refresh} setError={setError} setNotice={setNotice} />}
       <div className="flex gap-2">
         {(['upcoming', 'published', 'failed'] as const).map((f) => <button key={f} onClick={() => setFilter(f)} className={`px-3 py-1.5 rounded-lg text-sm border ${filter === f ? 'border-rose-400/60 bg-rose-500/10' : 'border-white/10 text-zinc-400'}`}>{f[0].toUpperCase() + f.slice(1)}</button>)}
       </div>
@@ -441,6 +443,38 @@ function QueueTab({ status, queue, refresh, setError, setNotice }: { status: Sta
           </div>
         </div>
       ))}
+    </div>
+  );
+}
+
+function GuardPanel({ status, refresh, setError, setNotice }: { status: Status; refresh: () => void; setError: (s: string | null) => void; setNotice: (s: string | null) => void }) {
+  const g = status.guard;
+  const [busy, setBusy] = useState(false);
+  const act = async (url: string, ok: string) => { setBusy(true); try { await api(url, { method: 'POST' }); setNotice(ok); refresh(); } catch (e: any) { setError(e.message); } finally { setBusy(false); } };
+  const kindLabel: Record<string, string> = { cooldown: 'Zernio cooldown', reconnect: 'Account needs attention', breaker: 'Safety pause', manual: 'Paused' };
+  return (
+    <div className={`${card} p-5 space-y-3`}>
+      {g.paused && (
+        <div className="p-3 rounded-xl border border-amber-400/40 bg-amber-400/10 text-amber-100 text-sm flex flex-wrap items-center gap-3">
+          <AlertTriangle size={16} />
+          <div className="flex-1 min-w-[220px]"><b>{kindLabel[g.pauseKind || 'manual']}</b> until {g.pausedUntil ? new Date(g.pausedUntil).toLocaleString() : '?'}. <span className="text-amber-200/80">{g.pauseReason}</span><div className="text-xs text-amber-200/60 mt-1">Pins that fall inside the pause are moved to fresh slots automatically. Nothing is lost.</div></div>
+          <button className={btnGhost} disabled={busy} onClick={() => act('/api/pinterest/guard/resume', 'Resumed. The account was re-checked.')}>Resume</button>
+        </div>
+      )}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-sm">
+        <div><div className="text-xs text-zinc-500">Sent in last 24 h</div><div className="text-lg font-semibold">{g.sentLast24h} <span className="text-xs text-zinc-500 font-normal">/ {g.safeDailyCap} safe max (Zernio limit {g.zernioDailyCap})</span></div></div>
+        <div><div className="text-xs text-zinc-500">Planned next 24 h</div><div className="text-lg font-semibold">{g.plannedNext24h}</div></div>
+        <div><div className="text-xs text-zinc-500">Failures this hour</div><div className={`text-lg font-semibold ${g.failuresLastHour ? 'text-amber-300' : ''}`}>{g.failuresLastHour} <span className="text-xs text-zinc-500 font-normal">(pauses at 2)</span></div></div>
+        <div><div className="text-xs text-zinc-500">Zernio account</div>
+          <div className={`text-sm font-medium ${!g.account ? 'text-zinc-400' : g.account.ok ? 'text-emerald-300' : 'text-red-300'}`}>{!g.account ? 'Not checked yet' : g.account.ok ? 'Healthy, can post' : g.account.needsReconnect ? 'Reconnect needed' : 'Cannot post right now'}</div>
+          {g.account && <div className="text-[10px] text-zinc-500">checked {new Date(g.account.checkedAt).toLocaleTimeString()}</div>}
+        </div>
+      </div>
+      {g.account && g.account.issues.length > 0 && <div className="text-xs text-red-200/80">{g.account.issues.join(' · ')}</div>}
+      <div className="flex items-center gap-2">
+        <button className={`${btnGhost} !py-1 text-xs`} disabled={busy || !status.ready} onClick={() => act('/api/pinterest/guard/check', 'Zernio account checked.')}><RefreshCw size={12} /> Check account now</button>
+        <span className="text-[11px] text-zinc-500">Before every hand-off: local file check, account health, max {g.safeDailyCap}/day, max 2 per 2 h, 30+ min apart. Missed slots get new times instead of a burst.</span>
+      </div>
     </div>
   );
 }

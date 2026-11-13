@@ -17,6 +17,7 @@ import { PIN_ROOT, readJson, writeJson } from './store';
 import { BOARDS, boardByKey } from './brand';
 import * as P from './api';
 import * as Z from './zernio';
+import { preflight } from './preflight';
 
 const QUEUE_FILE = path.join(PIN_ROOT, 'queue.json');
 const SETTINGS_FILE = path.join(PIN_ROOT, 'settings.json');
@@ -90,8 +91,19 @@ export const DEFAULT_SETTINGS: PinSettings = {
 
 export function loadSettings(): PinSettings {
   const s = readJson<Partial<PinSettings>>(SETTINGS_FILE, {});
-  return { ...DEFAULT_SETTINGS, ...s, autopilot: { ...DEFAULT_SETTINGS.autopilot, ...(s.autopilot || {}) } };
+  const m: PinSettings = { ...DEFAULT_SETTINGS, ...s, autopilot: { ...DEFAULT_SETTINGS.autopilot, ...(s.autopilot || {}) } };
+  // Hard safety clamps, whatever is typed into settings:
+  //  - ≥ 30 min between pins (Pinterest flags bursts; Zernio velocity cap is 25/h),
+  //  - ≤ 20 pins/day (Zernio's Pinterest cap is 25/day per account; keep headroom for retries),
+  //  - hand-off 6–120 h (Zernio deletes uploaded temp media after 7 days).
+  m.minGapMinutes = Math.max(30, Number(m.minGapMinutes) || DEFAULT_SETTINGS.minGapMinutes);
+  if (typeof m.dailyCap === 'number') m.dailyCap = Math.max(1, Math.min(ZERNIO_SAFE_DAILY, m.dailyCap));
+  m.handoffHours = Math.max(6, Math.min(120, Number(m.handoffHours) || DEFAULT_SETTINGS.handoffHours));
+  return m;
 }
+
+/** Zernio caps Pinterest at 25 posts/day per account; we never plan more than this in any rolling 24 h. */
+export const ZERNIO_SAFE_DAILY = 20;
 export function saveSettings(patch: Partial<PinSettings>): PinSettings {
   const next = { ...loadSettings(), ...patch };
   writeJson(SETTINGS_FILE, next);
@@ -112,7 +124,7 @@ function saveQueue(q: QueueItem[]) { writeJson(QUEUE_FILE, q); }
 export function capForToday(s: PinSettings, now = new Date()): number {
   if (typeof s.dailyCap === 'number' && s.dailyCap > 0) return s.dailyCap;
   const age = Math.max(0, (now.getTime() - new Date(s.accountStart).getTime()) / 86_400_000);
-  if (age < 14) return 3;
+  if (age < 14) return Math.min(3, ZERNIO_SAFE_DAILY);
   if (age < 45) return 5;
   if (age < 90) return 7;
   return 10;
@@ -268,40 +280,182 @@ export async function setupAllBoards(): Promise<BoardMap> {
 let publishing = false;
 
 /**
+ * Publish guard: keeps the account far away from Zernio's limits so nothing errors.
+ *  - Circuit breaker: 2 failures in an hour → stop sending for 2 h (Zernio's cooldown trigger is 10/h).
+ *  - Cooldown: if Zernio reports a cooldown (429 / user_abuse / rateLimitedUntil) → pause until it ends,
+ *    and move pins that fell inside it to new slots (Zernio fails pending posts inside a cooldown).
+ *  - Reconnect: auth/account problems pause everything until the account is healthy again.
+ *  - Caps: ≤ 20 pins in any rolling 24 h and ≤ 2 in any 2 h window, whatever the settings say.
+ *  - Missed slots (PC was off): rescheduled to fresh slots instead of firing all at once.
+ */
+const GUARD_FILE = path.join(PIN_ROOT, 'guard.json');
+type PauseKind = 'cooldown' | 'reconnect' | 'breaker' | 'manual';
+interface Guard { pausedUntil?: string; pauseKind?: PauseKind; pauseReason?: string; failures: string[]; account?: Z.AccountState }
+
+function loadGuard(): Guard { return { failures: [], ...readJson<Partial<Guard>>(GUARD_FILE, {}) } as Guard; }
+function saveGuard(g: Guard) { writeJson(GUARD_FILE, g); }
+
+const HOUR = 3600_000;
+const BREAKER_FAILURES = 2;
+const BREAKER_PAUSE_MS = 2 * HOUR;
+const MAX_PER_2H = 2;
+const ACCOUNT_CHECK_TTL = 15 * 60_000;
+
+function pauseGuard(kind: PauseKind, untilMs: number, reason: string) {
+  const g = loadGuard();
+  const cur = g.pausedUntil ? new Date(g.pausedUntil).getTime() : 0;
+  g.pausedUntil = new Date(Math.max(cur, untilMs)).toISOString();
+  g.pauseKind = kind;
+  g.pauseReason = reason;
+  saveGuard(g);
+  console.warn(`[Pinterest] Publishing paused (${kind}) until ${g.pausedUntil}: ${reason}`);
+}
+
+export function resumeGuard(): void {
+  const g = loadGuard();
+  saveGuard({ failures: [], account: g.account });
+}
+
+function recordFailure(reason: string) {
+  const g = loadGuard();
+  const now = Date.now();
+  g.failures = [...g.failures.filter((t) => now - new Date(t).getTime() < HOUR), new Date(now).toISOString()];
+  saveGuard(g);
+  if (g.failures.length >= BREAKER_FAILURES) pauseGuard('breaker', now + BREAKER_PAUSE_MS, `${g.failures.length} failed pins within an hour (last: ${reason}). Pausing so Zernio never puts the account in a cooldown.`);
+}
+
+function pausedNow(): Guard | null {
+  const g = loadGuard();
+  return g.pausedUntil && new Date(g.pausedUntil).getTime() > Date.now() ? g : null;
+}
+
+/** Account health from Zernio, cached 15 min. Pauses publishing when the account can't post. */
+async function checkAccount(force = false): Promise<Z.AccountState | null> {
+  const g = loadGuard();
+  if (!force && g.account && Date.now() - new Date(g.account.checkedAt).getTime() < ACCOUNT_CHECK_TTL) return g.account;
+  let st: Z.AccountState;
+  try { st = await Z.accountState(); } catch (e: any) {
+    if (e instanceof Z.ZernioError && e.category === 'auth_expired') pauseGuard('reconnect', Date.now() + 7 * 24 * HOUR, 'Zernio API key was rejected. Paste a valid key in Connect & brand.');
+    return null; // network blip: try again next tick, send nothing now
+  }
+  const g2 = loadGuard();
+  g2.account = st;
+  saveGuard(g2);
+  if (st.cooldownUntil) pauseGuard('cooldown', new Date(st.cooldownUntil).getTime() + 5 * 60_000, `Zernio cooldown on the Pinterest account until ${st.cooldownUntil}`);
+  else if (st.needsReconnect || !st.canPost) pauseGuard('reconnect', Date.now() + 7 * 24 * HOUR, st.issues.join('; ') || 'Account cannot post right now. Reconnect Pinterest in Zernio.');
+  else if (g2.pauseKind === 'reconnect' || g2.pauseKind === 'cooldown') { const ok = loadGuard(); delete ok.pausedUntil; delete ok.pauseKind; delete ok.pauseReason; saveGuard(ok); }
+  return st;
+}
+
+function postedCount(q: QueueItem[], fromMs: number, toMs: number, excludeId?: string): number {
+  return q.filter((i) => i.id !== excludeId && i.kind !== 'save' && ['remote', 'published', 'publishing'].includes(i.status)
+    && new Date(i.scheduledAt).getTime() >= fromMs && new Date(i.scheduledAt).getTime() < toMs).length;
+}
+
+/** Would sending this pin at its slot break a cap? */
+function capProblem(item: QueueItem, atMs: number): string | null {
+  const q = loadQueue();
+  const before = postedCount(q, atMs - 24 * HOUR, atMs + 1, item.id);
+  const after = postedCount(q, atMs, atMs + 24 * HOUR, item.id);
+  if (before >= ZERNIO_SAFE_DAILY || after >= ZERNIO_SAFE_DAILY) return `would exceed ${ZERNIO_SAFE_DAILY} pins in 24 h`;
+  if (postedCount(q, atMs - 2 * HOUR, atMs + 2 * HOUR, item.id) >= MAX_PER_2H) return `would put more than ${MAX_PER_2H} pins within 2 h`;
+  return null;
+}
+
+/** Move an item to the next free slot (after `notBefore`), clearing any remote post. */
+function reschedule(item: QueueItem, notBefore: number, note: string, extra: Partial<QueueItem> = {}): QueueItem {
+  const others = loadQueue().filter((i) => i.id !== item.id);
+  const when = findSlot(others, { packId: item.packId, boardKey: item.boardKey, notBefore: new Date(notBefore) });
+  return updateItem(item.id, { status: 'scheduled', scheduledAt: when.toISOString(), remotePostId: undefined, error: note, ...extra })!;
+}
+
+const PERMANENT: Z.ErrorCategory[] = ['user_content', 'platform_rejected', 'preflight'];
+const RECONNECT: Z.ErrorCategory[] = ['auth_expired', 'account_issue'];
+
+/** One place that decides what a Zernio failure means for the pin and for the account. */
+function handleZernioFailure(item: QueueItem, e: any, fromRemote = false): QueueItem {
+  const err: Z.ZernioError = e instanceof Z.ZernioError ? e : new Z.ZernioError(e?.message || String(e), { category: 'network' });
+  const now = Date.now();
+  const msg = err.message;
+  // Account-level: cooldown → pause until it ends and move this pin past it. Not the pin's fault.
+  const cooldown = err.category === 'user_abuse' || (err.status === 429 && (err.retryAfterSec ?? 0) > 90) || /cooldown/i.test(msg);
+  if (cooldown) {
+    const until = now + Math.max(15 * 60_000, (err.retryAfterSec || 0) * 1000 + 5 * 60_000);
+    pauseGuard('cooldown', until, `Zernio cooldown: ${msg}`);
+    if (err.category === 'user_abuse') recordFailure(msg);
+    return reschedule(item, until + 30 * 60_000, `Moved after a Zernio cooldown: ${msg}`);
+  }
+  if (RECONNECT.includes(err.category)) {
+    pauseGuard('reconnect', now + 7 * 24 * HOUR, `${msg}. Reconnect Pinterest in Zernio (or replace the API key), then press Resume.`);
+    return updateItem(item.id, { status: 'scheduled', remotePostId: undefined, error: msg })!;
+  }
+  if (PERMANENT.includes(err.category)) {
+    if (!fromRemote || err.category !== 'preflight') recordFailure(msg);
+    return updateItem(item.id, { status: 'failed', remotePostId: undefined, error: `${msg} (needs a fix: edit the pin and schedule it again)` })!;
+  }
+  // Transient (platform_error, platform_rate_limit, quota_exhausted, system_error, unknown, network).
+  recordFailure(msg);
+  const attempts = (item.attempts || 0) + 1;
+  if (attempts >= 3) return updateItem(item.id, { status: 'failed', attempts, remotePostId: undefined, error: `${msg} (gave up after 3 tries)` })!;
+  return reschedule(item, now + attempts * 90 * 60_000, `Retry ${attempts}/2 after: ${msg}`, { attempts });
+}
+
+/**
  * Publish one queue item.
- * - Zernio: upload + create the post with its own time slot (Zernio posts it then) → status "remote",
- *   or publishNow when the slot has passed / `now` is set.
+ * - Zernio: preflight → account health → caps → upload + create the post with its time slot
+ *   (Zernio posts it then) → status "remote". `now` publishes immediately (still guarded).
  * - Direct Pinterest API: create the pin immediately.
  */
 export async function publishItem(id: string, opts: { now?: boolean } = {}): Promise<QueueItem> {
-  const q = loadQueue();
-  const item = q.find((x) => x.id === id);
+  const item = loadQueue().find((x) => x.id === id);
   if (!item) throw new Error('Queue item not found');
   if (item.status === 'published' || item.status === 'remote') return item;
   const s = loadSettings();
   if (!publisherReady(s)) throw new Error(s.publisher === 'zernio' ? 'Zernio is not set up (API key + Pinterest account).' : 'Pinterest is not connected.');
-  if (item.kind === 'save' && s.publisher === 'zernio') return updateItem(id, { status: 'skipped', error: 'Board saves are not available through Zernio' })!;
-  updateItem(id, { status: 'publishing', error: undefined });
-  try {
-    const map = await ensureBoards([item.boardKey]);
-    const board = map[item.boardKey];
-    if (!board) throw new Error(`Unknown board "${item.boardKey}"`);
-    if (item.kind !== 'save' && (!item.file || !fs.existsSync(item.file))) throw new Error('Media file is missing on disk');
 
-    if (s.publisher === 'zernio') {
+  if (s.publisher === 'zernio') {
+    if (item.kind === 'save') return updateItem(id, { status: 'skipped', error: 'Board saves are not available through Zernio' })!;
+    const paused = pausedNow();
+    if (paused) throw new Error(`Publishing is paused until ${new Date(paused.pausedUntil!).toLocaleString()}: ${paused.pauseReason}`);
+    const problems = preflight({ kind: item.kind, file: item.file, cover: item.cover, title: item.title, description: item.description, altText: item.altText, link: item.link });
+    if (problems.length) return updateItem(id, { status: 'failed', error: `Preflight: ${problems.join('; ')} (nothing was sent to Zernio)` })!;
+    const acct = await checkAccount();
+    if (!acct || !acct.ok) throw new Error(`Zernio account not ready: ${acct?.issues.join('; ') || 'could not reach Zernio'}`);
+    const atMs = opts.now ? Date.now() : new Date(item.scheduledAt).getTime();
+    const cap = capProblem(item, atMs);
+    if (cap) {
+      if (opts.now) throw new Error(`Not sent: ${cap}. Let the scheduler place it instead.`);
+      return reschedule(item, atMs + HOUR, `Moved: ${cap}`);
+    }
+    updateItem(id, { status: 'publishing', error: undefined });
+    try {
+      const map = await ensureBoards([item.boardKey]);
+      const board = map[item.boardKey];
+      if (!board) throw new Z.ZernioError(`Unknown board "${item.boardKey}"`, { category: 'user_content' });
       const st = await Z.createPinPost({
-        queueId: item.id, boardId: board.id, title: item.title, description: item.description, link: item.link, altText: item.altText,
-        kind: item.kind as 'video' | 'image', filePath: item.file!, coverPath: item.cover, coverTime: item.coverTime,
+        queueId: item.id, attempt: item.attempts || 0, boardId: board.id, title: item.title, description: item.description, link: item.link, altText: item.altText,
+        kind: item.kind, filePath: item.file!, coverPath: item.cover, coverTime: item.coverTime,
         scheduledFor: opts.now ? undefined : item.scheduledAt, timezone: s.timezone,
       });
       const live = st.platformStatus === 'published' || st.status === 'published';
       console.log(`[Pinterest] Zernio ${live ? 'published' : `scheduled for ${item.scheduledAt}`}: ${item.kind} pin → ${board.name} (post ${st.postId})`);
       return updateItem(id, {
         status: live ? 'published' : 'remote', via: 'zernio', remotePostId: st.postId, pinId: st.platformPostId, remoteUrl: st.platformPostUrl,
-        publishedAt: live ? new Date().toISOString() : undefined, sandbox: false,
+        publishedAt: live ? new Date().toISOString() : undefined, sandbox: false, error: undefined,
+        ...(opts.now ? { scheduledAt: new Date().toISOString() } : {}),
       })!;
+    } catch (e: any) {
+      const after = handleZernioFailure(loadQueue().find((x) => x.id === id) || item, e);
+      throw new Error(`${e?.message || e} → ${after.status === 'failed' ? 'marked failed' : `rescheduled to ${after.scheduledAt}`}`);
     }
+  }
 
+  // ── direct Pinterest API ──
+  updateItem(id, { status: 'publishing', error: undefined });
+  try {
+    const map = await ensureBoards([item.boardKey]);
+    const board = map[item.boardKey];
+    if (!board) throw new Error(`Unknown board "${item.boardKey}"`);
     const auth = P.loadAuth();
     if (item.kind === 'save') {
       const parent = loadQueue().find((x) => x.id === item.parentId);
@@ -309,6 +463,8 @@ export async function publishItem(id: string, opts: { now?: boolean } = {}): Pro
       await P.savePinToBoard(parent.pinId, board.id);
       return updateItem(id, { status: 'published', publishedAt: new Date().toISOString(), pinId: parent.pinId, sandbox: auth.sandbox, via: 'pinterest' })!;
     }
+    const problems = preflight({ kind: item.kind, file: item.file, cover: item.cover, title: item.title, description: item.description, altText: item.altText, link: item.link });
+    if (problems.length) return updateItem(id, { status: 'failed', error: `Preflight: ${problems.join('; ')}` })!;
     const res = await P.createPin({
       boardId: board.id, title: item.title, description: item.description, link: item.link, altText: item.altText,
       kind: item.kind, filePath: item.file!, coverPath: item.cover, coverTime: item.coverTime,
@@ -319,10 +475,8 @@ export async function publishItem(id: string, opts: { now?: boolean } = {}): Pro
     const attempts = (item.attempts || 0) + 1;
     const msg = e?.message || String(e);
     const retry = attempts < 3 && !/not connected|not set up|missing on disk|Unknown board|Pick your/i.test(msg);
-    const patch: Partial<QueueItem> = retry
-      ? { status: 'scheduled', attempts, error: msg, scheduledAt: new Date(Math.max(Date.now(), new Date(item.scheduledAt).getTime()) + attempts * 45 * 60_000).toISOString() }
-      : { status: 'failed', attempts, error: msg };
-    updateItem(id, patch);
+    if (retry) reschedule(item, Date.now() + attempts * 45 * 60_000, msg, { attempts });
+    else updateItem(id, { status: 'failed', attempts, error: msg });
     throw e;
   }
 }
@@ -336,28 +490,69 @@ export async function cancelItem(id: string): Promise<void> {
   removeItem(id);
 }
 
-/** Pull publish results for pins Zernio is holding. */
-export async function syncRemote(max = 10): Promise<number> {
-  const items = loadQueue().filter((i) => i.status === 'remote' && i.remotePostId && new Date(i.scheduledAt).getTime() <= Date.now() + 60_000).slice(0, max);
+/** Pull publish results for pins Zernio is holding (due ones, plus a periodic check of the rest). */
+export async function syncRemote(max = 8): Promise<number> {
+  const now = Date.now();
+  const remote = loadQueue().filter((i) => i.status === 'remote' && i.remotePostId);
+  const due = remote.filter((i) => new Date(i.scheduledAt).getTime() <= now + 60_000);
+  // Also look at future ones now and then: a cooldown can fail them before their time.
+  const future = remote.filter((i) => !due.includes(i)).sort(() => Math.random() - 0.5).slice(0, 2);
   let changed = 0;
-  for (const i of items) {
+  for (const i of [...due, ...future].slice(0, max)) {
     try {
       const st = await Z.getPost(i.remotePostId!);
       if (st.platformStatus === 'published' || st.status === 'published') {
-        updateItem(i.id, { status: 'published', publishedAt: new Date().toISOString(), pinId: st.platformPostId, remoteUrl: st.platformPostUrl });
+        updateItem(i.id, { status: 'published', publishedAt: new Date().toISOString(), pinId: st.platformPostId, remoteUrl: st.platformPostUrl, error: undefined });
         changed++;
-      } else if (st.platformStatus === 'failed' || st.status === 'failed') {
-        updateItem(i.id, { status: 'failed', error: `Zernio: ${st.error || 'publish failed'}` });
+      } else if (st.platformStatus === 'failed' || st.status === 'failed' || st.status === 'cancelled') {
+        const err = new Z.ZernioError(`Zernio: ${st.error || st.status}`, { category: st.errorCategory || 'unknown', postId: st.postId });
+        handleZernioFailure(i, err, true);
         changed++;
       }
     } catch (e: any) {
-      console.warn(`[Pinterest] Zernio status check failed (${i.id}):`, e?.message || e);
+      if (e instanceof Z.ZernioError && e.status === 404) { reschedule(i, now + HOUR, 'Zernio no longer has this post; re-sending at a new slot'); changed++; }
+      else console.warn(`[Pinterest] Zernio status check failed (${i.id}):`, e?.message || e);
     }
   }
   return changed;
 }
 
-/** Background tick. Zernio: hand over everything inside the hand-off window. Direct API: post what is due. */
+/** Missed slots (PC off, paused…): give them fresh slots instead of posting a burst. */
+function rescheduleOverdue(graceMs: number, notBefore?: number): number {
+  const now = Date.now();
+  let n = 0;
+  for (const i of loadQueue().filter((x) => x.status === 'scheduled' && x.kind !== 'save' && new Date(x.scheduledAt).getTime() < now - graceMs)) {
+    reschedule(i, notBefore ?? now + 10 * 60_000, `Slot ${new Date(i.scheduledAt).toLocaleString()} was missed; moved to a fresh slot (no bursts)`);
+    n++;
+  }
+  if (n) console.log(`[Pinterest] ${n} missed slot(s) moved to fresh slots.`);
+  return n;
+}
+
+export function guardStatus() {
+  const g = loadGuard();
+  const now = Date.now();
+  const q = loadQueue();
+  return {
+    paused: !!(g.pausedUntil && new Date(g.pausedUntil).getTime() > now),
+    pausedUntil: g.pausedUntil || null,
+    pauseKind: g.pauseKind || null,
+    pauseReason: g.pauseReason || null,
+    failuresLastHour: g.failures.filter((t) => now - new Date(t).getTime() < HOUR).length,
+    sentLast24h: postedCount(q, now - 24 * HOUR, now + 1),
+    plannedNext24h: q.filter((i) => i.kind !== 'save' && ['scheduled', 'remote'].includes(i.status) && new Date(i.scheduledAt).getTime() >= now && new Date(i.scheduledAt).getTime() < now + 24 * HOUR).length,
+    safeDailyCap: ZERNIO_SAFE_DAILY,
+    zernioDailyCap: 25,
+    account: g.account || null,
+  };
+}
+
+export async function refreshAccountCheck() {
+  await checkAccount(true);
+  return guardStatus();
+}
+
+/** Background tick. Zernio: hand over pins inside the hand-off window. Direct API: post what is due. */
 export async function tick(): Promise<void> {
   if (publishing) return;
   const s = loadSettings();
@@ -366,18 +561,28 @@ export async function tick(): Promise<void> {
   try {
     const now = Date.now();
     if (s.publisher === 'zernio') {
+      const g = loadGuard();
+      // A cooldown/reconnect pause ends early once Zernio says the account is fine.
+      if (g.pausedUntil && new Date(g.pausedUntil).getTime() > now && (g.pauseKind === 'cooldown' || g.pauseKind === 'reconnect')) await checkAccount();
       await syncRemote().catch(() => 0);
-      const horizon = now + Math.max(1, s.handoffHours) * 3600_000;
+      const p = pausedNow();
+      if (p) { rescheduleOverdue(0, new Date(p.pausedUntil!).getTime() + 30 * 60_000); return; }
+      rescheduleOverdue(15 * 60_000);
+      const acct = await checkAccount();
+      if (!acct?.ok) return;
+      const horizon = now + s.handoffHours * HOUR;
       const ready = loadQueue()
         .filter((i) => i.status === 'scheduled' && new Date(i.scheduledAt).getTime() <= horizon)
         .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt))
-        .slice(0, 3); // a few per tick keeps uploads gentle
+        .slice(0, 2); // at most 2 hand-offs per minute: gentle on Zernio's request limit
       for (const item of ready) {
+        if (pausedNow()) break;
         if (item.kind === 'save') { updateItem(item.id, { status: 'skipped', error: 'Board saves are not available through Zernio' }); continue; }
-        await publishItem(item.id).catch((e) => console.warn(`[Pinterest] Zernio hand-off failed (${item.id}):`, e?.message || e));
+        await publishItem(item.id).catch((e) => console.warn(`[Pinterest] Zernio hand-off (${item.id}): ${e?.message || e}`));
       }
       return;
     }
+    rescheduleOverdue(30 * 60_000);
     const due = loadQueue()
       .filter((i) => i.status === 'scheduled' && new Date(i.scheduledAt).getTime() <= now)
       .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt));
@@ -386,7 +591,7 @@ export async function tick(): Promise<void> {
     if (item.kind === 'save') {
       const parent = loadQueue().find((x) => x.id === item.parentId);
       if (!parent || parent.status === 'failed') { updateItem(item.id, { status: 'failed', error: 'original pin failed' }); return; }
-      if (parent.status !== 'published') { updateItem(item.id, { scheduledAt: new Date(now + 6 * 3600_000).toISOString() }); return; }
+      if (parent.status !== 'published') { updateItem(item.id, { scheduledAt: new Date(now + 6 * HOUR).toISOString() }); return; }
     }
     await publishItem(item.id).catch((e) => console.warn(`[Pinterest] Publish failed (${item.id}):`, e?.message || e));
   } finally {

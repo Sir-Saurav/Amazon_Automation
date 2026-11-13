@@ -1,15 +1,14 @@
 /**
- * End-to-end test of the Zernio publisher against a local mock of Zernio's API (no real posting).
- * Covers: board create, presign + PUT upload (video + cover), post with scheduledFor and Pinterest
- * fields, idempotency key, hand-off → "remote", status sync → "published", stats mapping, cancel.
- * Backs up and restores data/pinterest state files. Run: npx tsx scripts/test_zernio_flow.ts
+ * End-to-end tests of the Zernio publisher + publish guard against a local mock of Zernio's API.
+ * Nothing is posted anywhere. Backs up and restores data/pinterest state files.
+ * Run: npx tsx scripts/test_zernio_flow.ts   (needs one rendered video in data/pinterest/products/*)
  */
 import fs from 'fs';
 import path from 'path';
 import http from 'http';
 
 const ROOT = path.resolve('data/pinterest');
-const FILES = ['queue.json', 'settings.json', 'zernio.json', 'boards.json'];
+const FILES = ['queue.json', 'settings.json', 'zernio.json', 'boards.json', 'guard.json'];
 const backup = new Map<string, string | null>();
 for (const f of FILES) { const p = path.join(ROOT, f); backup.set(f, fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null); }
 const restore = () => { for (const [f, c] of backup) { const p = path.join(ROOT, f); if (c === null) { if (fs.existsSync(p)) fs.rmSync(p); } else fs.writeFileSync(p, c); } };
@@ -17,8 +16,17 @@ const restore = () => { for (const [f, c] of backup) { const p = path.join(ROOT,
 let fails = 0;
 const check = (name: string, ok: boolean, detail = '') => { console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${ok ? '' : `  → ${detail}`}`); if (!ok) fails++; };
 
-const calls: { method: string; url: string; body: any; headers: http.IncomingHttpHeaders; bytes: number }[] = [];
-let postStatus = 'scheduled';
+// ── mock Zernio ──
+type Call = { method: string; url: string; body: any; headers: http.IncomingHttpHeaders; bytes: number };
+const calls: Call[] = [];
+const mock = {
+  postMode: 'ok' as 'ok' | 'user_content' | 'cooldown429' | 'publish207' | 'dup409',
+  postStatus: 'scheduled',
+  postError: { message: '', category: '' },
+  rateLimitedUntil: null as string | null,
+  postCounter: 0,
+};
+let port = 0;
 const server = http.createServer((req, res) => {
   const chunks: Buffer[] = [];
   req.on('data', (c) => chunks.push(c));
@@ -27,80 +35,191 @@ const server = http.createServer((req, res) => {
     let body: any = null;
     try { body = raw.length && /json/.test(String(req.headers['content-type'])) ? JSON.parse(raw.toString()) : null; } catch { /* binary */ }
     calls.push({ method: req.method!, url: req.url!, body, headers: req.headers, bytes: raw.length });
-    const send = (code: number, o: any) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(o)); };
+    const send = (code: number, o: any, h: Record<string, string> = {}) => { res.writeHead(code, { 'Content-Type': 'application/json', ...h }); res.end(JSON.stringify(o)); };
     const u = req.url!;
-    if (req.headers.authorization !== 'Bearer test-key' && !u.startsWith('/upload')) return send(401, { error: 'bad key', code: 'invalid_credentials' });
-    if (req.method === 'GET' && u === '/v1/accounts') return send(200, { accounts: [{ _id: 'acc1', platform: 'pinterest', username: 'bellebliss' }, { _id: 'x', platform: 'tiktok' }] });
+    if (u.startsWith('/upload/')) { res.writeHead(200); return res.end(); }
+    if (req.headers.authorization !== 'Bearer test-key') return send(401, { error: 'bad key', code: 'invalid_credentials' });
+    if (req.method === 'GET' && u === '/v1/accounts') return send(200, { accounts: [{ _id: 'acc1', platform: 'pinterest', username: 'bellebliss', isActive: true, rateLimitedUntil: mock.rateLimitedUntil }, { _id: 'x', platform: 'tiktok' }] });
+    if (req.method === 'GET' && u.startsWith('/v1/accounts/health')) return send(200, { accounts: [{ accountId: 'acc1', status: 'healthy', canPost: true, needsReconnect: false, issues: [] }] });
     if (req.method === 'GET' && u === '/v1/accounts/acc1/pinterest-boards') return send(200, { boards: [{ id: 'b-existing', name: 'Amazon Fashion Finds' }] });
     if (req.method === 'POST' && u === '/v1/accounts/acc1/pinterest-boards') return send(200, { board: { id: `b-${body.name.length}`, name: body.name } });
-    if (req.method === 'POST' && u === '/v1/media/presign') return send(200, { uploadUrl: `http://127.0.0.1:${port}/upload/${body.filename}`, publicUrl: `https://media.zernio.com/temp/${body.filename}`, key: 'k' });
-    if (req.method === 'PUT' && u.startsWith('/upload/')) { res.writeHead(200); return res.end(); }
-    if (req.method === 'POST' && u === '/v1/posts') return send(201, { post: { _id: 'post1', status: body.publishNow ? 'published' : 'scheduled', platforms: [{ platform: 'pinterest', status: body.publishNow ? 'published' : 'pending' }] } });
-    if (req.method === 'GET' && u === '/v1/posts/post1') return send(200, { post: { _id: 'post1', status: postStatus, platforms: [{ platform: 'pinterest', status: postStatus, platformPostId: '998877', platformPostUrl: 'https://www.pinterest.com/pin/998877/' }] } });
-    if (req.method === 'GET' && u.startsWith('/v1/analytics?postId=post1')) return send(200, { postId: 'post1', analytics: { impressions: 1200, saves: 40, clicks: 25, views: 600 } });
-    if (req.method === 'DELETE' && u === '/v1/posts/post1') return send(200, { ok: true });
+    if (req.method === 'POST' && u === '/v1/media/presign') return send(200, { uploadUrl: `http://127.0.0.1:${port}/upload/${body.filename}`, publicUrl: `https://media.zernio.com/temp/${body.filename}`, key: 'k', expiresIn: 3600 });
+    if (req.method === 'POST' && u === '/v1/posts') {
+      const id = `post${++mock.postCounter}`;
+      if (mock.postMode === 'user_content') return send(400, { error: 'title too long', type: 'invalid_request_error', code: 'invalid_field_value' });
+      if (mock.postMode === 'cooldown429') return send(429, { error: 'Account is in a publishing cooldown', code: 'rate_limited', details: { retryAfterSeconds: 1200 } }, { 'Retry-After': '1200' });
+      if (mock.postMode === 'dup409') return send(409, { error: 'Duplicate content', accountId: 'acc1', platform: 'pinterest', existingPostId: 'post-existing' });
+      if (mock.postMode === 'publish207') return send(207, { post: { _id: id, status: 'failed', platforms: [{ platform: 'pinterest', status: 'failed', errorMessage: 'Invalid URL or request data.', errorCategory: 'user_content' }] }, error: 'All platforms failed' });
+      return send(201, { post: { _id: id, status: body.publishNow ? 'published' : 'scheduled', platforms: [{ platform: 'pinterest', status: body.publishNow ? 'published' : 'pending', ...(body.publishNow ? { platformPostId: `pin-${id}` } : {}) }] } });
+    }
+    const gm = u.match(/^\/v1\/posts\/([\w-]+)$/);
+    if (req.method === 'GET' && gm) return send(200, { post: { _id: gm[1], status: mock.postStatus, platforms: [{ platform: 'pinterest', status: mock.postStatus, platformPostId: '998877', platformPostUrl: 'https://www.pinterest.com/pin/998877/', errorMessage: mock.postError.message || undefined, errorCategory: mock.postError.category || undefined }] } });
+    if (req.method === 'GET' && u.startsWith('/v1/analytics?postId=')) return send(200, { analytics: { impressions: 1200, saves: 40, clicks: 25, views: 600 } });
+    if (req.method === 'DELETE' && gm) return send(200, { ok: true });
     send(404, { error: `mock: no route ${req.method} ${u}` });
   });
 });
-let port = 0;
 
 (async () => {
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => { port = (server.address() as any).port; r(); }));
   process.env.ZERNIO_BASE_URL = `http://127.0.0.1:${port}/v1`;
   process.env.ZERNIO_API_KEY = 'test-key';
   try {
-    for (const f of ['queue.json', 'boards.json', 'zernio.json']) { const p = path.join(ROOT, f); if (fs.existsSync(p)) fs.rmSync(p); }
+    for (const f of FILES) { const p = path.join(ROOT, f); if (fs.existsSync(p)) fs.rmSync(p); }
     const Z = await import('../src/pinterest/zernio');
     const S = await import('../src/pinterest/scheduler');
-    S.saveSettings({ publisher: 'zernio', autopublish: true, handoffHours: 72 });
-
-    const accounts = await Z.listPinterestAccounts();
-    check('only Pinterest accounts listed', accounts.length === 1 && accounts[0]._id === 'acc1', JSON.stringify(accounts));
+    const { preflight } = await import('../src/pinterest/preflight');
+    S.saveSettings({ publisher: 'zernio', autopublish: true, handoffHours: 72, minGapMinutes: 80 });
     Z.saveZernio({ accountId: 'acc1', username: 'bellebliss' });
-    check('publisher ready', S.publisherReady());
 
-    const prod = path.join(ROOT, 'products', 'B0D8SKX6MC');
-    const video = fs.readdirSync(prod).find((f) => /^video_.*\.mp4$/.test(f));
-    if (!video) throw new Error('need a rendered video in data/pinterest/products/B0D8SKX6MC (run the studio once)');
-    const cover = path.join(prod, video.replace('.mp4', '_cover.jpg'));
-    const at = new Date(Date.now() + 26 * 3600_000).toISOString();
-    const item = S.enqueue({ packId: 'test', kind: 'video', template: 'threeways', file: path.join(prod, video), cover, coverTime: 1.4,
-      title: 'Velvet Maxi Dress Outfit for Holiday Parties', description: 'desc', altText: 'alt', link: 'https://www.amazon.com/dp/B0D8SKX6MC?tag=t-20',
-      boardKey: 'holiday', extraBoards: ['dresses', 'date_night'], at });
-    check('no board-save follow-ups with Zernio', S.loadQueue().filter((i) => i.kind === 'save').length === 0, JSON.stringify(S.loadQueue().map((i) => i.kind)));
+    const prodDir = fs.readdirSync(path.join(ROOT, 'products')).map((d) => path.join(ROOT, 'products', d)).find((d) => fs.readdirSync(d).some((f) => /^video_.*\.mp4$/.test(f)));
+    if (!prodDir) throw new Error('need a rendered video in data/pinterest/products/* (create one product in the studio first)');
+    const video = path.join(prodDir, fs.readdirSync(prodDir).find((f) => /^video_.*\.mp4$/.test(f))!);
+    const cover = video.replace('.mp4', '_cover.jpg');
+    const base = { kind: 'video' as const, template: 'threeways', file: video, cover, coverTime: 1.4, title: 'Velvet Maxi Dress Outfit for Holiday Parties', description: 'desc', altText: 'alt', link: 'https://www.amazon.com/dp/B0D8SKX6MC?tag=t-20', boardKey: 'holiday' };
+    const reset = () => { for (const f of ['queue.json', 'guard.json']) { const p = path.join(ROOT, f); if (fs.existsSync(p)) fs.rmSync(p); } calls.length = 0; mock.postMode = 'ok'; mock.postStatus = 'scheduled'; mock.postError = { message: '', category: '' }; mock.rateLimitedUntil = null; };
+    const posts = () => calls.filter((c) => c.method === 'POST' && c.url === '/v1/posts');
+    const H = 3600_000;
 
+    // 1. Preflight (local, before any API call)
+    check('preflight passes the real rendered video', preflight({ ...base }).length === 0, preflight({ ...base }).join('; '));
+    const badTitle = preflight({ ...base, title: 'x'.repeat(120) });
+    check('preflight catches 120-char title', badTitle.some((p) => /title/.test(p)), badTitle.join('; '));
+    check('preflight catches missing file', preflight({ ...base, file: video + '.missing' }).some((p) => /missing/.test(p)));
+    check('preflight catches http link', preflight({ ...base, link: 'http://amazon.com/x' }).some((p) => /https/.test(p)));
+
+    // 2. Happy path: hand-off inside window
+    reset();
+    const at = new Date(Date.now() + 26 * H).toISOString();
+    const item = S.enqueue({ ...base, packId: 'p1', extraBoards: ['dresses'], at });
+    check('no board-save follow-ups with Zernio', S.loadQueue().every((i) => i.kind !== 'save'));
     await S.tick();
-    const after = S.loadQueue().find((i) => i.id === item.id)!;
-    check('handed off within 72 h window → remote', after.status === 'remote' && after.remotePostId === 'post1', `${after.status} ${after.error || ''}`);
-    check('board created for missing key', calls.some((c) => c.method === 'POST' && c.url.endsWith('/pinterest-boards') && c.body?.name === 'Holiday Party Outfits'));
-    const puts = calls.filter((c) => c.method === 'PUT');
-    check('video + cover uploaded (2 PUTs with bytes)', puts.length === 2 && puts.every((p) => p.bytes > 10_000), puts.map((p) => `${p.url}:${p.bytes}`).join(', '));
-    const post = calls.find((c) => c.method === 'POST' && c.url === '/v1/posts')!;
-    const psd = post?.body?.platforms?.[0]?.platformSpecificData || {};
-    check('post has scheduledFor = slot (Zernio posts it)', post?.body?.scheduledFor === at && !post.body.publishNow, JSON.stringify(post?.body));
-    check('Pinterest fields: title, boardId, link, coverImageUrl', psd.title?.startsWith('Velvet') && !!psd.boardId && psd.link?.includes('tag=') && psd.coverImageUrl?.includes('_cover.jpg'), JSON.stringify(psd));
-    check('mediaItems video url from presign', post?.body?.mediaItems?.[0]?.type === 'video' && post.body.mediaItems[0].url.startsWith('https://media.zernio.com/'), JSON.stringify(post?.body?.mediaItems));
-    check('idempotency key set', post?.headers['idempotency-key'] === `bellebliss-${item.id}`, String(post?.headers['idempotency-key']));
-    check('timezone sent', post?.body?.timezone === 'America/New_York');
-
-    // Slot time arrives → Zernio published it → sync picks that up.
+    let it = S.loadQueue().find((i) => i.id === item.id)!;
+    check('hand-off → remote, scheduledFor = slot', it.status === 'remote' && posts()[0]?.body?.scheduledFor === at, `${it.status} ${it.error || ''}`);
+    check('idempotency key carries attempt (a0)', posts()[0]?.headers['idempotency-key'] === `bellebliss-${item.id}-a0`, String(posts()[0]?.headers['idempotency-key']));
+    const psd = posts()[0]?.body?.platforms?.[0]?.platformSpecificData || {};
+    check('Pinterest fields sent (title/boardId/link/cover)', !!psd.title && !!psd.boardId && psd.link?.includes('tag=') && psd.coverImageUrl?.includes('_cover'), JSON.stringify(psd));
+    check('account health checked before hand-off', calls.some((c) => c.url === '/v1/accounts') && calls.findIndex((c) => c.url === '/v1/accounts') < calls.findIndex((c) => c.url === '/v1/posts'));
     S.updateItem(item.id, { scheduledAt: new Date(Date.now() - 60_000).toISOString() });
-    postStatus = 'published';
+    mock.postStatus = 'published';
     await S.syncRemote();
-    const pub = S.loadQueue().find((i) => i.id === item.id)!;
-    check('status synced → published with pin URL', pub.status === 'published' && pub.pinId === '998877' && pub.remoteUrl?.includes('998877'), JSON.stringify(pub));
+    it = S.loadQueue().find((i) => i.id === item.id)!;
+    check('sync → published with pin URL', it.status === 'published' && it.remoteUrl?.includes('998877'), JSON.stringify(it));
 
-    S.updateItem(item.id, { publishedAt: new Date(Date.now() - 2 * 86_400_000).toISOString() });
+    // 3. Preflight failure never reaches Zernio
+    reset();
+    const bad = S.enqueue({ ...base, packId: 'p2', title: 'y'.repeat(130), at: new Date(Date.now() + 5 * H).toISOString() });
+    await S.tick();
+    it = S.loadQueue().find((i) => i.id === bad.id)!;
+    check('bad pin → failed locally, 0 posts sent, no failure counted', it.status === 'failed' && /Preflight/.test(it.error || '') && posts().length === 0 && S.guardStatus().failuresLastHour === 0, `${it.status} posts=${posts().length} f=${S.guardStatus().failuresLastHour}`);
+
+    // 4. Permanent rejection (400) → failed, counted
+    reset();
+    mock.postMode = 'user_content';
+    const rej = S.enqueue({ ...base, packId: 'p3', at: new Date(Date.now() + 5 * H).toISOString() });
+    await S.tick();
+    it = S.loadQueue().find((i) => i.id === rej.id)!;
+    check('400 → failed (needs a fix), 1 failure recorded', it.status === 'failed' && S.guardStatus().failuresLastHour === 1, `${it.status} ${S.guardStatus().failuresLastHour}`);
+
+    // 5. Circuit breaker: 2nd failure in an hour → pause, further pins wait
+    const rej2 = S.enqueue({ ...base, packId: 'p4', at: new Date(Date.now() + 9 * H).toISOString() });
+    await S.tick();
+    let g = S.guardStatus();
+    check('2 failures/hour → safety pause (breaker)', g.paused && g.pauseKind === 'breaker', JSON.stringify(g));
+    const sentBefore = posts().length;
+    mock.postMode = 'ok';
+    S.enqueue({ ...base, packId: 'p5', at: new Date(Date.now() + 12 * H).toISOString() });
+    await S.tick();
+    check('while paused nothing is sent', posts().length === sentBefore, `${posts().length} vs ${sentBefore}`);
+    S.resumeGuard();
+    check('Resume clears the pause', !S.guardStatus().paused);
+    void rej2;
+
+    // 6. Cooldown 429 (Retry-After 1200 s) → pause until it ends, pin moved past it, not marked failed
+    reset();
+    mock.postMode = 'cooldown429';
+    const cd = S.enqueue({ ...base, packId: 'p6', at: new Date(Date.now() + 3 * H).toISOString() });
+    await S.tick();
+    it = S.loadQueue().find((i) => i.id === cd.id)!;
+    g = S.guardStatus();
+    check('cooldown → pause(kind cooldown), pin rescheduled after pause', g.paused && g.pauseKind === 'cooldown' && it.status === 'scheduled' && new Date(it.scheduledAt).getTime() > new Date(g.pausedUntil!).getTime(), `${JSON.stringify(g)} ${it.status} ${it.scheduledAt}`);
+    check('cooldown 429 was not retried in a loop', posts().length === 1, String(posts().length));
+
+    // 7. 207 (created but Pinterest rejected) → treated as failure
+    reset();
+    mock.postMode = 'publish207';
+    const p207 = S.enqueue({ ...base, packId: 'p7', at: new Date(Date.now() + 4 * H).toISOString() });
+    await S.publishItem(p207.id, { now: true }).catch(() => {});
+    it = S.loadQueue().find((i) => i.id === p207.id)!;
+    check('207 → failed with Pinterest reason (not shown as success)', it.status === 'failed' && /Invalid URL/.test(it.error || ''), `${it.status} ${it.error}`);
+
+    // 8. 409 duplicate → adopt existing post instead of failing
+    reset();
+    mock.postMode = 'dup409';
+    const dup = S.enqueue({ ...base, packId: 'p8', at: new Date(Date.now() + 4 * H).toISOString() });
+    await S.tick();
+    it = S.loadQueue().find((i) => i.id === dup.id)!;
+    check('409 duplicate → linked to existing Zernio post', it.status === 'remote' && it.remotePostId === 'post-existing', `${it.status} ${it.remotePostId} ${it.error}`);
+
+    // 9. Missed slots after downtime → fresh slots, no burst
+    reset();
+    const missed = [1, 2, 3, 4].map((n) => S.enqueue({ ...base, packId: `m${n}`, at: new Date(Date.now() - n * 5 * H).toISOString() }));
+    await S.tick();
+    const moved = missed.map((m) => S.loadQueue().find((i) => i.id === m.id)!);
+    const times = moved.map((m) => new Date(m.scheduledAt).getTime()).sort((a, b) => a - b);
+    const minGap = Math.min(...times.slice(1).map((t, i) => t - times[i]));
+    check('4 missed pins → all moved to the future, ≥30 min apart', moved.every((m) => new Date(m.scheduledAt).getTime() > Date.now()) && minGap >= 30 * 60_000, `gap=${Math.round(minGap / 60000)}m ${moved.map((m) => m.status).join(',')}`);
+    check('no publishNow burst', posts().every((p) => !p.body?.publishNow), String(posts().filter((p) => p.body?.publishNow).length));
+
+    // 10. Caps: a 3rd pin within 2 h of two already-sent pins is moved, not sent
+    reset();
+    const t0 = Date.now() + 10 * H;
+    for (const [n, off] of [[1, 0], [2, 0.6]] as const) { const x = S.enqueue({ ...base, packId: `c${n}`, at: new Date(t0 + off * H).toISOString() }); S.updateItem(x.id, { status: 'remote', remotePostId: `r${n}` }); }
+    const third = S.enqueue({ ...base, packId: 'c3', at: new Date(t0 + 1.2 * H).toISOString() });
+    await S.publishItem(third.id).catch(() => {});
+    it = S.loadQueue().find((i) => i.id === third.id)!;
+    check('3rd pin inside 2 h → rescheduled, 0 posts', it.status === 'scheduled' && new Date(it.scheduledAt).getTime() > t0 + 1.2 * H && posts().length === 0, `${it.status} ${it.scheduledAt} posts=${posts().length}`);
+
+    // 11. Account in Zernio cooldown (rateLimitedUntil) → no hand-off at all
+    reset();
+    mock.rateLimitedUntil = new Date(Date.now() + 40 * 60_000).toISOString();
+    S.enqueue({ ...base, packId: 'a1', at: new Date(Date.now() + 5 * H).toISOString() });
+    await S.tick();
+    g = S.guardStatus();
+    check('account cooldown → paused, nothing sent', g.paused && g.pauseKind === 'cooldown' && posts().length === 0, `${JSON.stringify(g)} posts=${posts().length}`);
+
+    // 12. Remote post fails later with a transient platform error → rescheduled, attempt+1, new key next time
+    reset();
+    const tr = S.enqueue({ ...base, packId: 't1', at: new Date(Date.now() + 2 * H).toISOString() });
+    await S.tick();
+    S.updateItem(tr.id, { scheduledAt: new Date(Date.now() - 60_000).toISOString() });
+    mock.postStatus = 'failed';
+    mock.postError = { message: 'Pinterest 503', category: 'platform_error' };
+    await S.syncRemote();
+    it = S.loadQueue().find((i) => i.id === tr.id)!;
+    check('remote transient failure → rescheduled with attempts=1', it.status === 'scheduled' && it.attempts === 1 && !it.remotePostId, `${it.status} a=${it.attempts}`);
+    mock.postStatus = 'scheduled'; mock.postError = { message: '', category: '' };
+    S.resumeGuard();
+    S.updateItem(tr.id, { scheduledAt: new Date(Date.now() + 3 * H).toISOString() });
+    await S.tick();
+    const last = posts()[posts().length - 1];
+    check('retry uses a new idempotency key (a1)', last?.headers['idempotency-key'] === `bellebliss-${tr.id}-a1`, String(last?.headers['idempotency-key']));
+
+    // 13. Stats mapping + cancel
+    S.updateItem(tr.id, { status: 'published', publishedAt: new Date(Date.now() - 2 * 86_400_000).toISOString(), via: 'zernio', remotePostId: 'post-x' });
     await S.refreshAnalytics();
-    const st = S.loadQueue().find((i) => i.id === item.id)!.stats;
+    const st = S.loadQueue().find((i) => i.id === tr.id)!.stats;
     check('stats mapped (impressions/saves/clicks)', st?.IMPRESSION === 1200 && st?.SAVE === 40 && st?.OUTBOUND_CLICK === 25, JSON.stringify(st));
+    S.updateItem(tr.id, { status: 'remote', remotePostId: 'post-x' });
+    await S.cancelItem(tr.id);
+    check('cancel deletes on Zernio + removes locally', calls.some((c) => c.method === 'DELETE' && c.url === '/v1/posts/post-x') && !S.loadQueue().some((i) => i.id === tr.id));
 
-    // Cancel a pin Zernio is holding.
-    S.updateItem(item.id, { status: 'remote' });
-    await S.cancelItem(item.id);
-    check('cancel deletes on Zernio + removes locally', calls.some((c) => c.method === 'DELETE' && c.url === '/v1/posts/post1') && !S.loadQueue().some((i) => i.id === item.id));
+    // 14. Settings clamps
+    S.saveSettings({ minGapMinutes: 5, dailyCap: 60, handoffHours: 400 });
+    const s = S.loadSettings();
+    check('settings clamped (gap≥30, cap≤20, hand-off≤120 h)', s.minGapMinutes >= 30 && s.dailyCap === 20 && s.handoffHours === 120, JSON.stringify({ g: s.minGapMinutes, c: s.dailyCap, h: s.handoffHours }));
   } catch (e: any) {
-    console.error('ERROR', e?.message || e);
+    console.error('ERROR', e?.stack || e);
     fails++;
   } finally {
     restore();

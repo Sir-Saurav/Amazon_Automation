@@ -51,7 +51,7 @@ Design rules built in:
 2. **Profile.** Connect & brand tab → *Render profile picture, cover & board covers*. Upload `data/pinterest/brand/profile_picture.png` and `profile_cover.jpg`. Copy the display name, username and bio from the Profile kit.
 3. **Connect through Zernio (default, no Pinterest developer approval needed).**
    - Create a free account at zernio.com (the free plan covers 2 connected accounts) and connect your Pinterest **business** account there.
-   - In Zernio → API keys, create a key. In the studio's Connect & brand tab, paste it → *Save* → *Find my Pinterest account*.
+   - In Zernio → API keys, create a key. In the studio's **Connect & brand** tab, paste it into the Zernio card → *Save* → *Find my Pinterest account*. The app checks the key with Zernio first, then stores it as `ZERNIO_API_KEY` in your `.env` file (never committed to git). Don't paste it anywhere else.
    - Pins are handed to Zernio up to 72 h before their slot with the exact time (`scheduledFor`), so Zernio posts them on time even if this PC is off. The PC only needs to run at least once every 3 days to hand over the next batch.
    - Zernio has no "save pin to another board" call, so the extra board saves are skipped. Each design still goes to its own board.
    - *Advanced:* the direct Pinterest API (needs Pinterest's Standard access approval) is still available under "Advanced" and can be switched back on any time.
@@ -87,6 +87,27 @@ Design rules built in:
 - Consider Idea-style content, a claimed website, and (later) Pinterest ads on proven pins.
 
 ---
+
+## 3b. How uploads are paced so Zernio never errors
+
+Zernio's published limits (docs.zernio.com/guides/rate-limits and its OpenAPI spec, checked 2026-11-13) and what the studio does about each:
+
+| Zernio rule | Studio behaviour |
+|---|---|
+| 25 Pinterest posts/day per account | Never more than **20 in any rolling 24 h** (ramp: 3/day → 5 → 7 → 10). |
+| 25 posts/hour per account | **≥30 min apart**, never more than **2 pins in any 2-hour window**. |
+| 60 API requests/min (free plan) | Client self-limits to 40/min; at most 2 hand-offs per minute; honours `Retry-After`. |
+| **Account cooldown**: one spam/abuse failure, or 10+ failed posts in an hour, blocks posting 10→20→40 min (up to 24 h) **and fails pending posts inside it** | Every pin passes a **local preflight** (H.264, 4 s–15 min, ≤2 GB, aspect, title ≤100, description ≤800, https link) before anything is sent. **2 failures in an hour → 2-hour safety pause.** If Zernio reports a cooldown, publishing pauses until it ends, and pins inside it are moved to fresh slots. |
+| Account health / disconnected token | Checked (cached 15 min) before every hand-off. If the account can't post, everything waits (nothing fails) until it's fixed; then press **Resume**. |
+| Same content+media within 24 h → 409 duplicate | Every design is a unique file. On a 409 the studio links the pin to the existing Zernio post instead of failing. |
+| Idempotency-Key replays the first answer for 24 h | Each attempt gets its own key (`…-a0`, `…-a1`), so a retry really retries. |
+| 207 = created but Pinterest rejected | Treated as a failure with Pinterest's own reason, never shown as published. |
+| Uploaded media auto-deletes after 7 days | Pins are handed over at most 72 h ahead (hard limit 120 h). |
+| PC was off and slots were missed | Missed pins get **new future slots**, never a catch-up burst. |
+
+Failure handling: **content problems** (bad file, rejected by Pinterest) → marked *Failed* with the reason, so you can fix and reschedule. **Temporary problems** (Pinterest/Zernio outage) → retried up to 2 times at new slots, 90+ min apart. **Account problems** → pause and wait for you.
+
+The Schedule tab shows: pins sent in the last 24 h vs. the cap, pins planned for the next 24 h, failures this hour, Zernio account health, and any pause with its reason and a **Resume** button.
 
 ## 4. SEO rules the copy engine follows
 
