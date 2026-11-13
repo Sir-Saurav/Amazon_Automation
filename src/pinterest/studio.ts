@@ -21,6 +21,7 @@ import { getFontCss } from './fonts';
 import { PIN_ROOT, PRODUCTS_DIR, BRAND_DIR, MUSIC_DIR, productDir, readJson, writeJson, safeResolve, publicRel, slugify } from './store';
 import * as P from './api';
 import * as S from './scheduler';
+import * as Z from './zernio';
 import { searchAmazonProducts } from '../utils/amazonDiscoveryServer';
 import { DEFAULT_OWN_TAG } from '../utils/affiliateGuard';
 
@@ -344,6 +345,8 @@ export function registerPinterestRoutes(app: Express, port: number) {
     try { music = fs.readdirSync(MUSIC_DIR).filter((f) => /\.(mp3|m4a|wav|aac|ogg)$/i.test(f)); } catch { /* none */ }
     res.json({
       brand: BRAND, profileKit: PROFILE_KIT, disclosure: DISCLOSURE,
+      publisher: settings.publisher, ready: S.publisherReady(settings),
+      zernio: { hasKey: !!Z.zernioKey(), ...Z.loadZernio() },
       connected: !!auth.accessToken, sandbox: auth.sandbox, user: auth.user || null, source: auth.source || null,
       tokenExpiresAt: auth.expiresAt || null,
       hasAppCreds: !!(creds.appId && creds.appSecret), appId: creds.appId ? `${creds.appId.slice(0, 4)}…` : '',
@@ -385,6 +388,37 @@ export function registerPinterestRoutes(app: Express, port: number) {
     res.json({ ok: true, user: auth.user, sandbox: auth.sandbox });
   }));
 
+  // ── Zernio (default publisher: no Pinterest developer approval needed) ──
+  app.post('/api/pinterest/zernio/key', wrap(async (req, res) => {
+    const apiKey = String(req.body?.apiKey || '').trim();
+    if (!apiKey) return res.status(400).json({ error: 'Paste your Zernio API key' });
+    const prev = process.env.ZERNIO_API_KEY;
+    process.env.ZERNIO_API_KEY = apiKey;
+    let accounts: Z.ZAccount[];
+    try { accounts = await Z.listPinterestAccounts(); } catch (e) { process.env.ZERNIO_API_KEY = prev || ''; throw e; }
+    upsertEnv({ ZERNIO_API_KEY: apiKey });
+    if (accounts.length === 1) Z.saveZernio({ accountId: accounts[0]._id, username: accounts[0].username, displayName: accounts[0].displayName, connectedAt: new Date().toISOString() });
+    S.saveSettings({ publisher: 'zernio' });
+    res.json({ ok: true, accounts, selected: Z.loadZernio().accountId || null });
+  }));
+
+  app.get('/api/pinterest/zernio/accounts', wrap(async (_req, res) => {
+    res.json({ accounts: await Z.listPinterestAccounts(), selected: Z.loadZernio().accountId || null });
+  }));
+
+  app.post('/api/pinterest/zernio/account', wrap(async (req, res) => {
+    const accounts = await Z.listPinterestAccounts();
+    const a = accounts.find((x) => x._id === req.body?.accountId);
+    if (!a) return res.status(404).json({ error: 'That Pinterest account is not connected in Zernio' });
+    Z.saveZernio({ accountId: a._id, username: a.username, displayName: a.displayName, connectedAt: new Date().toISOString() });
+    res.json({ ok: true, account: a });
+  }));
+
+  app.post('/api/pinterest/zernio/disconnect', wrap(async (_req, res) => {
+    Z.saveZernio({});
+    res.json({ ok: true });
+  }));
+
   app.post('/api/pinterest/sandbox', wrap(async (req, res) => {
     const auth = P.loadAuth();
     auth.sandbox = !!req.body?.sandbox;
@@ -399,7 +433,7 @@ export function registerPinterestRoutes(app: Express, port: number) {
   }));
 
   app.post('/api/pinterest/settings', wrap(async (req, res) => {
-    const allowed: (keyof S.PinSettings)[] = ['autopublish', 'timezone', 'slots', 'weekendSlots', 'minGapMinutes', 'dailyCap', 'accountStart', 'saveToExtraBoards', 'autopilot', 'defaultVideoTemplates', 'defaultImageTemplates'];
+    const allowed: (keyof S.PinSettings)[] = ['publisher', 'handoffHours', 'autopublish', 'timezone', 'slots', 'weekendSlots', 'minGapMinutes', 'dailyCap', 'accountStart', 'saveToExtraBoards', 'autopilot', 'defaultVideoTemplates', 'defaultImageTemplates'];
     const patch: any = {};
     for (const k of allowed) if (k in (req.body || {})) patch[k] = req.body[k];
     res.json(S.saveSettings(patch));
@@ -502,7 +536,7 @@ export function registerPinterestRoutes(app: Express, port: number) {
   });
 
   app.post('/api/pinterest/queue/:id/publish', wrap(async (req, res) => {
-    res.json(await S.publishItem(req.params.id));
+    res.json(await S.publishItem(req.params.id, { now: true }));
   }));
 
   app.patch('/api/pinterest/queue/:id', wrap(async (req, res) => {
@@ -517,7 +551,7 @@ export function registerPinterestRoutes(app: Express, port: number) {
 
   app.delete('/api/pinterest/queue/:id', wrap(async (req, res) => {
     const item = S.loadQueue().find((i) => i.id === req.params.id);
-    S.removeItem(req.params.id);
+    await S.cancelItem(req.params.id);
     if (item) {
       const p = loadPack(item.packId);
       const a = p?.assets.find((x) => x.queueId === item.id);
@@ -540,7 +574,7 @@ export function registerPinterestRoutes(app: Express, port: number) {
   app.post('/api/pinterest/analytics/refresh', wrap(async (_req, res) => {
     const r = await S.refreshAnalytics();
     let account: any = null;
-    try { if (!P.loadAuth().sandbox) account = await P.accountAnalytics(30); } catch (e: any) { r.errors.push(e?.message || String(e)); }
+    try { if (S.loadSettings().publisher === 'pinterest' && P.loadAuth().accessToken && !P.loadAuth().sandbox) account = await P.accountAnalytics(30); } catch (e: any) { r.errors.push(e?.message || String(e)); }
     if (account) writeJson(path.join(PIN_ROOT, 'account_analytics.json'), { at: new Date().toISOString(), data: account });
     res.json({ ...r, templates: S.templateScores(), account });
   }));
@@ -571,7 +605,7 @@ export function registerPinterestRoutes(app: Express, port: number) {
   if (process.env.DISABLE_BACKGROUND_JOBS !== 'true') {
     setInterval(() => { S.tick().catch(() => {}); }, 60_000);
     // Analytics once every 12 h (only real, non-sandbox pins have stats).
-    setInterval(() => { if (P.loadAuth().accessToken && !P.loadAuth().sandbox) S.refreshAnalytics().catch(() => {}); }, 12 * 3600_000);
+    setInterval(() => { const st = S.loadSettings(); if (S.publisherReady(st) && !(st.publisher === 'pinterest' && P.loadAuth().sandbox)) S.refreshAnalytics().catch(() => {}); }, 12 * 3600_000);
     // Autopilot: once per local day when enabled.
     setInterval(() => {
       const s = S.loadSettings();

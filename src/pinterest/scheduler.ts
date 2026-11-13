@@ -16,12 +16,14 @@ import crypto from 'crypto';
 import { PIN_ROOT, readJson, writeJson } from './store';
 import { BOARDS, boardByKey } from './brand';
 import * as P from './api';
+import * as Z from './zernio';
 
 const QUEUE_FILE = path.join(PIN_ROOT, 'queue.json');
 const SETTINGS_FILE = path.join(PIN_ROOT, 'settings.json');
 const BOARDS_FILE = path.join(PIN_ROOT, 'boards.json');
 
-export type QueueStatus = 'scheduled' | 'publishing' | 'published' | 'failed' | 'paused';
+/** remote = handed to Zernio with its time slot; Zernio publishes it. skipped = not possible via this publisher. */
+export type QueueStatus = 'scheduled' | 'publishing' | 'remote' | 'published' | 'failed' | 'paused' | 'skipped';
 
 export interface QueueItem {
   id: string;
@@ -47,9 +49,16 @@ export interface QueueItem {
   stats?: Record<string, number>;
   statsAt?: string;
   createdAt: string;
+  via?: 'zernio' | 'pinterest';
+  remotePostId?: string;
+  remoteUrl?: string;
 }
 
 export interface PinSettings {
+  /** zernio = post through Zernio's API (no Pinterest developer approval needed); pinterest = direct API v5. */
+  publisher: 'zernio' | 'pinterest';
+  /** Zernio: hand pins over this many hours before their slot; Zernio then posts them even if this PC is off. */
+  handoffHours: number;
   autopublish: boolean;
   timezone: string;
   slots: string[];            // local HH:MM
@@ -64,6 +73,8 @@ export interface PinSettings {
 }
 
 export const DEFAULT_SETTINGS: PinSettings = {
+  publisher: 'zernio',
+  handoffHours: 72,
   autopublish: false,
   timezone: 'America/New_York',
   slots: ['12:15', '15:30', '19:45', '21:15', '22:30'],
@@ -88,6 +99,13 @@ export function saveSettings(patch: Partial<PinSettings>): PinSettings {
 }
 
 export function loadQueue(): QueueItem[] { return readJson<QueueItem[]>(QUEUE_FILE, []); }
+
+/** Is the selected publisher ready to post? */
+export function publisherReady(s = loadSettings()): boolean {
+  return s.publisher === 'zernio' ? Z.zernioReady() : !!P.loadAuth().accessToken;
+}
+
+const INACTIVE: QueueStatus[] = ['failed', 'paused', 'skipped'];
 function saveQueue(q: QueueItem[]) { writeJson(QUEUE_FILE, q); }
 
 /** Pins per day by account age: gentle ramp, then steady. */
@@ -129,7 +147,7 @@ function jitterMinutes(seed: string): number {
 /** Next slot that satisfies cap, spacing, product and board rules. */
 export function findSlot(q: QueueItem[], opts: { packId: string; boardKey: string; notBefore?: Date; settings?: PinSettings }): Date {
   const s = opts.settings || loadSettings();
-  const active = q.filter((i) => i.status !== 'failed' && i.status !== 'paused');
+  const active = q.filter((i) => !INACTIVE.includes(i.status));
   const start = new Date(Math.max(Date.now() + 5 * 60_000, opts.notBefore?.getTime() || 0));
   for (let dayOffset = 0; dayOffset < 120; dayOffset++) {
     const dayDate = new Date(start.getTime() + dayOffset * 86_400_000);
@@ -181,7 +199,8 @@ export function enqueue(input: EnqueueInput): QueueItem {
   };
   q.push(item);
   // Follow-up saves of the same pin to other relevant boards, 3 and 8 days later.
-  if (s.saveToExtraBoards) {
+  // (Direct API only: Zernio has no "save pin to board" call, and re-posting the same media would be a duplicate.)
+  if (s.saveToExtraBoards && s.publisher === 'pinterest') {
     (input.extraBoards || []).filter((b) => b !== input.boardKey).slice(0, 2).forEach((b, i) => {
       q.push({ ...item, id: crypto.randomBytes(6).toString('hex'), kind: 'save', boardKey: b, parentId: item.id, file: undefined, cover: undefined,
         scheduledAt: new Date(when.getTime() + (3 + i * 5) * 86_400_000 + 37 * 60_000).toISOString() });
@@ -208,26 +227,34 @@ export function removeItem(id: string): boolean {
 }
 
 // ── boards ───────────────────────────────────────────────────────────────────────────────────
-type BoardMap = Record<string, { id: string; name: string; sandbox: boolean }>;
+type BoardMap = Record<string, { id: string; name: string; sandbox: boolean; via?: string }>;
+
+/** Identifies where a board id is valid: Zernio account, or Pinterest sandbox/live. */
+function boardScope(s = loadSettings()): string {
+  return s.publisher === 'zernio' ? `zernio:${Z.loadZernio().accountId || ''}` : P.loadAuth().sandbox ? 'pinterest:sandbox' : 'pinterest:live';
+}
 export function loadBoardMap(): BoardMap { return readJson<BoardMap>(BOARDS_FILE, {}); }
 
 /** Map brand board keys to real Pinterest board ids, creating missing boards. */
 export async function ensureBoards(keys: string[]): Promise<BoardMap> {
-  const auth = P.loadAuth();
+  const s = loadSettings();
+  const scope = boardScope(s);
   const map = loadBoardMap();
-  const needed = keys.filter((k) => !map[k] || map[k].sandbox !== auth.sandbox);
+  const needed = keys.filter((k) => !map[k] || (map[k].via || (map[k].sandbox ? 'pinterest:sandbox' : 'pinterest:live')) !== scope);
   if (!needed.length) return map;
-  const existing = await P.listBoards();
+  const zAcc = Z.loadZernio().accountId;
+  if (s.publisher === 'zernio' && !zAcc) throw new Error('Pick your Pinterest account (Zernio) first.');
+  const existing: { id: string; name: string }[] = s.publisher === 'zernio' ? await Z.listBoards(zAcc!) : await P.listBoards();
   for (const key of needed) {
     const def = boardByKey(key);
     if (!def) continue;
     let b = existing.find((x) => x.name.trim().toLowerCase() === def.name.toLowerCase());
     if (!b) {
-      b = await P.createBoard(def.name, def.description);
+      b = s.publisher === 'zernio' ? await Z.createBoard(zAcc!, def.name, def.description) : await P.createBoard(def.name, def.description);
       existing.push(b);
       console.log(`[Pinterest] Created board "${def.name}"`);
     }
-    map[key] = { id: b.id, name: b.name, sandbox: auth.sandbox };
+    map[key] = { id: b.id, name: b.name, sandbox: s.publisher === 'pinterest' && P.loadAuth().sandbox, via: scope };
   }
   writeJson(BOARDS_FILE, map);
   return map;
@@ -240,56 +267,121 @@ export async function setupAllBoards(): Promise<BoardMap> {
 // ── publishing ───────────────────────────────────────────────────────────────────────────────
 let publishing = false;
 
-export async function publishItem(id: string): Promise<QueueItem> {
+/**
+ * Publish one queue item.
+ * - Zernio: upload + create the post with its own time slot (Zernio posts it then) → status "remote",
+ *   or publishNow when the slot has passed / `now` is set.
+ * - Direct Pinterest API: create the pin immediately.
+ */
+export async function publishItem(id: string, opts: { now?: boolean } = {}): Promise<QueueItem> {
   const q = loadQueue();
   const item = q.find((x) => x.id === id);
   if (!item) throw new Error('Queue item not found');
-  if (item.status === 'published') return item;
-  const auth = P.loadAuth();
-  if (!auth.accessToken) throw new Error('Pinterest is not connected.');
+  if (item.status === 'published' || item.status === 'remote') return item;
+  const s = loadSettings();
+  if (!publisherReady(s)) throw new Error(s.publisher === 'zernio' ? 'Zernio is not set up (API key + Pinterest account).' : 'Pinterest is not connected.');
+  if (item.kind === 'save' && s.publisher === 'zernio') return updateItem(id, { status: 'skipped', error: 'Board saves are not available through Zernio' })!;
   updateItem(id, { status: 'publishing', error: undefined });
   try {
     const map = await ensureBoards([item.boardKey]);
     const board = map[item.boardKey];
     if (!board) throw new Error(`Unknown board "${item.boardKey}"`);
+    if (item.kind !== 'save' && (!item.file || !fs.existsSync(item.file))) throw new Error('Media file is missing on disk');
+
+    if (s.publisher === 'zernio') {
+      const st = await Z.createPinPost({
+        queueId: item.id, boardId: board.id, title: item.title, description: item.description, link: item.link, altText: item.altText,
+        kind: item.kind as 'video' | 'image', filePath: item.file!, coverPath: item.cover, coverTime: item.coverTime,
+        scheduledFor: opts.now ? undefined : item.scheduledAt, timezone: s.timezone,
+      });
+      const live = st.platformStatus === 'published' || st.status === 'published';
+      console.log(`[Pinterest] Zernio ${live ? 'published' : `scheduled for ${item.scheduledAt}`}: ${item.kind} pin → ${board.name} (post ${st.postId})`);
+      return updateItem(id, {
+        status: live ? 'published' : 'remote', via: 'zernio', remotePostId: st.postId, pinId: st.platformPostId, remoteUrl: st.platformPostUrl,
+        publishedAt: live ? new Date().toISOString() : undefined, sandbox: false,
+      })!;
+    }
+
+    const auth = P.loadAuth();
     if (item.kind === 'save') {
       const parent = loadQueue().find((x) => x.id === item.parentId);
       if (!parent?.pinId) throw new Error('Original pin is not published yet');
       await P.savePinToBoard(parent.pinId, board.id);
-      return updateItem(id, { status: 'published', publishedAt: new Date().toISOString(), pinId: parent.pinId, sandbox: auth.sandbox })!;
+      return updateItem(id, { status: 'published', publishedAt: new Date().toISOString(), pinId: parent.pinId, sandbox: auth.sandbox, via: 'pinterest' })!;
     }
-    if (!item.file || !fs.existsSync(item.file)) throw new Error('Media file is missing on disk');
     const res = await P.createPin({
       boardId: board.id, title: item.title, description: item.description, link: item.link, altText: item.altText,
-      kind: item.kind, filePath: item.file, coverPath: item.cover, coverTime: item.coverTime,
+      kind: item.kind, filePath: item.file!, coverPath: item.cover, coverTime: item.coverTime,
     });
     console.log(`[Pinterest] Published ${item.kind} pin ${res.id} → ${board.name}${auth.sandbox ? ' (sandbox)' : ''}`);
-    return updateItem(id, { status: 'published', publishedAt: new Date().toISOString(), pinId: res.id, sandbox: auth.sandbox })!;
+    return updateItem(id, { status: 'published', publishedAt: new Date().toISOString(), pinId: res.id, sandbox: auth.sandbox, via: 'pinterest' })!;
   } catch (e: any) {
     const attempts = (item.attempts || 0) + 1;
     const msg = e?.message || String(e);
-    const retry = attempts < 3 && !/not connected|missing on disk|Unknown board/i.test(msg);
+    const retry = attempts < 3 && !/not connected|not set up|missing on disk|Unknown board|Pick your/i.test(msg);
     const patch: Partial<QueueItem> = retry
-      ? { status: 'scheduled', attempts, error: msg, scheduledAt: new Date(Date.now() + attempts * 45 * 60_000).toISOString() }
+      ? { status: 'scheduled', attempts, error: msg, scheduledAt: new Date(Math.max(Date.now(), new Date(item.scheduledAt).getTime()) + attempts * 45 * 60_000).toISOString() }
       : { status: 'failed', attempts, error: msg };
     updateItem(id, patch);
     throw e;
   }
 }
 
-/** Background tick: publish whatever is due (one at a time). */
+/** Remove a pin from the queue; if Zernio already holds it, cancel it there too. */
+export async function cancelItem(id: string): Promise<void> {
+  const item = loadQueue().find((x) => x.id === id);
+  if (item?.status === 'remote' && item.remotePostId) {
+    await Z.deletePost(item.remotePostId).catch((e) => console.warn('[Pinterest] Could not cancel on Zernio:', e?.message || e));
+  }
+  removeItem(id);
+}
+
+/** Pull publish results for pins Zernio is holding. */
+export async function syncRemote(max = 10): Promise<number> {
+  const items = loadQueue().filter((i) => i.status === 'remote' && i.remotePostId && new Date(i.scheduledAt).getTime() <= Date.now() + 60_000).slice(0, max);
+  let changed = 0;
+  for (const i of items) {
+    try {
+      const st = await Z.getPost(i.remotePostId!);
+      if (st.platformStatus === 'published' || st.status === 'published') {
+        updateItem(i.id, { status: 'published', publishedAt: new Date().toISOString(), pinId: st.platformPostId, remoteUrl: st.platformPostUrl });
+        changed++;
+      } else if (st.platformStatus === 'failed' || st.status === 'failed') {
+        updateItem(i.id, { status: 'failed', error: `Zernio: ${st.error || 'publish failed'}` });
+        changed++;
+      }
+    } catch (e: any) {
+      console.warn(`[Pinterest] Zernio status check failed (${i.id}):`, e?.message || e);
+    }
+  }
+  return changed;
+}
+
+/** Background tick. Zernio: hand over everything inside the hand-off window. Direct API: post what is due. */
 export async function tick(): Promise<void> {
   if (publishing) return;
   const s = loadSettings();
-  const auth = P.loadAuth();
-  if (!s.autopublish || !auth.accessToken) return;
-  const now = Date.now();
-  const due = loadQueue()
-    .filter((i) => i.status === 'scheduled' && new Date(i.scheduledAt).getTime() <= now)
-    .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt));
-  if (!due.length) return;
+  if (!s.autopublish || !publisherReady(s)) return;
   publishing = true;
   try {
+    const now = Date.now();
+    if (s.publisher === 'zernio') {
+      await syncRemote().catch(() => 0);
+      const horizon = now + Math.max(1, s.handoffHours) * 3600_000;
+      const ready = loadQueue()
+        .filter((i) => i.status === 'scheduled' && new Date(i.scheduledAt).getTime() <= horizon)
+        .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt))
+        .slice(0, 3); // a few per tick keeps uploads gentle
+      for (const item of ready) {
+        if (item.kind === 'save') { updateItem(item.id, { status: 'skipped', error: 'Board saves are not available through Zernio' }); continue; }
+        await publishItem(item.id).catch((e) => console.warn(`[Pinterest] Zernio hand-off failed (${item.id}):`, e?.message || e));
+      }
+      return;
+    }
+    const due = loadQueue()
+      .filter((i) => i.status === 'scheduled' && new Date(i.scheduledAt).getTime() <= now)
+      .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt));
+    if (!due.length) return;
     const item = due[0];
     if (item.kind === 'save') {
       const parent = loadQueue().find((x) => x.id === item.parentId);
@@ -308,16 +400,22 @@ export async function refreshAnalytics(): Promise<{ updated: number; errors: str
   const errors: string[] = [];
   let updated = 0;
   for (const item of q) {
-    if (item.status !== 'published' || item.kind === 'save' || !item.pinId || item.sandbox) continue;
+    if (item.status !== 'published' || item.kind === 'save' || item.sandbox) continue;
     const age = Date.now() - new Date(item.publishedAt || item.createdAt).getTime();
     if (age < 86_400_000 || age > 90 * 86_400_000) continue;
     try {
-      item.stats = await P.pinAnalytics(item.pinId, item.kind === 'video');
+      if (item.via === 'zernio' && item.remotePostId) {
+        const st = await Z.postStats(item.remotePostId);
+        if (!st) continue;
+        item.stats = st;
+      } else if (item.pinId) {
+        item.stats = await P.pinAnalytics(item.pinId, item.kind === 'video');
+      } else continue;
       item.statsAt = new Date().toISOString();
       updated++;
-      await new Promise((r) => setTimeout(r, 400));
+      await new Promise((r) => setTimeout(r, 1100)); // Zernio free plan: 60 requests/min
     } catch (e: any) {
-      errors.push(`${item.pinId}: ${e?.message || e}`);
+      errors.push(`${item.pinId || item.remotePostId}: ${e?.message || e}`);
     }
   }
   saveQueue(q);

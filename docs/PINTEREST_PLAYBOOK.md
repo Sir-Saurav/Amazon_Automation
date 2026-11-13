@@ -4,6 +4,10 @@ How the studio works, what you do by hand once, and the growth plan it follows.
 
 ---
 
+## Where the photos come from
+
+You never supply images. For each product the studio downloads the listing's own hi-res gallery for the colour shown on the page (up to 7 photos at 1500 px), skips video thumbnails, colour swatches and customer photos, and sorts studio shots from lifestyle shots automatically. It doesn't pull photos from Google or other sites, because those belong to other people.
+
 ## 1. What the system does
 
 ```
@@ -45,9 +49,12 @@ Design rules built in:
 
 1. **Business account.** In Pinterest: Settings → Account management → convert to a Business account. Business accounts unlock analytics and the API.
 2. **Profile.** Connect & brand tab → *Render profile picture, cover & board covers*. Upload `data/pinterest/brand/profile_picture.png` and `profile_cover.jpg`. Copy the display name, username and bio from the Profile kit.
-3. **App keys.** On developers.pinterest.com → your app → add the redirect URI shown in the studio. Paste the App ID + secret → *Save app keys* → *Connect with Pinterest*.
-   - While Pinterest reviews your app you have **Trial access**: writes only work in the **sandbox** (pins are not public). Keep *Sandbox mode* on and use it to test the whole flow.
-   - When **Standard access** is approved, untick Sandbox mode. The same queue then publishes for real.
+3. **Connect through Zernio (default, no Pinterest developer approval needed).**
+   - Create a free account at zernio.com (the free plan covers 2 connected accounts) and connect your Pinterest **business** account there.
+   - In Zernio → API keys, create a key. In the studio's Connect & brand tab, paste it → *Save* → *Find my Pinterest account*.
+   - Pins are handed to Zernio up to 72 h before their slot with the exact time (`scheduledFor`), so Zernio posts them on time even if this PC is off. The PC only needs to run at least once every 3 days to hand over the next batch.
+   - Zernio has no "save pin to another board" call, so the extra board saves are skipped. Each design still goes to its own board.
+   - *Advanced:* the direct Pinterest API (needs Pinterest's Standard access approval) is still available under "Advanced" and can be switched back on any time.
 4. **Boards.** Click *Create all brand boards* (16 boards whose names are real searches: "Amazon Fashion Finds", "Holiday Party Outfits", "Work Outfits & Business Casual"…). Later, set each board's cover from the `board_*.jpg` images.
 5. **Music (optional).** Put royalty-free tracks you are licensed to use in `channel_assets/bellebliss/music/` (soft acoustic, lo-fi, piano). Without music, videos have a silent track. That is fine, because most Pinterest viewers watch muted.
 6. **Claim a website (later).** If you build a BelleBliss site, claim it in Pinterest settings. Claimed domains get attribution, a profile badge and better distribution.
@@ -93,8 +100,9 @@ Design rules built in:
 
 ## 5. Honest limits and rules
 
-- **Trial access = sandbox only.** Nothing is public until Pinterest grants Standard access.
-- **The app must be running** for auto-publish and Autopilot (same as the YouTube queues).
+- **Zernio:** tested against a mock of its API (field names from Zernio's published OpenAPI spec). The first real pin with your key is the live test. Watch the Schedule tab: "With Zernio" → "Published", with a link to the pin.
+- **The app must run at least every ~3 days** to hand pins to Zernio, and whenever you want Autopilot to create new products. Direct-API mode needs it running at each post time.
+- **Direct API Trial access = sandbox only.** Nothing is public until Pinterest grants Standard access.
 - **Amazon product photos.** Amazon licenses product images for Associates, but its terms limit editing them and using them outside approved tools. The studio crops, tints and frames them, just as the YouTube pipeline already uses scraped images. If you want zero risk on your best sellers, add your own try-on photos or request creator content.
 - **Amazon disclosure** is required on every pin with a link (added automatically). Keep "As an Amazon Associate I earn from qualifying purchases" in your bio too.
 - **Spam signals to avoid:** many identical pins, the same link many times a day, 20+ pins in an hour. The scheduler prevents these. Don't bypass it with *Publish now* in bulk.
@@ -111,10 +119,12 @@ Design rules built in:
 | `src/pinterest/copyEngine.ts` | Fact extraction, AI prompt, fact gates, casing, fallback copy |
 | `src/pinterest/templates.ts` | All video / image / brand-kit designs (HTML + CSS animation) |
 | `src/pinterest/renderer.ts` | Headless Edge/Chrome frame capture → ffmpeg H.264 |
-| `src/pinterest/api.ts` | Pinterest API v5: OAuth, sandbox, media upload, pins, saves, analytics |
+| `src/pinterest/zernio.ts` | Zernio publisher (default): accounts, boards, presigned upload, scheduled posts, status, stats |
+| `src/pinterest/api.ts` | Direct Pinterest API v5 (advanced): OAuth, sandbox, media upload, pins, saves, analytics |
 | `src/pinterest/scheduler.ts` | Queue, best-time slots, ramp, spacing rules, publishing, template scores |
 | `src/pinterest/studio.ts` | Pipeline orchestration + `/api/pinterest/*` routes + background jobs |
 | `src/PinterestStudio.tsx` | The studio UI |
 | `data/pinterest/` | Packs, rendered media, queue, tokens (git-ignored) |
 | `scripts/pinterest_smoke.ts` | Offline render test: `npm run pinterest:smoke` |
 | `scripts/test_pinterest_copy.ts` | Copy-gate unit checks: `npm run test:pinterest` |
+| `scripts/test_zernio_flow.ts` | Zernio publish flow against a local mock: `npm run test:zernio` |

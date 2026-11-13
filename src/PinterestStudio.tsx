@@ -5,7 +5,7 @@ import { Sparkles, Loader2, Calendar, Send, Trash2, RefreshCw, Link2, Search, Wa
 interface PinCopy { title: string; description: string; altText: string; keywords: string[] }
 interface QueueItem {
   id: string; packId: string; kind: 'video' | 'image' | 'save'; template: string; title: string; description: string; boardKey: string;
-  scheduledAt: string; status: string; error?: string; pinId?: string; sandbox?: boolean; stats?: Record<string, number>;
+  scheduledAt: string; status: string; error?: string; pinId?: string; sandbox?: boolean; remoteUrl?: string; stats?: Record<string, number>;
   productName?: string; boardName?: string; fileRel?: string | null; coverRel?: string | null;
 }
 interface Asset { id: string; kind: 'video' | 'image'; template: string; file: string; cover?: string; seconds?: number; copyIndex: number; boardKey: string; queueId?: string; queue?: QueueItem | null }
@@ -16,6 +16,7 @@ interface Pack {
 }
 interface Status {
   brand: { name: string; tagline: string }; profileKit: { displayName: string; usernameIdeas: string[]; bio: string; category: string }; disclosure: string;
+  publisher: 'zernio' | 'pinterest'; ready: boolean; zernio: { hasKey: boolean; accountId?: string; username?: string; displayName?: string };
   connected: boolean; sandbox: boolean; user: any; hasAppCreds: boolean; appId: string; redirectUri: string; scopes: string[];
   settings: any; capToday: number; queue: { scheduled: number; published: number; failed: number }; musicFiles: string[]; musicDir: string;
   themes: { key: string; label: string; daysToPeak: number; urgency: number; keywords: string[]; searches: string[] }[];
@@ -104,10 +105,12 @@ export default function PinterestStudio() {
         </div>
         {status && (
           <div className="flex items-center gap-2 text-xs">
-            <span className={`px-3 py-1.5 rounded-full border ${status.connected ? 'border-emerald-400/40 text-emerald-300 bg-emerald-400/10' : 'border-amber-400/40 text-amber-300 bg-amber-400/10'}`}>
-              {status.connected ? `Connected${status.user?.username ? ` · @${status.user.username}` : ''}` : 'Pinterest not connected'}
+            <span className={`px-3 py-1.5 rounded-full border ${status.ready ? 'border-emerald-400/40 text-emerald-300 bg-emerald-400/10' : 'border-amber-400/40 text-amber-300 bg-amber-400/10'}`}>
+              {status.ready
+                ? status.publisher === 'zernio' ? `Zernio → Pinterest${status.zernio.username ? ` · @${status.zernio.username}` : ''}` : `Pinterest API${status.user?.username ? ` · @${status.user.username}` : ''}`
+                : 'Not connected yet'}
             </span>
-            {status.connected && status.sandbox && <span className="px-3 py-1.5 rounded-full border border-sky-400/40 text-sky-300 bg-sky-400/10">Sandbox (trial access)</span>}
+            {status.ready && status.publisher === 'pinterest' && status.sandbox && <span className="px-3 py-1.5 rounded-full border border-sky-400/40 text-sky-300 bg-sky-400/10">Sandbox (trial access)</span>}
             <span className={`px-3 py-1.5 rounded-full border ${status.settings.autopublish ? 'border-rose-400/40 text-rose-300 bg-rose-400/10' : 'border-white/10 text-zinc-400'}`}>
               Auto-publish {status.settings.autopublish ? 'on' : 'off'} · {status.capToday}/day
             </span>
@@ -321,7 +324,7 @@ function PackEditor({ status, pack, refresh, setError, setNotice, setJobs }: { s
               </select>
               {a.queue ? (
                 <div className={`flex items-center gap-1 ${a.queue.status === 'published' ? 'text-emerald-300' : a.queue.status === 'failed' ? 'text-red-300' : 'text-sky-300'}`}>
-                  <Clock size={12} /> {a.queue.status === 'published' ? 'Published' : a.queue.status === 'failed' ? `Failed: ${a.queue.error}` : `Scheduled ${fmtWhen(a.queue.scheduledAt)}`} · {boardName(a.queue.boardKey)}
+                  <Clock size={12} /> {a.queue.status === 'published' ? 'Published' : a.queue.status === 'failed' ? `Failed: ${a.queue.error}` : `${a.queue.status === 'remote' ? 'With Zernio' : 'Scheduled'} ${fmtWhen(a.queue.scheduledAt)}`} · {boardName(a.queue.boardKey)}
                 </div>
               ) : (
                 <div className="flex gap-2">
@@ -374,7 +377,7 @@ function PackEditor({ status, pack, refresh, setError, setNotice, setJobs }: { s
 function QueueTab({ status, queue, refresh, setError, setNotice }: { status: Status; queue: QueueItem[]; refresh: () => void; setError: (s: string | null) => void; setNotice: (s: string | null) => void }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [filter, setFilter] = useState<'upcoming' | 'published' | 'failed'>('upcoming');
-  const items = queue.filter((i) => (filter === 'upcoming' ? ['scheduled', 'publishing', 'paused'].includes(i.status) : i.status === filter));
+  const items = queue.filter((i) => (filter === 'upcoming' ? ['scheduled', 'publishing', 'paused', 'remote'].includes(i.status) : filter === 'failed' ? ['failed', 'skipped'].includes(i.status) : i.status === filter));
   const toggleAuto = async () => { await api('/api/pinterest/settings', { method: 'POST', json: { autopublish: !status.settings.autopublish } }).catch((e) => setError(e.message)); refresh(); };
   const publishNow = async (id: string) => {
     setBusy(id);
@@ -398,10 +401,11 @@ function QueueTab({ status, queue, refresh, setError, setNotice }: { status: Sta
       <div className={`${card} p-5 flex flex-wrap items-center gap-4`}>
         <div className="flex-1 min-w-[240px]">
           <div className="text-sm font-medium">Auto-publish</div>
-          <div className="text-xs text-zinc-400">When on, the app posts each pin at its time (the app must be running). Today's cap: {status.capToday} new pins, {status.settings.minGapMinutes}+ min apart, times in {status.settings.timezone}.</div>
-          {!status.connected && <div className="text-xs text-amber-300 mt-1">Connect Pinterest first (Connect &amp; brand tab).</div>}
+          <div className="text-xs text-zinc-400">When on, every scheduled pin goes out at its time. Today's cap: {status.capToday} new pins, {status.settings.minGapMinutes}+ min apart, times in {status.settings.timezone}.</div>
+          {!status.ready && <div className="text-xs text-amber-300 mt-1">Connect Zernio (or the Pinterest API) first, in the Connect &amp; brand tab.</div>}
+          {status.publisher === 'zernio' && <div className="text-xs text-zinc-500 mt-1">With Zernio, pins are handed over up to {status.settings.handoffHours} h before their slot and Zernio posts them on time, even if this PC is off then.</div>}
         </div>
-        <button className={status.settings.autopublish ? btnGhost : btnRose} onClick={toggleAuto} disabled={!status.connected && !status.settings.autopublish}>
+        <button className={status.settings.autopublish ? btnGhost : btnRose} onClick={toggleAuto} disabled={!status.ready && !status.settings.autopublish}>
           {status.settings.autopublish ? <><Pause size={15} /> Pause auto-publish</> : <><Play size={15} /> Turn on auto-publish</>}
         </button>
       </div>
@@ -420,17 +424,18 @@ function QueueTab({ status, queue, refresh, setError, setNotice }: { status: Sta
                 <div className="flex-1 min-w-0">
                   <div className="text-sm truncate">{i.kind === 'save' ? `Save to another board: ${i.productName}` : i.title}</div>
                   <div className="text-xs text-zinc-500">{new Date(i.scheduledAt).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })} ({new Date(i.scheduledAt).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' })} ET) · {i.boardName} · {i.kind} · {i.template}{i.sandbox ? ' · sandbox' : ''}</div>
-                  {i.error && <div className="text-xs text-red-300 truncate">{i.error}</div>}
+                  {i.status === 'remote' && <div className="text-xs text-sky-300">Handed to Zernio: posts automatically at this time</div>}
+                  {i.error && <div className={`text-xs truncate ${i.status === 'skipped' ? 'text-zinc-500' : 'text-red-300'}`}>{i.error}</div>}
                   {i.stats && <div className="text-xs text-emerald-300">{i.stats.IMPRESSION || 0} views · {i.stats.SAVE || 0} saves · {i.stats.OUTBOUND_CLICK || 0} clicks</div>}
                 </div>
                 {i.status !== 'published' && (
                   <div className="flex gap-1">
-                    {i.kind !== 'save' && <button className={`${btnGhost} !px-2 !py-1 text-xs`} disabled={!status.connected || busy === i.id} onClick={() => publishNow(i.id)}>{busy === i.id ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />} Now</button>}
+                    {i.kind !== 'save' && <button className={`${btnGhost} !px-2 !py-1 text-xs`} disabled={!status.ready || busy === i.id} onClick={() => publishNow(i.id)}>{busy === i.id ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />} Now</button>}
                     <button className={`${btnGhost} !px-2 !py-1 text-xs`} onClick={() => patch(i.id, { status: i.status === 'paused' ? 'scheduled' : 'paused' })}>{i.status === 'paused' ? <Play size={12} /> : <Pause size={12} />}</button>
                     <button className={`${btnGhost} !px-2 !py-1 text-xs`} onClick={() => del(i.id)}><Trash2 size={12} /></button>
                   </div>
                 )}
-                {i.status === 'published' && i.pinId && !i.sandbox && <a className="text-rose-300" target="_blank" rel="noreferrer" href={`https://www.pinterest.com/pin/${i.pinId}/`}><ExternalLink size={14} /></a>}
+                {i.status === 'published' && (i.remoteUrl || (i.pinId && !i.sandbox)) && <a className="text-rose-300" target="_blank" rel="noreferrer" href={i.remoteUrl || `https://www.pinterest.com/pin/${i.pinId}/`}><ExternalLink size={14} /></a>}
               </div>
             ))}
           </div>
@@ -501,11 +506,68 @@ function BrandTab({ status, refresh, setError, setNotice }: { status: Status; re
   useEffect(() => { api<{ files: string[] }>('/api/pinterest/brand-kit').then((r) => setKit(r.files)).catch(() => {}); }, []);
   const run = async (fn: () => Promise<any>, ok: string) => { setBusy(true); try { await fn(); setNotice(ok); refresh(); } catch (e: any) { setError(e.message); } finally { setBusy(false); } };
   const copy = (t: string) => { navigator.clipboard.writeText(t).then(() => setNotice('Copied.')); };
+  const [zKey, setZKey] = useState('');
+  const [zAccounts, setZAccounts] = useState<{ _id: string; username?: string; displayName?: string }[]>([]);
+  const [showDirect, setShowDirect] = useState(status.publisher === 'pinterest');
+  const z = status.zernio;
+  const saveZKey = () => run(async () => {
+    const r = await api<{ accounts: any[]; selected: string | null }>('/api/pinterest/zernio/key', { method: 'POST', json: { apiKey: zKey } });
+    setZAccounts(r.accounts);
+    setZKey('');
+    if (!r.accounts.length) throw new Error('Key works, but no Pinterest account is connected in Zernio yet. Connect Pinterest in your Zernio dashboard, then click "Find my Pinterest account".');
+  }, 'Zernio key saved.');
+  const loadZAccounts = () => run(async () => {
+    const r = await api<{ accounts: any[] }>('/api/pinterest/zernio/accounts');
+    setZAccounts(r.accounts);
+    if (r.accounts.length === 1 && !z.accountId) await api('/api/pinterest/zernio/account', { method: 'POST', json: { accountId: r.accounts[0]._id } });
+  }, 'Accounts loaded.');
 
   return (
     <div className="grid lg:grid-cols-2 gap-6">
-      <div className={`${card} p-5 space-y-4`}>
-        <div className="text-sm font-medium flex items-center gap-2"><Link2 size={15} /> Connect Pinterest</div>
+      <div className={`${card} p-5 space-y-4 lg:col-span-2 border-rose-400/30`}>
+        <div className="flex items-center gap-2">
+          <div className="text-sm font-medium flex items-center gap-2"><Send size={15} /> Publish through Zernio <span className="text-[10px] px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-200">recommended</span></div>
+          {status.publisher === 'zernio' ? <span className="ml-auto text-xs text-emerald-300">Active publisher</span>
+            : <button className={`${btnGhost} ml-auto !py-1 text-xs`} onClick={() => run(() => api('/api/pinterest/settings', { method: 'POST', json: { publisher: 'zernio' } }), 'Zernio is now the publisher.')}>Use Zernio</button>}
+        </div>
+        <p className="text-xs text-zinc-400">No Pinterest developer approval needed. Zernio's free plan covers 2 connected accounts. Pins are handed to Zernio with their time slot, so they go out on time even when this PC is off.</p>
+        <div className="grid md:grid-cols-3 gap-4 text-sm">
+          <div className="space-y-2">
+            <div className="text-xs text-zinc-500">1. Create a free account at zernio.com and connect your Pinterest <b>business</b> account there.</div>
+            <a className={`${btnGhost} text-xs`} href="https://zernio.com" target="_blank" rel="noreferrer"><ExternalLink size={13} /> Open zernio.com</a>
+          </div>
+          <div className="space-y-2">
+            <div className="text-xs text-zinc-500">2. In Zernio → API keys, create a key and paste it here.</div>
+            {z.hasKey && <div className="text-xs text-emerald-300">Key saved ✓</div>}
+            <div className="flex gap-2">
+              <input className={input} type="password" placeholder={z.hasKey ? 'Replace key…' : 'Zernio API key'} value={zKey} onChange={(e) => setZKey(e.target.value)} />
+              <button className={btnRose} disabled={busy || !zKey} onClick={saveZKey}>Save</button>
+            </div>
+          </div>
+          <div className="space-y-2">
+            <div className="text-xs text-zinc-500">3. Pick the Pinterest account, then create the brand boards.</div>
+            {z.accountId ? <div className="text-xs text-emerald-300">Posting as @{z.username || z.displayName || z.accountId} ✓</div> : null}
+            <div className="flex flex-wrap gap-2">
+              <button className={btnGhost} disabled={busy || !z.hasKey} onClick={loadZAccounts}>Find my Pinterest account</button>
+              {zAccounts.length > 1 && (
+                <select className={input} value={z.accountId || ''} onChange={(e) => run(() => api('/api/pinterest/zernio/account', { method: 'POST', json: { accountId: e.target.value } }), 'Account selected.')}>
+                  <option value="" disabled>Choose account</option>
+                  {zAccounts.map((a) => <option key={a._id} value={a._id}>@{a.username || a.displayName || a._id}</option>)}
+                </select>
+              )}
+              <button className={btnRose} disabled={busy || status.publisher !== 'zernio' || !z.accountId} onClick={() => run(() => api('/api/pinterest/boards/setup', { method: 'POST', json: {} }), 'All BelleBliss boards are ready on Pinterest.')}>Create all brand boards</button>
+            </div>
+          </div>
+        </div>
+        <p className="text-[11px] text-zinc-500">Zernio has no "save pin to another board" call, so the extra board saves are skipped with Zernio. Each design still goes to its own board.</p>
+      </div>
+
+      <div className="lg:col-span-2"><button className="text-xs text-zinc-500 hover:text-zinc-300" onClick={() => setShowDirect(!showDirect)}>{showDirect ? '▾' : '▸'} Advanced: direct Pinterest API (needs Pinterest developer approval)</button></div>
+      {showDirect && <div className={`${card} p-5 space-y-4`}>
+        <div className="text-sm font-medium flex items-center gap-2"><Link2 size={15} /> Direct Pinterest API
+          {status.publisher === 'pinterest' ? <span className="ml-auto text-xs text-emerald-300">Active publisher</span>
+            : <button className={`${btnGhost} ml-auto !py-1 text-xs`} disabled={!status.connected} onClick={() => run(() => api('/api/pinterest/settings', { method: 'POST', json: { publisher: 'pinterest' } }), 'Direct Pinterest API is now the publisher.')}>Use direct API</button>}
+        </div>
         {status.connected ? (
           <div className="space-y-3 text-sm">
             <div className="text-emerald-300">Connected{status.user?.username ? ` as @${status.user.username}` : ''} ({status.user?.account_type || 'account'})</div>
@@ -540,7 +602,7 @@ function BrandTab({ status, refresh, setError, setNotice }: { status: Status; re
             </div>
           </div>
         )}
-      </div>
+      </div>}
 
       <div className={`${card} p-5 space-y-3 text-sm`}>
         <div className="text-sm font-medium flex items-center gap-2"><Palette size={15} /> Profile kit (paste into Pinterest → Edit profile)</div>
@@ -588,8 +650,8 @@ function InsightsTab({ status, setError }: { status: Status; setError: (s: strin
   return (
     <div className="space-y-5">
       <div className="flex items-center gap-3">
-        <button className={btnRose} onClick={refreshNow} disabled={busy || !status.connected}>{busy ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />} Pull latest stats</button>
-        <span className="text-xs text-zinc-500">{status.sandbox ? 'Sandbox pins have no analytics. Stats appear once you publish live.' : 'Stats refresh automatically every 12 hours. Pins need about a day before numbers show.'}</span>
+        <button className={btnRose} onClick={refreshNow} disabled={busy || !status.ready}>{busy ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />} Pull latest stats</button>
+        <span className="text-xs text-zinc-500">{status.publisher === 'pinterest' && status.sandbox ? 'Sandbox pins have no analytics. Stats appear once you publish live.' : 'Stats refresh automatically every 12 hours. Pins need about a day before numbers show.'}</span>
       </div>
       <div className="grid grid-cols-3 gap-4">
         {[['Impressions', totals.imp], ['Saves', totals.saves], ['Outbound clicks', totals.clicks]].map(([k, v]) => (
