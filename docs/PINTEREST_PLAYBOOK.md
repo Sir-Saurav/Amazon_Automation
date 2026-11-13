@@ -90,7 +90,22 @@ Design rules built in:
 
 ## 3a. What's in every video (and why it doesn't look AI-made)
 
-- **Female voiceover** (Ava by default; Emma, Jenny, Aria or Sonia selectable, with a *Hear* preview). Each scene lasts exactly as long as its spoken line, so the video breathes like a creator edit. Spoken lines are capped at about 12 words, so videos land around **15–20 s**. The fallback voice chain is female-only.
+**Every video is a 35–45 s story (9–10 scenes), built so she pictures herself in it:**
+
+| Beat | What she sees and hears | Why |
+|---|---|---|
+| Hook | The desire line on the first frame (no blank start) | Muted autoplay decides the scroll in about 1 s |
+| Meet the … | The product's big moment: full-bleed lifestyle photo, "meet the" in script | Gives it a name she remembers |
+| 2–4 details | Fabric, fit and features from the listing, each as its own scene | Turns facts into feelings; nothing invented |
+| Buyer quote | A real review sentence on a lined note card (when reviews exist) | Social proof that isn't ours |
+| Where to wear it | Occasions + pairings (3 looks, a polaroid board or a styling panel) | She imagines the moment she wears it |
+| Every angle | One big frame flipping through the gallery, thumbnails lighting up | Answers "what does the back look like?" |
+| Why you'll love it / Which one's you? | Three reasons ticked by hand, or the 3 looks side by side with "tell me in the comments" | Recap before the ask; comments help reach |
+| End card | Arch photo, name, cute QR, "save this … tap the link or scan the code" | Saves are Pinterest's strongest signal, then clicks |
+
+The four designs (Editorial, Style it 3 ways, Moodboard, Close-up) use the same story with different scene styles, so four videos of one product never look alike. A soft background track sits under the voice. Your own tracks in `channel_assets/bellebliss/music/` always win; with the folder empty, the studio generates a calm music-box/pad bed (*Soft background music* toggle). Audio is mastered to about −15 LUFS, encoded H.264 High + AAC 192 kbps.
+
+- **Female voiceover** (Ava by default; Emma, Jenny, Aria or Sonia selectable, with a *Hear* preview). Each scene lasts exactly as long as its spoken line, so the video breathes like a creator edit. Spoken lines are 6–14 words, one per scene. The fallback voice chain is female-only.
 - **Captions** of the voice (most people watch muted), chunked like real subtitles.
 - **Cute QR sticker** on the end card: rounded "pearl" dots, heart centre, "scan to shop ♡". It encodes the **direct tagged amazon.com link** (no redirect page, which would earn no commission). It was tested: it decodes to the exact affiliate link even at 40% size.
 - **Link in the pin:** the pin's own clickable link is always the affiliate link. With *Write the shop link in the description*, the same link is also printed above the disclosure.
@@ -110,6 +125,7 @@ Zernio's published limits (docs.zernio.com/guides/rate-limits and its OpenAPI sp
 | Zernio rule | Studio behaviour |
 |---|---|
 | 25 Pinterest posts/day per account | Never more than **20 in any rolling 24 h** (10/day the first 2 weeks, then 15, then 20). |
+| Best time to post | **Videos take a prime-time slot** (12:00–14:00 or 19:30–22:45 ET, Pinterest's busiest browsing hours) when one is free within the next 4 hours; image pins keep filling the gaps. |
 | 25 posts/hour per account | Pins go out **continuously 7:00–23:30 ET**, default **20 min apart** (10–60 selectable), max **4 per hour**. Designs of the same product 60 min apart, so a product's 4 designs are all live within ~3 hours. |
 | 60 API requests/min (free plan) | Client self-limits to 40/min; at most 2 hand-offs per minute; honours `Retry-After`. |
 | **Account cooldown**: one spam/abuse failure, or 10+ failed posts in an hour, blocks posting 10→20→40 min (up to 24 h) **and fails pending posts inside it** | Every pin passes a **local preflight** (H.264, 4 s–15 min, ≤2 GB, aspect, title ≤100, description ≤800, https link) before anything is sent. **2 failures in an hour → 2-hour safety pause.** If Zernio reports a cooldown, publishing pauses until it ends, and pins inside it are moved to fresh slots. |

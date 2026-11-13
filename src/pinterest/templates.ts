@@ -16,7 +16,7 @@
  *  - no prices (they change daily, and Amazon forbids stale prices).
  */
 import { BRAND, PALETTES, type Palette } from './brand';
-import type { PinPack } from './copyEngine';
+import { deriveVoice, type PinPack, type DetailLine, type StylingLine } from './copyEngine';
 
 export interface RenderImage {
   dataUrl: string;
@@ -241,7 +241,7 @@ function filmLayer(leaks: number[]): string {
 // ── timing from the voiceover ───────────────────────────────────────────────────────────────
 interface Timeline { starts: number[]; ends: number[]; total: number; voiceAt: number[] }
 const LEAD = 0.15;
-const TAIL = 0.28;
+const TAIL = 0.42;
 
 function timeline(mins: number[], secs?: (number | null)[]): Timeline {
   const starts: number[] = [];
@@ -334,143 +334,122 @@ function imgs(ctx: TemplateCtx): RenderImage[] {
   return ctx.images.length ? ctx.images : [];
 }
 
-const vline = (ctx: TemplateCtx) => ctx.pack.voice;
+/** Hands out photos in order (hero = index 0 is kept for the hook, reveal and end card) so neighbours never repeat. */
+function imageCursor(I: RenderImage[], reserved?: RenderImage): () => RenderImage | undefined {
+  const pool = I.slice(1).filter((x) => x !== reserved);
+  const list = pool.length ? pool : I.slice(1).length ? I.slice(1) : I;
+  let k = 0;
+  return () => list[k++ % list.length];
+}
+
+/** Best "wearing it" shot for full-bleed moments: first lifestyle (non white-background) photo, else the hero. */
+function lifestyle(I: RenderImage[], skip = -1): RenderImage | undefined {
+  return I.find((x, i) => i !== skip && !x.studio) || I[0];
+}
+
+// ── story plan: one beat = one scene = one spoken line ──────────────────────────────────────
+// A 35-45 s story built like a stylish friend's recommendation, so she can picture herself in it:
+// hook (desire) → meet it → what it feels like (details) → a real buyer → where she'd wear it →
+// why she'll love it → save it / shop it. The plan drives BOTH the voiceover and the scenes.
+export type BeatKind = 'hook' | 'reveal' | 'detail' | 'quote' | 'look' | 'style' | 'gallery' | 'checklist' | 'triptych' | 'end';
+export interface Beat { kind: BeatKind; i: number; voice: string; min: number }
+
+const PICK_ONE = ['So which look is yours? One, two, or three?', 'Which one would you wear first? One, two, or three?', 'Okay, tell me. One, two, or three?'];
+const SAVE_LEAD = ['Save this for later.', 'Pin it so you can find it again.', 'Save it for your next outfit.'];
+
+export function storyPlan(key: VideoTemplateKey, pack: PinPack, variant: number): Beat[] {
+  const v = pack.voice || deriveVoice(pack);
+  const det = v.details.length ? v.details : pack.details.map((d) => `${d.headline}. ${d.sub}.`);
+  const nDet = Math.min(pack.details.length, det.length);
+  const quote = pack.reviewQuote ? `${v.quoteIntro} "${pack.reviewQuote}."`.replace(/\."\.$/, '."').replace(/!"\.$/, '!"').replace(/\?"\.$/, '?"') : '';
+  const shortLower = pack.shortName.replace(/\b([A-Z])([a-z]+)/g, (_m, a, b) => a.toLowerCase() + b);
+  const reveal = v.reveal || `Meet the ${shortLower}.`;
+  const feel = v.feel || 'Here it is from every angle.';
+  const recap = v.recap || "Here's why it's worth a save.";
+  const cta = /\bsave|pin it\b/i.test(v.cta) ? v.cta : `${pick(SAVE_LEAD, variant)} ${v.cta}`;
+  const B = (kind: BeatKind, voice: string, min: number, i = 0): Beat => ({ kind, i, voice, min });
+  const D = (i: number) => B('detail', det[i] || '', 3.2, i);
+  const hasQ = !!quote;
+  const Q = (fallbackDetail: number) => (hasQ ? B('quote', quote, 4.0) : D(fallbackDetail));
+  const L = (i: number) => B('look', v.looks[i] || '', 3.0, i);
+  let beats: Beat[];
+  switch (key) {
+    case 'threeways':
+      beats = [B('hook', v.threeWaysIntro, 3.0), B('reveal', pick(v.hooks, variant), 3.2), D(0), L(0), L(1), L(2), Q(1), B('gallery', feel, 3.6), B('triptych', pick(PICK_ONE, variant), 3.6)];
+      break;
+    case 'moodboard':
+      beats = [B('hook', pick(v.hooks, variant + 1), 3.2), D(0), D(1), B('reveal', reveal, 3.4), Q(2), hasQ ? D(2) : D(3), B('style', v.styleSummary, 3.8), B('gallery', feel, 3.6), B('checklist', recap, 3.8)];
+      break;
+    case 'details':
+      beats = [B('hook', pick(v.hooks, variant + 2), 3.2), B('reveal', reveal, 3.4), D(0), D(1), D(2), Q(3), B('gallery', feel, 3.6), B('style', v.styleSummary, 3.8), B('checklist', recap, 3.8)];
+      break;
+    default:
+      beats = [B('hook', pick(v.hooks, variant), 3.2), B('reveal', reveal, 3.2), D(0), D(1), Q(2), hasQ ? D(2) : D(3), B('style', v.styleSummary, 3.6), B('checklist', recap, 3.8)];
+  }
+  // Drop detail beats the listing can't fill (thin listings) rather than repeating a line.
+  beats = beats.filter((b) => b.kind !== 'detail' || (b.i < nDet && b.voice));
+  beats.push(B('end', cta, 5.6));
+  // Spoken questions end with "?" (older packs sometimes stored "Do you need ….").
+  for (const b of beats) if (/^(do|does|did|is|are|would|could|can|have|what|who|why|how|which|ever)/i.test(b.voice) && /.$/.test(b.voice) && !/[,]/.test(b.voice)) b.voice = b.voice.replace(/.$/, '?');
+  return beats;
+}
 
 // ── voice scripts: one spoken line per scene ────────────────────────────────────────────────
 export function voiceScript(key: VideoTemplateKey, pack: PinPack, variant: number): string[] {
-  const v = pack.voice;
-  if (!v) return [];
-  const det = v.details.length ? v.details : pack.details.map((d) => `${d.headline}. ${d.sub}.`);
-  const quote = pack.reviewQuote ? `${v.quoteIntro} "${pack.reviewQuote}."`.replace(/\."\.$/, '."').replace(/!"\.$/, '!"') : '';
-  switch (key) {
-    case 'threeways': return [v.threeWaysIntro, ...v.looks.slice(0, 3), v.cta];
-    case 'moodboard': return [pick(v.hooks, variant + 1), det[0] || '', quote || det[1] || '', v.cta];
-    case 'details': return [pick(v.hooks, variant + 2), det[0] || '', quote || det[1] || '', v.cta];
-    default: return [pick(v.hooks, variant), det[0] || '', quote || det[1] || '', v.styleSummary, v.cta];
-  }
+  if (!pack.voice) return [];
+  return storyPlan(key, pack, variant).map((b) => b.voice);
 }
 
-// ── T1 Editorial Lookbook ───────────────────────────────────────────────────────────────────
-function editorial(ctx: TemplateCtx): BuiltVideo {
-  const p = PALETTES[ctx.pack.palette];
-  const I = imgs(ctx);
-  const pb = photoBgFor(p);
-  const hook = pick(ctx.pack.hooks, ctx.variant);
-  const det = ctx.pack.details.slice(0, 3);
-  const hasQuote = !!ctx.pack.reviewQuote;
-  const tl = timeline([2.8, 2.6, hasQuote ? 3.0 : 2.6, 3.0, ctx.qrSvg ? 3.8 : 3.2], ctx.voice?.seconds);
-  const S = tl.starts, E = tl.ends;
-  const trans: Trans[] = ['cut', ctx.variant % 2 ? 'slide' : 'zoom', hasQuote ? 'wipe' : 'cut', 'fade', 'zoom'];
-  let body = '';
+// ── scenes ──────────────────────────────────────────────────────────────────────────────────
+type SceneFn = (s: number, e: number, kind: Trans) => string;
 
-  body += `<div class="scene" style="animation:${sceneAnim(0, E[0])}">
+function hookEditorial(ctx: TemplateCtx, p: Palette, I: RenderImage[], e: number): string {
+  const hook = pick(ctx.pack.hooks, ctx.variant);
+  return `<div class="scene" style="animation:${sceneAnim(0, e)}">
     <div class="paper"></div><div class="grain"></div>
     ${topLabel(p, 'The BelleBliss edit', 0)}
     <div class="abs center serif" style="top:270px;padding:0 80px;font-size:${fit(hook, 92, 30)}px;line-height:1.06;font-weight:500">${words(hook, -0.45, 0.05, { highlight: `${p.accent}55` })}</div>
-    ${photo(pick(I, 0), { box: { x: 90, y: 640, w: 900, h: 1180 }, shape: 'arch', photoBg: pb, kb: { start: 0, dur: E[0] + 0.6, s0: 1.02, s1: 1.1, y1: -16 } })}
+    ${photo(pick(I, 0), { box: { x: 90, y: 640, w: 900, h: 1180 }, shape: 'arch', photoBg: photoBgFor(p), kb: { start: 0, dur: e + 0.6, s0: 1.02, s1: 1.1, y1: -16 } })}
+    ${doodleHeart(p.accent, 850, 560, 110, 1.2)}
   </div>`;
-
-  for (let i = 0; i < 2; i++) {
-    const s = S[i + 1], e = E[i + 1];
-    if (i === 1 && hasQuote) { body += quoteScene(ctx, p, s, e, trans[i + 1], pick(I, 3)); continue; }
-    const d = det[i] || det[0];
-    const img = pick(I, i + 1);
-    const num = `0${i + 1}`;
-    const useClip = i === 0 && ctx.clips?.length;
-    if (useClip || (img && !img.studio && i % 2 === 0)) {
-      body += `<div class="scene" style="animation:${sceneAnim(s, e, trans[i + 1])}">
-        <div class="frame" style="inset:0;background:${pb}">${useClip ? clip(ctx.clips![0], s) : `<div class="ph" style="background-image:url('${img.dataUrl}');background-position:center 30%;animation:${a('kb', e - s + 0.6, s, 'cubic-bezier(.45,.05,.35,1)')};--s0:1.12;--s1:1.02;--x0:0px;--x1:0px;--y0:-20px;--y1:10px"></div>`}</div>
-        <div class="abs" style="inset:0 0 auto 0;height:1050px;background:linear-gradient(${p.scrim} 0%, ${p.scrim} 45%, rgba(0,0,0,0) 100%)"></div>
-        <div class="abs center" style="top:200px;padding:0 90px;display:flex;flex-direction:column;align-items:center">
-          <div class="serif onphoto" style="font-style:italic;font-size:64px;color:${p.onPhoto};opacity:.9;animation:${a('riseSm', 0.6, s + 0.1)}">${num}</div>
-          <div class="serif onphoto" style="margin-top:10px;font-size:${fit(d.headline, 96, 20)}px;line-height:1.05;color:${p.onPhoto};font-weight:500">${words(d.headline, s + 0.2)}</div>
-          ${underline(p.onPhoto, 0, 0, 460, s + 0.75).replace('class="abs doodle" style="left:0px;top:0px;', 'class="doodle" style="position:relative;display:block;margin-top:14px;')}
-          <div class="onphoto" style="margin-top:22px;font-size:42px;line-height:1.35;color:${p.onPhoto};font-weight:400;animation:${a('riseSm', 0.8, s + 0.6)}">${esc(d.sub)}</div>
-        </div>
-      </div>`;
-    } else {
-      const left = i % 2 === 1;
-      body += `<div class="scene" style="animation:${sceneAnim(s, e, trans[i + 1])}">
-        <div class="paper"></div><div class="grain"></div>
-        <div class="abs serif" style="top:200px;${left ? 'left:90px' : 'right:90px'};font-style:italic;font-size:150px;line-height:1;color:${p.accent}99;animation:${a('riseSm', 0.7, s)}">${num}</div>
-        <div class="abs serif" style="top:250px;${left ? 'left:300px;right:80px' : 'left:80px;right:300px'};font-size:${fit(d.headline, 80, 18)}px;line-height:1.05;font-weight:500;${left ? '' : 'text-align:right'}">${words(d.headline, s + 0.15, 0.06, { highlight: `${p.accent}44` })}</div>
-        <div class="abs" style="top:500px;left:110px;right:110px;text-align:center;font-size:38px;line-height:1.38;color:${p.soft};font-weight:400;animation:${a('riseSm', 0.8, s + 0.55)}">${esc(d.sub)}</div>
-        ${photo(img, { box: { x: 80, y: 690, w: 920, h: 1130 }, shape: 'round', radius: 34, photoBg: pb, enter: a('rise', 0.9, s), kb: { start: s, dur: e - s + 0.6, s0: 1.1, s1: 1.02, x0: left ? -16 : 16, x1: 0 } })}
-        <div class="abs hand" style="top:640px;${left ? 'right:120px' : 'left:120px'};font-size:54px;color:${p.accent};transform:rotate(${left ? 4 : -5}deg);animation:${a('popIn', 0.4, s + 1.0)}">${i === 1 ? 'love this ♡' : 'look closer'}</div>
-      </div>`;
-    }
-  }
-
-  const st = ctx.pack.styling;
-  const simg = pick(I, 4);
-  const ss = S[3], se = E[3];
-  body += `<div class="scene" style="animation:${sceneAnim(ss, se, trans[3])}">
-    <div class="paper"></div><div class="grain"></div>
-    ${topLabel(p, 'How to style it', ss + 0.05)}
-    ${photo(simg, { box: { x: 70, y: 300, w: 450, h: 1240 }, shape: 'round', radius: 240, photoBg: pb, enter: a('rise', 0.9, ss), kb: { start: ss, dur: se - ss + 0.6, s0: 1.04, s1: 1.14 } })}
-    ${st.map((s, i) => `<div class="abs" style="left:575px;right:70px;top:${360 + i * 400}px;animation:${a('slideL', 0.6, ss + 0.3 + i * ((se - ss - 1) / 3))}">
-        <div class="label" style="color:${p.accent};font-size:25px">${esc(s.occasion)}</div>
-        <div class="serif" style="margin-top:14px;font-size:${fit(s.line, 52, 34)}px;line-height:1.12;font-style:italic">${esc(s.line)}</div>
-        ${underline(p.accent, 0, 0, 160, ss + 0.75 + i * ((se - ss - 1) / 3), 0).replace('class="abs doodle" style="left:0px;top:0px;', 'class="doodle" style="position:relative;display:block;margin-top:18px;')}</div>`).join('')}
-  </div>`;
-
-  body += endCard(ctx, p, S[4], pick(I, 0), trans[4]);
-  const html = page(baseCss(p, ctx.fontCss, 1080, 1920), `<div class="cam">${body}</div>${captions(ctx, tl)}${filmLayer([S[1], S[3]])}`, 1080, 1920);
-  return { html, duration: tl.total, coverTime: 1.5, voiceStarts: tl.voiceAt };
 }
 
-// ── T2 Style it 3 ways ──────────────────────────────────────────────────────────────────────
-function threeways(ctx: TemplateCtx): BuiltVideo {
-  const p = PALETTES[ctx.pack.palette];
-  const I = imgs(ctx);
-  const pb = photoBgFor(p);
-  const st = ctx.pack.styling.slice(0, 3);
-  const tl = timeline([2.6, 2.5, 2.5, 2.5, ctx.qrSvg ? 3.8 : 3.2], ctx.voice?.seconds);
-  const S = tl.starts, E = tl.ends;
-  const trans: Trans[] = ['cut', 'wipe', 'slide', 'slide', 'zoom'];
+function hookThreeways(ctx: TemplateCtx, p: Palette, I: RenderImage[], e: number): string {
   const type = ctx.pack.productType;
-  let body = `<div class="scene" style="animation:${sceneAnim(0, E[0])}">
+  return `<div class="scene" style="animation:${sceneAnim(0, e)}">
     <div class="paper"></div><div class="grain"></div>
     ${topLabel(p, 'Style notes', 0)}
     <div class="abs center serif" style="top:260px;font-size:120px;line-height:1;font-weight:500">${words('3 ways to wear', -0.5, 0.06)}</div>
     <div class="abs center script" style="top:400px;font-size:${fit(`the ${type}`, 120, 14)}px;line-height:1.1;color:${p.accent};animation:${a('riseSm', 0.8, -0.3)}">${esc(`the ${type}`)}</div>
     ${underline(p.accent, 330, 545, 420, 0.3)}
-    ${photo(pick(I, 0), { box: { x: 150, y: 650, w: 780, h: 1100 }, shape: 'arch', photoBg: pb, kb: { start: 0, dur: E[0] + 0.6, s0: 1.0, s1: 1.1 } })}
+    ${photo(pick(I, 0), { box: { x: 150, y: 650, w: 780, h: 1100 }, shape: 'arch', photoBg: photoBgFor(p), kb: { start: 0, dur: e + 0.6, s0: 1.0, s1: 1.1 } })}
   </div>`;
-  st.forEach((s, i) => {
-    const t0 = S[i + 1], t1 = E[i + 1];
-    const img = pick(I, i + 1);
-    body += `<div class="scene" style="animation:${sceneAnim(t0, t1, trans[i + 1])}">
-      <div class="paper"></div><div class="grain"></div>
-      <div class="abs serif" style="top:150px;right:50px;font-style:italic;font-size:300px;line-height:1;color:${p.accent}2E;animation:${a('fadeIn', 0.8, t0)}">0${i + 1}</div>
-      <div class="abs label" style="top:230px;left:100px;color:${p.accent};animation:${a('riseSm', 0.6, t0 + 0.05)}">Look 0${i + 1}</div>
-      <div class="abs serif" style="top:280px;left:96px;right:330px;font-size:${fit(s.occasion, 120, 9)}px;line-height:1;font-weight:500">${words(s.occasion, t0 + 0.1, 0.06, { highlight: `${p.accent}44` })}</div>
-      <div class="abs serif" style="top:450px;left:100px;right:120px;font-style:italic;font-size:${fit(s.line, 54, 36)}px;line-height:1.15;color:${p.soft};animation:${a('riseSm', 0.8, t0 + 0.45)}">${esc(s.line)}</div>
-      ${photo(img, { box: { x: 100, y: 660, w: 880, h: 1010 }, shape: 'round', radius: 30, photoBg: pb, enter: a('revealUp', 0.9, t0, EASE), kb: { start: t0, dur: t1 - t0 + 0.6, s0: 1.12, s1: 1.02, y0: 20, y1: 0 } })}
-      <div class="abs" style="top:1720px;left:100px;width:880px;display:flex;gap:16px">${[0, 1, 2].map((k) => `<div style="flex:1;height:6px;border-radius:6px;background:${k <= i ? p.accent : p.bg2}"></div>`).join('')}</div>
-    </div>`;
-  });
-  body += endCard(ctx, p, S[4], pick(I, 0), trans[4]);
-  const html = page(baseCss(p, ctx.fontCss, 1080, 1920), `<div class="cam">${body}</div>${captions(ctx, tl)}${filmLayer([S[2], S[4]])}`, 1080, 1920);
-  return { html, duration: tl.total, coverTime: 1.4, voiceStarts: tl.voiceAt };
 }
 
-// ── T3 Moodboard collage ────────────────────────────────────────────────────────────────────
-function moodboard(ctx: TemplateCtx): BuiltVideo {
-  const p = PALETTES[ctx.pack.palette];
-  const I = imgs(ctx);
+function hookDetails(ctx: TemplateCtx, p: Palette, I: RenderImage[], e: number): string {
+  const hook = pick(ctx.pack.hooks, ctx.variant + 2);
+  const pb = photoBgFor(p);
+  return `<div class="scene" style="animation:${sceneAnim(0, e)}">
+    <div class="paper"></div><div class="grain"></div>
+    ${topLabel(p, 'Up close', 0)}
+    <div class="abs center serif" style="top:260px;padding:0 80px;font-size:${fit(hook, 90, 30)}px;line-height:1.06;font-weight:500">${words(hook, -0.5, 0.05, { highlight: `${p.accent}55` })}</div>
+    ${ctx.clips?.length
+      ? `<div class="frame" style="left:90px;top:640px;width:900px;height:1160px;border-radius:36px;background:${pb}">${clip(ctx.clips[0], 0)}</div>`
+      : photo(pick(I, 0), { box: { x: 90, y: 640, w: 900, h: 1160 }, shape: 'round', radius: 36, photoBg: pb, kb: { start: 0, dur: e + 0.5, s0: 1.0, s1: 1.22, y1: -40 } })}
+  </div>`;
+}
+
+/** Moodboard: one textured board for the first three beats; a polaroid + note drops on each beat. */
+function moodBoard(ctx: TemplateCtx, p: Palette, I: RenderImage[], S: number[], end: number): string {
   const hook = pick(ctx.pack.hooks, ctx.variant + 1);
   const det = ctx.pack.details;
-  // 3 voice beats share one board (cards drop on each beat), then the end card.
-  const tl = timeline([3.0, 2.6, ctx.pack.reviewQuote ? 3.0 : 2.6, ctx.qrSvg ? 3.8 : 3.2], ctx.voice?.seconds);
-  const S = tl.starts, E = tl.ends;
   const cards = [
     { x: 70, y: 560, w: 560, h: 700, r0: '-14deg', r1: '-5deg', t: -0.9 },
     { x: 470, y: 760, w: 540, h: 680, r0: '12deg', r1: '4deg', t: S[1] - 0.2 },
     { x: 150, y: 1130, w: 520, h: 600, r0: '-8deg', r1: '-2deg', t: S[2] - 0.2 },
   ];
   const tape = (c: string) => `<div style="position:absolute;top:-26px;left:50%;width:170px;height:54px;margin-left:-85px;background:${c};opacity:.75;transform:rotate(-3deg);box-shadow:0 2px 6px rgba(0,0,0,.08)"></div>`;
-  let body = `<div class="scene" style="animation:${sceneAnim(0, E[2])}">
+  let body = `<div class="scene" style="animation:${sceneAnim(0, end)}">
     <div class="paper"></div><div class="grain"></div>
     <div class="abs hand" style="top:140px;left:90px;font-size:96px;color:${p.accent};transform:rotate(-6deg);animation:${a('riseSm', 0.7, -0.4)}">ok, obsessed</div>
     <div class="abs serif" style="top:290px;left:90px;right:90px;font-size:${fit(hook, 82, 30)}px;line-height:1.05;font-weight:500">${words(hook, -0.5, 0.05, { highlight: `${p.accent}55` })}</div>`;
@@ -479,69 +458,285 @@ function moodboard(ctx: TemplateCtx): BuiltVideo {
     const cap = det[i]?.headline || ctx.pack.styling[i]?.occasion || '';
     body += `<div class="abs" style="left:${c.x}px;top:${c.y}px;width:${c.w}px;height:${c.h + 110}px;background:#FFFDF9;padding:22px 22px 0 22px;box-shadow:0 18px 40px rgba(40,25,20,.18);--r0:${c.r0};--r1:${c.r1};animation:${a('drop', 1.0, c.t, 'cubic-bezier(.2,.9,.25,1.1)')}">
       ${tape(i === 1 ? p.accent : p.bg2)}
-      <div class="frame" style="position:relative;width:100%;height:${c.h - 22}px;background:${photoBgFor(p)}"><div class="ph" style="background-image:url('${img?.dataUrl || ''}');background-position:center 22%;${img?.studio ? 'mix-blend-mode:multiply;' : ''}animation:${a('kb', 7, c.t, 'cubic-bezier(.45,.05,.35,1)')};--s0:1.08;--s1:1.0;--x0:0px;--x1:0px;--y0:0px;--y1:0px"></div></div>
+      <div class="frame" style="position:relative;width:100%;height:${c.h - 22}px;background:${photoBgFor(p)}"><div class="ph" style="background-image:url('${img?.dataUrl || ''}');background-position:center 22%;${img?.studio ? 'mix-blend-mode:multiply;' : ''}animation:${a('kb', end - c.t + 1, c.t, 'cubic-bezier(.45,.05,.35,1)')};--s0:1.08;--s1:1.0;--x0:0px;--x1:0px;--y0:0px;--y1:0px"></div></div>
       <div class="hand" style="font-size:${fit(cap, 50, 22)}px;text-align:center;padding-top:18px;color:#3a2a28;animation:${a('fadeIn', 0.6, c.t + 0.7)}">${esc(cap)}</div></div>`;
   });
-  const chip2 = ctx.pack.reviewQuote ? `“${ctx.pack.reviewQuote}” <span style="opacity:.7;font-size:22px">— reviewer</span>` : esc(det[1]?.sub || '');
-  body += `<div class="abs" style="left:640px;top:600px;max-width:360px;background:${p.ink};color:${p.bg};border-radius:22px;padding:20px 26px;font-size:28px;line-height:1.3;animation:${a('popIn', 0.5, S[1] + 0.9)}">${esc(det[0]?.sub || '')}</div>
-    <div class="abs" style="right:60px;top:1290px;max-width:380px;background:${p.ink};color:${p.bg};border-radius:22px;padding:20px 26px;font-size:28px;line-height:1.3;transform:rotate(2deg);animation:${a('popIn', 0.5, S[2] + 0.6)}">${chip2}</div>
+  body += `${det[0]?.sub ? `<div class="abs" style="left:640px;top:600px;max-width:360px;background:${p.ink};color:${p.bg};border-radius:22px;padding:20px 26px;font-size:28px;line-height:1.3;animation:${a('popIn', 0.5, S[1] + 0.9)}">${esc(det[0].sub)}</div>` : ''}
+    ${det[1]?.sub ? `<div class="abs" style="right:60px;top:1290px;max-width:380px;background:${p.ink};color:${p.bg};border-radius:22px;padding:20px 26px;font-size:28px;line-height:1.3;transform:rotate(2deg);animation:${a('popIn', 0.5, S[2] + 0.6)}">${esc(det[1].sub)}</div>` : ''}
     ${doodleHeart(p.accent, 700, 1600, 110, S[2] + 1.2)}
   </div>`;
-  body += endCard(ctx, p, S[3], pick(I, 0), 'zoom');
-  const html = page(baseCss(p, ctx.fontCss, 1080, 1920), `<div class="cam">${body}</div>${captions(ctx, tl)}${filmLayer([S[3]])}`, 1080, 1920);
-  return { html, duration: tl.total, coverTime: Math.min(4.2, S[2]), voiceStarts: tl.voiceAt };
+  return body;
 }
 
-// ── T4 Close-up details ─────────────────────────────────────────────────────────────────────
-function details(ctx: TemplateCtx): BuiltVideo {
-  const p = PALETTES[ctx.pack.palette];
-  const I = imgs(ctx);
+/** "Meet the …": the product's big moment, full-bleed when there is a lifestyle shot, else in an arch. */
+function revealScene(ctx: TemplateCtx, p: Palette, img: RenderImage | undefined, s: number, e: number, kind: Trans, label: string): string {
+  const name = ctx.pack.shortName;
   const pb = photoBgFor(p);
-  const hero = pick(I, 0);
-  const second = pick(I, 1);
-  const facts = ctx.pack.details.slice(0, 3);
-  const hasQuote = !!ctx.pack.reviewQuote;
-  const tl = timeline([2.8, 2.6, hasQuote ? 3.0 : 2.6, ctx.qrSvg ? 3.8 : 3.2], ctx.voice?.seconds);
-  const S = tl.starts, E = tl.ends;
-  const trans: Trans[] = ['cut', 'zoom', hasQuote ? 'wipe' : 'cut', 'fade'];
-  const hook = pick(ctx.pack.hooks, ctx.variant + 2);
-  let body = `<div class="scene" style="animation:${sceneAnim(0, E[0])}">
-    <div class="paper"></div><div class="grain"></div>
-    ${topLabel(p, 'Up close', 0)}
-    <div class="abs center serif" style="top:260px;padding:0 80px;font-size:${fit(hook, 90, 30)}px;line-height:1.06;font-weight:500">${words(hook, -0.5, 0.05, { highlight: `${p.accent}55` })}</div>
-    ${ctx.clips?.length
-      ? `<div class="frame" style="left:90px;top:640px;width:900px;height:1160px;border-radius:36px;background:${pb}">${clip(ctx.clips[0], 0)}</div>`
-      : photo(hero, { box: { x: 90, y: 640, w: 900, h: 1160 }, shape: 'round', radius: 36, photoBg: pb, kb: { start: 0, dur: E[0] + 0.5, s0: 1.0, s1: 1.22, y1: -40 } })}
-  </div>`;
-  const pans = [{ y0: 220, y1: 120, pos: 'center 15%' }, { y0: 40, y1: -60, pos: 'center 45%' }, { y0: -120, y1: -220, pos: 'center 75%' }];
-  for (let i = 0; i < 2; i++) {
-    const t0 = S[i + 1], t1 = E[i + 1];
-    if (i === 1 && hasQuote) { body += quoteScene(ctx, p, t0, t1, trans[i + 1], pick(I, 2)); continue; }
-    const f = facts[i] || facts[0];
-    const img = i === 1 && second ? second : hero;
-    const pan = pans[i];
-    body += `<div class="scene" style="animation:${sceneAnim(t0, t1, trans[i + 1])}">
-      <div class="frame" style="inset:0;background:${pb}"><div class="ph" style="background-image:url('${img?.dataUrl || ''}');background-position:${pan.pos};${img?.studio ? 'mix-blend-mode:multiply;' : ''}animation:${a('kb', t1 - t0 + 0.6, t0, 'cubic-bezier(.45,.05,.35,1)')};--s0:2.0;--s1:2.15;--x0:0px;--x1:-30px;--y0:${pan.y0}px;--y1:${pan.y1}px"></div></div>
-      <div class="abs" style="left:80px;right:80px;top:250px;background:${p.bg}EE;border-radius:30px;padding:40px 48px;box-shadow:0 20px 60px rgba(0,0,0,.12);transform:rotate(${i % 2 ? 1 : -1}deg);animation:${a('rise', 0.7, t0 + 0.1)}">
-        <div class="label" style="color:${p.accent}">Detail 0${i + 1}</div>
-        <div class="serif" style="margin-top:12px;font-size:${fit(f.headline, 70, 20)}px;line-height:1.05;font-weight:500">${words(f.headline, t0 + 0.25, 0.05, { highlight: `${p.accent}44` })}</div>
-        <div style="margin-top:14px;font-size:34px;line-height:1.35;color:${p.soft}">${esc(f.sub)}</div></div>
-      <div class="abs hand" style="top:1180px;left:${i % 2 ? 600 : 140}px;font-size:58px;color:#FFF8F0;text-shadow:0 2px 12px rgba(0,0,0,.5);transform:rotate(${i % 2 ? 5 : -6}deg);animation:${a('popIn', 0.4, t0 + 0.9)}">${i === 0 ? 'see that?' : 'so good'}</div>
+  if (img && !img.studio) {
+    return `<div class="scene" style="animation:${sceneAnim(s, e, kind)}">
+      <div class="frame" style="inset:0;background:${pb}"><div class="ph" style="background-image:url('${img.dataUrl}');background-position:center 25%;animation:${a('kb', e - s + 0.6, s, 'cubic-bezier(.45,.05,.35,1)')};--s0:1.16;--s1:1.03;--x0:0px;--x1:0px;--y0:20px;--y1:-10px"></div></div>
+      <div class="abs" style="inset:auto 0 0 0;height:1000px;background:linear-gradient(rgba(0,0,0,0) 0%, ${p.scrim} 62%, ${p.scrim} 100%)"></div>
+      <div class="abs center label onphoto" style="top:1150px;color:${p.onPhoto};opacity:.9;animation:${a('riseSm', 0.6, s + 0.15)}">${esc(label)}</div>
+      <div class="abs center script onphoto" style="top:1200px;font-size:120px;line-height:1;color:${p.onPhoto};animation:${a('riseSm', 0.7, s + 0.25)}">meet the</div>
+      <div class="abs center serif onphoto" style="top:1330px;padding:0 70px;font-size:${fit(name, 100, 16)}px;line-height:1.04;color:${p.onPhoto};font-weight:500">${words(name, s + 0.5, 0.07)}</div>
+      ${underline(p.onPhoto, 330, 1560, 420, s + 1.1)}
     </div>`;
   }
-  body += endCard(ctx, p, S[3], hero, trans[3]);
-  const html = page(baseCss(p, ctx.fontCss, 1080, 1920), `<div class="cam">${body}</div>${captions(ctx, tl)}${filmLayer([S[1], S[3]])}`, 1080, 1920);
-  return { html, duration: tl.total, coverTime: 1.5, voiceStarts: tl.voiceAt };
+  return `<div class="scene" style="animation:${sceneAnim(s, e, kind)}">
+    <div class="paper"></div><div class="grain"></div>
+    ${photo(img, { box: { x: 130, y: 150, w: 820, h: 1120 }, shape: 'arch', photoBg: pb, enter: a('archIn', 0.9, s), kb: { start: s, dur: e - s + 0.6, s0: 1.12, s1: 1.0 } })}
+    <div class="abs center label" style="top:1310px;color:${p.accent};animation:${a('riseSm', 0.6, s + 0.15)}">${esc(label)}</div>
+    <div class="abs center script" style="top:1350px;font-size:110px;line-height:1;color:${p.accent};animation:${a('riseSm', 0.7, s + 0.25)}">meet the</div>
+    <div class="abs center serif" style="top:1470px;padding:0 70px;font-size:${fit(name, 92, 18)}px;line-height:1.04;font-weight:500">${words(name, s + 0.5, 0.07)}</div>
+    <div class="abs" style="top:190px;left:120px;font-size:46px;color:${p.accent};animation:twinkle 1.7s ease-in-out ${r2(s + 0.8)}s infinite">✦</div>
+    <div class="abs" style="top:330px;left:900px;font-size:34px;color:${p.accent};animation:twinkle 1.4s ease-in-out ${r2(s + 1.1)}s infinite">✧</div>
+  </div>`;
+}
+
+/** Detail on a full-bleed lifestyle photo (or the listing's real clip). */
+function detailFull(ctx: TemplateCtx, p: Palette, d: DetailLine, n: number, img: RenderImage | undefined, s: number, e: number, kind: Trans, useClip: boolean): string {
+  const pb = photoBgFor(p);
+  return `<div class="scene" style="animation:${sceneAnim(s, e, kind)}">
+    <div class="frame" style="inset:0;background:${pb}">${useClip ? clip(ctx.clips![0], s) : `<div class="ph" style="background-image:url('${img?.dataUrl || ''}');background-position:center 30%;${img?.studio ? 'mix-blend-mode:multiply;' : ''}animation:${a('kb', e - s + 0.6, s, 'cubic-bezier(.45,.05,.35,1)')};--s0:1.12;--s1:1.02;--x0:0px;--x1:0px;--y0:-20px;--y1:10px"></div>`}</div>
+    <div class="abs" style="inset:0 0 auto 0;height:1050px;background:linear-gradient(${p.scrim} 0%, ${p.scrim} 45%, rgba(0,0,0,0) 100%)"></div>
+    <div class="abs center" style="top:200px;padding:0 90px;display:flex;flex-direction:column;align-items:center">
+      <div class="serif onphoto" style="font-style:italic;font-size:64px;color:${p.onPhoto};opacity:.9;animation:${a('riseSm', 0.6, s + 0.1)}">0${n}</div>
+      <div class="serif onphoto" style="margin-top:10px;font-size:${fit(d.headline, 96, 20)}px;line-height:1.05;color:${p.onPhoto};font-weight:500">${words(d.headline, s + 0.2)}</div>
+      ${underline(p.onPhoto, 0, 0, 460, s + 0.75).replace('class="abs doodle" style="left:0px;top:0px;', 'class="doodle" style="position:relative;display:block;margin-top:14px;')}
+      <div class="onphoto" style="margin-top:22px;font-size:${fit(d.sub, 42, 60, 0.75)}px;line-height:1.35;color:${p.onPhoto};font-weight:400;animation:${a('riseSm', 0.8, s + 0.6)}">${esc(d.sub)}</div>
+    </div>
+  </div>`;
+}
+
+const PAPER_NOTES = ['look closer', 'love this ♡', 'the details ♡', 'so pretty', 'yes please'];
+
+/** Detail on paper: big numeral, headline with marker swipe, photo card below, handwritten note. */
+function detailPaper(ctx: TemplateCtx, p: Palette, d: DetailLine, n: number, img: RenderImage | undefined, s: number, e: number, kind: Trans): string {
+  const left = n % 2 === 0;
+  return `<div class="scene" style="animation:${sceneAnim(s, e, kind)}">
+    <div class="paper"></div><div class="grain"></div>
+    <div class="abs serif" style="top:200px;${left ? 'left:90px' : 'right:90px'};font-style:italic;font-size:150px;line-height:1;color:${p.accent}99;animation:${a('riseSm', 0.7, s)}">0${n}</div>
+    <div class="abs serif" style="top:250px;${left ? 'left:300px;right:80px' : 'left:80px;right:300px'};font-size:${fit(d.headline, 80, 18)}px;line-height:1.05;font-weight:500;${left ? '' : 'text-align:right'}">${words(d.headline, s + 0.15, 0.06, { highlight: `${p.accent}44` })}</div>
+    <div class="abs" style="top:500px;left:110px;right:110px;text-align:center;font-size:${fit(d.sub, 38, 60, 0.8)}px;line-height:1.38;color:${p.soft};font-weight:400;animation:${a('riseSm', 0.8, s + 0.55)}">${esc(d.sub)}</div>
+    ${photo(img, { box: { x: 80, y: 690, w: 920, h: 1130 }, shape: 'round', radius: 34, photoBg: photoBgFor(p), enter: a('rise', 0.9, s), kb: { start: s, dur: e - s + 0.6, s0: 1.1, s1: 1.02, x0: left ? -16 : 16, x1: 0 } })}
+    <div class="abs hand" style="top:640px;${left ? 'right:120px' : 'left:120px'};font-size:54px;color:${p.accent};transform:rotate(${left ? 4 : -5}deg);animation:${a('popIn', 0.4, s + 1.0)}">${pick(PAPER_NOTES, n + ctx.variant)}</div>
+  </div>`;
+}
+
+/** Detail as a slow macro pan over the photo with a floating fact card. */
+function detailMacro(ctx: TemplateCtx, p: Palette, d: DetailLine, n: number, img: RenderImage | undefined, s: number, e: number, kind: Trans): string {
+  const pans = [{ y0: 220, y1: 120, pos: 'center 15%' }, { y0: 40, y1: -60, pos: 'center 45%' }, { y0: -120, y1: -220, pos: 'center 75%' }, { y0: 120, y1: 20, pos: 'center 30%' }];
+  const pan = pick(pans, n - 1);
+  const odd = n % 2 === 0;
+  return `<div class="scene" style="animation:${sceneAnim(s, e, kind)}">
+    <div class="frame" style="inset:0;background:${photoBgFor(p)}"><div class="ph" style="background-image:url('${img?.dataUrl || ''}');background-position:${pan.pos};${img?.studio ? 'mix-blend-mode:multiply;' : ''}animation:${a('kb', e - s + 0.6, s, 'cubic-bezier(.45,.05,.35,1)')};--s0:2.0;--s1:2.15;--x0:0px;--x1:${odd ? 30 : -30}px;--y0:${pan.y0}px;--y1:${pan.y1}px"></div></div>
+    <div class="abs" style="left:80px;right:80px;top:250px;background:${p.bg}EE;border-radius:30px;padding:40px 48px;box-shadow:0 20px 60px rgba(0,0,0,.12);transform:rotate(${odd ? 1 : -1}deg);animation:${a('rise', 0.7, s + 0.1)}">
+      <div class="label" style="color:${p.accent}">Detail 0${n}</div>
+      <div class="serif" style="margin-top:12px;font-size:${fit(d.headline, 70, 20)}px;line-height:1.05;font-weight:500">${words(d.headline, s + 0.25, 0.05, { highlight: `${p.accent}44` })}</div>
+      <div style="margin-top:14px;font-size:${fit(d.sub, 34, 60, 0.8)}px;line-height:1.35;color:${p.soft}">${esc(d.sub)}</div></div>
+    <div class="abs hand" style="top:1180px;left:${odd ? 600 : 140}px;font-size:58px;color:#FFF8F0;text-shadow:0 2px 12px rgba(0,0,0,.5);transform:rotate(${odd ? 5 : -6}deg);animation:${a('popIn', 0.4, s + 0.9)}">${pick(['see that?', 'so good', 'swoon', 'the details ♡'], n - 1)}</div>
+  </div>`;
+}
+
+/** One styling look (occasion, pairing line, photo, 3-step progress). */
+function lookScene(ctx: TemplateCtx, p: Palette, st: StylingLine, i: number, img: RenderImage | undefined, s: number, e: number, kind: Trans): string {
+  return `<div class="scene" style="animation:${sceneAnim(s, e, kind)}">
+    <div class="paper"></div><div class="grain"></div>
+    <div class="abs serif" style="top:150px;right:50px;font-style:italic;font-size:300px;line-height:1;color:${p.accent}2E;animation:${a('fadeIn', 0.8, s)}">0${i + 1}</div>
+    <div class="abs label" style="top:230px;left:100px;color:${p.accent};animation:${a('riseSm', 0.6, s + 0.05)}">Look 0${i + 1}</div>
+    <div class="abs serif" style="top:280px;left:96px;right:330px;font-size:${fit(st.occasion, 120, 9)}px;line-height:1;font-weight:500">${words(st.occasion, s + 0.1, 0.06, { highlight: `${p.accent}44` })}</div>
+    <div class="abs serif" style="top:450px;left:100px;right:120px;font-style:italic;font-size:${fit(st.line, 54, 36)}px;line-height:1.15;color:${p.soft};animation:${a('riseSm', 0.8, s + 0.45)}">${esc(st.line)}</div>
+    ${photo(img, { box: { x: 100, y: 660, w: 880, h: 1010 }, shape: 'round', radius: 30, photoBg: photoBgFor(p), enter: a('revealUp', 0.9, s, EASE), kb: { start: s, dur: e - s + 0.6, s0: 1.12, s1: 1.02, y0: 20, y1: 0 } })}
+    <div class="abs" style="top:1720px;left:100px;width:880px;display:flex;gap:16px">${[0, 1, 2].map((k) => `<div style="flex:1;height:6px;border-radius:6px;background:${k <= i ? p.accent : p.bg2}"></div>`).join('')}</div>
+  </div>`;
+}
+
+/** Editorial "How to style it": tall photo + the three occasions arriving one by one. */
+function styleSummary(ctx: TemplateCtx, p: Palette, img: RenderImage | undefined, s: number, e: number, kind: Trans): string {
+  const st = ctx.pack.styling;
+  const step = Math.max(0.6, (e - s - 1) / 3);
+  return `<div class="scene" style="animation:${sceneAnim(s, e, kind)}">
+    <div class="paper"></div><div class="grain"></div>
+    ${topLabel(p, 'How to style it', s + 0.05)}
+    ${photo(img, { box: { x: 70, y: 300, w: 450, h: 1240 }, shape: 'round', radius: 240, photoBg: photoBgFor(p), enter: a('rise', 0.9, s), kb: { start: s, dur: e - s + 0.6, s0: 1.04, s1: 1.14 } })}
+    ${st.map((x, i) => `<div class="abs" style="left:575px;right:70px;top:${360 + i * 400}px;animation:${a('slideL', 0.6, s + 0.1 + i * step)}">
+        <div class="label" style="color:${p.accent};font-size:25px">${esc(x.occasion)}</div>
+        <div class="serif" style="margin-top:14px;font-size:${fit(x.line, 52, 34)}px;line-height:1.12;font-style:italic">${esc(x.line)}</div>
+        ${underline(p.accent, 0, 0, 160, s + 0.75 + i * step, 0).replace('class="abs doodle" style="left:0px;top:0px;', 'class="doodle" style="position:relative;display:block;margin-top:18px;')}</div>`).join('')}
+  </div>`;
+}
+
+/** Moodboard flavour of the styling beat: three taped polaroids, one per occasion. */
+function styleBoard(ctx: TemplateCtx, p: Palette, pics: (RenderImage | undefined)[], s: number, e: number, kind: Trans): string {
+  const st = ctx.pack.styling.slice(0, 3);
+  const step = Math.max(0.55, (e - s - 0.9) / 3);
+  const spots = [{ x: 70, y: 380, r0: '-12deg', r1: '-4deg' }, { x: 560, y: 520, r0: '10deg', r1: '3deg' }, { x: 250, y: 1080, r0: '-6deg', r1: '-1deg' }];
+  return `<div class="scene" style="animation:${sceneAnim(s, e, kind)}">
+    <div class="paper"></div><div class="grain"></div>
+    <div class="abs hand" style="top:150px;left:90px;font-size:92px;color:${p.accent};transform:rotate(-4deg);animation:${a('riseSm', 0.6, s + 0.05)}">where to wear it</div>
+    ${underline(p.accent, 100, 270, 520, s + 0.5)}
+    ${st.map((x, i) => {
+      const c = spots[i];
+      const img = pics[i];
+      return `<div class="abs" style="left:${c.x}px;top:${c.y}px;width:450px;height:640px;background:#FFFDF9;padding:20px 20px 0;box-shadow:0 18px 40px rgba(40,25,20,.18);--r0:${c.r0};--r1:${c.r1};animation:${a('drop', 0.9, s + i * step, 'cubic-bezier(.2,.9,.25,1.1)')}">
+        <div style="position:absolute;top:-24px;left:50%;width:150px;height:50px;margin-left:-75px;background:${i === 1 ? p.accent : p.bg2};opacity:.75;transform:rotate(3deg)"></div>
+        <div class="frame" style="position:relative;width:100%;height:470px;background:${photoBgFor(p)}"><div class="ph" style="background-image:url('${img?.dataUrl || ''}');background-position:center 22%;${img?.studio ? 'mix-blend-mode:multiply;' : ''}animation:${a('kb', e - s + 0.6, s, 'cubic-bezier(.45,.05,.35,1)')};--s0:1.1;--s1:1.0;--x0:0px;--x1:0px;--y0:0px;--y1:0px"></div></div>
+        <div class="hand" style="font-size:54px;text-align:center;padding-top:10px;color:#3a2a28;line-height:1">${esc(x.occasion.toLowerCase())}</div>
+        <div style="font-size:24px;text-align:center;padding:6px 14px 0;color:#6a5a55;line-height:1.25">${esc(x.line)}</div></div>`;
+    }).join('')}
+    ${doodleHeart(p.accent, 800, 1250, 130, s + 0.25 + 3 * step)}
+  </div>`;
+}
+
+/** "Every angle": one big frame flipping through the gallery, thumbnails underneath light up in turn. */
+function galleryScene(ctx: TemplateCtx, p: Palette, I: RenderImage[], s: number, e: number, kind: Trans): string {
+  const pool = I.length > 1 ? I.slice(1, 5) : I;
+  const crops = ['center 22%', 'center 55%', 'center 80%', 'center 35%'];
+  const pics = pool.length >= 3 ? pool : [0, 1, 2].map((k) => pool[k % Math.max(1, pool.length)]);
+  const n = pics.length;
+  const step = (e - s - 0.2) / n;
+  const pb = photoBgFor(p);
+  const tw = Math.min(200, Math.floor((900 - (n - 1) * 24) / n));
+  const thumbs = pics.map((img, k) => `<div style="position:relative;width:${tw}px;height:${Math.round(tw * 1.3)}px;border-radius:18px;overflow:hidden;background:${pb};box-shadow:0 8px 20px rgba(40,25,20,.12);animation:${a('riseSm', 0.5, s + 0.15 + k * 0.08)}">
+      <div class="ph" style="background-image:url('${img?.dataUrl || ''}');background-position:${pool.length >= 3 ? 'center 22%' : crops[k]};${img?.studio ? 'mix-blend-mode:multiply;' : ''}"></div>
+      <div style="position:absolute;inset:0;border:5px solid ${p.accent};border-radius:18px;opacity:0;animation:${a('fadeIn', 0.2, s + k * step, 'linear')}${k < n - 1 ? `, hide 0.01s linear ${r2(s + (k + 1) * step)}s forwards` : ''}"></div></div>`).join('');
+  const big = pics.map((img, k) => `<div class="frame" style="left:90px;top:300px;width:900px;height:1150px;border-radius:36px;background:${pb};opacity:${k === 0 ? 1 : 0};${k > 0 ? `animation:${a('inFade', 0.35, s + k * step)}` : ''}">
+      <div class="ph" style="background-image:url('${img?.dataUrl || ''}');background-position:${pool.length >= 3 ? 'center 22%' : crops[k]};${img?.studio ? 'mix-blend-mode:multiply;' : ''}animation:${a('kb', step + 0.8, s + k * step, 'cubic-bezier(.45,.05,.35,1)')};--s0:1.12;--s1:1.02;--x0:${k % 2 ? 14 : -14}px;--x1:0px;--y0:0px;--y1:0px"></div></div>`).join('');
+  return `<div class="scene" style="animation:${sceneAnim(s, e, kind)}">
+    <div class="paper"></div><div class="grain"></div>
+    ${topLabel(p, 'Every angle', s + 0.05, 180)}
+    ${big}
+    <div class="abs" style="top:1490px;left:90px;width:900px;display:flex;justify-content:space-between">${thumbs}</div>
+    <div class="abs hand" style="top:225px;right:110px;font-size:52px;color:${p.accent};transform:rotate(5deg);animation:${a('popIn', 0.4, s + 0.8)}">swipe-worthy</div>
+  </div>`;
+}
+
+/** "Why you'll love it": three reasons checked off by hand, photo below, a nudge to save. */
+function checklistScene(ctx: TemplateCtx, p: Palette, img: RenderImage | undefined, s: number, e: number, kind: Trans): string {
+  const items = ctx.pack.details.slice(0, 3);
+  const step = Math.max(0.55, (e - s - 1.2) / Math.max(1, items.length));
+  const box = (t: number) => `<svg style="width:74px;height:74px;flex:none;overflow:visible" viewBox="0 0 100 100">
+      <rect x="8" y="10" width="82" height="80" rx="14" fill="none" stroke="${p.ink}" stroke-width="5" opacity=".75"/>
+      <path class="doodle" d="M22 52 L 43 72 L 86 20" pathLength="1" fill="none" stroke="${p.accent}" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" style="stroke-dasharray:1;stroke-dashoffset:1;animation:${a('draw', 0.45, t, 'ease-out', 'forwards')}"/></svg>`;
+  return `<div class="scene" style="animation:${sceneAnim(s, e, kind)}">
+    <div class="paper"></div><div class="grain"></div>
+    ${topLabel(p, "Why you'll love it", s + 0.05, 180)}
+    ${items.map((d, i) => `<div class="abs" style="left:110px;right:100px;top:${290 + i * 215}px;display:flex;gap:34px;align-items:flex-start;animation:${a('slideL', 0.5, s + 0.05 + i * step)}">
+        ${box(s + 0.4 + i * step)}
+        <div><div class="serif" style="font-size:${fit(d.headline, 60, 22)}px;line-height:1.05;font-weight:500">${esc(d.headline)}</div>
+        <div style="margin-top:8px;font-size:${fit(d.sub, 30, 56, 0.8)}px;line-height:1.3;color:${p.soft}">${esc(d.sub)}</div></div></div>`).join('')}
+    ${photo(img, { box: { x: 250, y: 965, w: 580, h: 720 }, shape: 'arch', photoBg: photoBgFor(p), enter: a('archIn', 0.8, s), kb: { start: s, dur: e - s + 0.6, s0: 1.1, s1: 1.0 } })}
+    <div class="abs hand" style="top:1180px;left:60px;font-size:60px;color:${p.accent};transform:rotate(-8deg);animation:${a('popIn', 0.4, e - 1.3)}">save this ♡</div>
+    ${doodleArrow(p.accent, 90, 1260, 130, e - 1.1)}
+  </div>`;
+}
+
+/** "Which one's you?": the three looks side by side, asking her to pick (comments help reach). */
+function triptychScene(ctx: TemplateCtx, p: Palette, pics: (RenderImage | undefined)[], s: number, e: number, kind: Trans): string {
+  const st = ctx.pack.styling.slice(0, 3);
+  return `<div class="scene" style="animation:${sceneAnim(s, e, kind)}">
+    <div class="paper"></div><div class="grain"></div>
+    <div class="abs center serif" style="top:230px;font-size:104px;line-height:1;font-weight:500">${words("Which one's you?", s + 0.1, 0.07, { highlight: `${p.accent}55` })}</div>
+    ${st.map((x, i) => `<div class="abs" style="left:${60 + i * 330}px;top:470px;width:300px;animation:${a('rise', 0.7, s + 0.35 + i * 0.25)}">
+        <div class="frame" style="position:relative;width:300px;height:760px;border-radius:150px 150px 22px 22px;background:${photoBgFor(p)}"><div class="ph" style="background-image:url('${pics[i]?.dataUrl || ''}');background-position:center 22%;${pics[i]?.studio ? 'mix-blend-mode:multiply;' : ''}animation:${a('kb', e - s + 0.6, s, 'cubic-bezier(.45,.05,.35,1)')};--s0:1.12;--s1:1.0;--x0:0px;--x1:0px;--y0:0px;--y1:0px"></div></div>
+        <div style="margin:-46px auto 0;position:relative;width:92px;height:92px;border-radius:50%;background:${p.ink};color:${p.bg};display:flex;align-items:center;justify-content:center;font:500 46px 'Cormorant Garamond',serif">${i + 1}</div>
+        <div class="label" style="margin-top:16px;text-align:center;font-size:24px;letter-spacing:.2em;color:${p.accent}">${esc(x.occasion)}</div></div>`).join('')}
+    <div class="abs center hand" style="top:1480px;font-size:66px;color:${p.accent};animation:${a('popIn', 0.5, s + 1.3)}">tell me in the comments ♡</div>
+  </div>`;
+}
+
+// ── story builder ───────────────────────────────────────────────────────────────────────────
+const TRANS_BY_TEMPLATE: Record<VideoTemplateKey, Trans[]> = {
+  editorial: ['cut', 'zoom', 'slide', 'cut', 'wipe', 'fade', 'slide', 'fade', 'zoom'],
+  threeways: ['cut', 'zoom', 'fade', 'wipe', 'slide', 'slide', 'wipe', 'fade', 'zoom'],
+  moodboard: ['cut', 'cut', 'cut', 'wipe', 'slide', 'fade', 'fade', 'zoom'],
+  details: ['cut', 'zoom', 'cut', 'slide', 'wipe', 'fade', 'slide', 'fade', 'zoom'],
+};
+
+function buildStory(key: VideoTemplateKey, ctx: TemplateCtx): BuiltVideo {
+  const p = PALETTES[ctx.pack.palette];
+  const I = imgs(ctx);
+  const plan = storyPlan(key, ctx.pack, ctx.variant);
+  const revealImg = plan.some((b) => b.kind === 'reveal') ? lifestyle(I) : undefined;
+  const next = imageCursor(I, revealImg);
+  const mins = plan.map((b) => (b.kind === 'end' && ctx.qrSvg ? Math.max(b.min, 5.6) : b.min));
+  const secs = ctx.voice && ctx.voice.seconds.length === plan.length ? ctx.voice.seconds : undefined;
+  const tl = timeline(mins, secs);
+  const S = tl.starts, E = tl.ends;
+  const trans = TRANS_BY_TEMPLATE[key];
+  const tr = (i: number): Trans => (i === plan.length - 1 ? 'zoom' : pick(trans, i));
+  let body = '';
+  let detailNo = 0;
+  let clipUsed = false;
+  const lookPics: (RenderImage | undefined)[] = [];
+  for (let i = 0; i < plan.length; i++) {
+    const b = plan[i];
+    const s = S[i], e = E[i], k = tr(i);
+    switch (b.kind) {
+      case 'hook':
+        if (key === 'moodboard') {
+          // The board stays up through the following two detail beats (cards drop on each).
+          const span = plan[1]?.kind === 'detail' && plan[2]?.kind === 'detail' ? 2 : plan[1]?.kind === 'detail' ? 1 : 0;
+          const t1 = span >= 1 ? S[1] : 1.2;
+          const t2 = span >= 2 ? S[2] : t1 + 1.2;
+          body += moodBoard(ctx, p, I, [0, t1, t2], E[span]);
+          detailNo += span;
+          i += span;
+        } else if (key === 'threeways') body += hookThreeways(ctx, p, I, e);
+        else if (key === 'details') body += hookDetails(ctx, p, I, e);
+        else body += hookEditorial(ctx, p, I, e);
+        break;
+      case 'reveal':
+        body += revealScene(ctx, p, revealImg, s, e, k, key === 'threeways' ? 'the find' : key === 'moodboard' ? 'on the board today' : `${BRAND.short} find`);
+        break;
+      case 'detail': {
+        const d = ctx.pack.details[b.i];
+        detailNo++;
+        if (key === 'details') body += detailMacro(ctx, p, d, detailNo, next(), s, e, k);
+        else if (key === 'editorial') {
+          const useClip = !clipUsed && !!ctx.clips?.length;
+          const img = next();
+          if (useClip || (detailNo % 2 === 1 && img && !img.studio)) { body += detailFull(ctx, p, d, detailNo, img, s, e, k, useClip); clipUsed ||= useClip; }
+          else body += detailPaper(ctx, p, d, detailNo, img, s, e, k);
+        } else body += detailPaper(ctx, p, d, detailNo, next(), s, e, k);
+        break;
+      }
+      case 'quote':
+        body += quoteScene(ctx, p, s, e, k, next());
+        break;
+      case 'look': {
+        const img = next();
+        lookPics[b.i] = img;
+        body += lookScene(ctx, p, ctx.pack.styling[b.i] || ctx.pack.styling[0], b.i, img, s, e, k);
+        break;
+      }
+      case 'style':
+        body += key === 'moodboard' ? styleBoard(ctx, p, [next(), next(), next()], s, e, k) : styleSummary(ctx, p, next(), s, e, k);
+        break;
+      case 'gallery':
+        body += galleryScene(ctx, p, I, s, e, k);
+        break;
+      case 'checklist':
+        body += checklistScene(ctx, p, lifestyle(I, 0), s, e, k);
+        break;
+      case 'triptych':
+        body += triptychScene(ctx, p, [0, 1, 2].map((j) => lookPics[j] || pick(I, j + 1)), s, e, k);
+        break;
+      case 'end':
+        body += endCard(ctx, p, s, pick(I, 0), k);
+        break;
+    }
+  }
+  const leaks = [S[1], S[Math.floor(plan.length / 2)], S[plan.length - 1]].filter((x) => x !== undefined && x > 0);
+  const html = page(baseCss(p, ctx.fontCss, 1080, 1920), `<div class="cam">${body}</div>${captions({ ...ctx, voice: secs ? ctx.voice : undefined }, tl)}${filmLayer(leaks)}`, 1080, 1920);
+  const coverTime = key === 'moodboard' ? Math.min(4.2, Math.max(1.5, S[2] ?? 1.5)) : 1.5;
+  return { html, duration: tl.total, coverTime, voiceStarts: tl.voiceAt };
 }
 
 export function buildVideoTemplate(key: VideoTemplateKey, ctx: TemplateCtx): BuiltVideo {
-  switch (key) {
-    case 'threeways': return threeways(ctx);
-    case 'moodboard': return moodboard(ctx);
-    case 'details': return details(ctx);
-    default: return editorial(ctx);
-  }
+  return buildStory(VIDEO_TEMPLATES[key] ? key : 'editorial', ctx);
 }
+
 
 // ── Static image pins (1000×1500, 2:3) ──────────────────────────────────────────────────────
 const STATIC_CSS_OFF = `.w,.scene{opacity:1!important} *{animation:none!important}`;

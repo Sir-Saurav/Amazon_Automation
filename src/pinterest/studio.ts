@@ -186,7 +186,7 @@ async function renderAsset(pack: StoredPack, kind: 'video' | 'image', template: 
     const built = buildVideoTemplate(template as VideoTemplateKey, ctx);
     placements = clipsVo.map((c, i) => (c.file ? { file: c.file, at: built.voiceStarts[i] } : null)).filter((x): x is VoicePlacement => !!x);
     const out = path.join(dir, `video_${template}_${id}.mp4`);
-    const r = await renderVideo(built.html, { duration: built.duration, coverTime: built.coverTime, outPath: out, musicSeed: seedOf(pack.id) + variant, voice: placements, assets, onProgress });
+    const r = await renderVideo(built.html, { duration: built.duration, coverTime: built.coverTime, outPath: out, musicSeed: seedOf(pack.id) + variant, musicBed: settings.musicBed, voice: placements, assets, onProgress });
     console.log(`[Pinterest] Rendered ${template} video for ${pack.shortName}: ${built.duration.toFixed(1)}s, ${r.frames} frames in ${(r.renderMs / 1000).toFixed(1)}s, voice lines ${r.voiceLines}/${lines.length}${r.music ? `, music ${r.music}` : ''}${ctx.clips ? ', real clip' : ''}${ctx.qrSvg ? ', QR' : ''}`);
     return { id, kind, template, file: publicRel(out), cover: publicRel(r.coverPath), coverTime: built.coverTime, seconds: built.duration, copyIndex, boardKey, createdAt: new Date().toISOString() };
   }
@@ -500,7 +500,7 @@ export function registerPinterestRoutes(app: Express, port: number) {
   }));
 
   app.post('/api/pinterest/settings', wrap(async (req, res) => {
-    const allowed: (keyof S.PinSettings)[] = ['samePackGapMinutes', 'activeStart', 'activeEnd', 'voiceEnabled', 'voice', 'captions', 'qrCode', 'useClips', 'linkInDescription', 'publisher', 'handoffHours', 'autopublish', 'timezone', 'slots', 'weekendSlots', 'minGapMinutes', 'dailyCap', 'accountStart', 'saveToExtraBoards', 'autopilot', 'defaultVideoTemplates', 'defaultImageTemplates'];
+    const allowed: (keyof S.PinSettings)[] = ['samePackGapMinutes', 'activeStart', 'activeEnd', 'voiceEnabled', 'voice', 'captions', 'qrCode', 'useClips', 'linkInDescription', 'musicBed', 'publisher', 'handoffHours', 'autopublish', 'timezone', 'slots', 'weekendSlots', 'minGapMinutes', 'dailyCap', 'accountStart', 'saveToExtraBoards', 'autopilot', 'defaultVideoTemplates', 'defaultImageTemplates'];
     const patch: any = {};
     for (const k of allowed) if (k in (req.body || {})) patch[k] = req.body[k];
     res.json(S.saveSettings(patch));

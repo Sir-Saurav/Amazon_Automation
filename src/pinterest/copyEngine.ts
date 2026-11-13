@@ -44,7 +44,10 @@ export interface VoiceLines {
   threeWaysIntro: string; // "3 ways to wear" intro
   looks: string[];        // one per styling look
   quoteIntro: string;     // lead-in before the buyer quote
-  cta: string;            // always ends on the link / QR invitation
+  cta: string;            // always ends on save + the link / QR invitation
+  reveal?: string;        // "Meet the …" line (longer story videos)
+  feel?: string;          // how it feels to wear / see it from every angle
+  recap?: string;         // the top reasons, summed up before the end card
 }
 
 export interface PinPack {
@@ -78,9 +81,9 @@ export const AI_TELLS = ['elevate', 'elevates', 'elevated look', 'must-have', 'm
   'whether you', 'look and feel your best', 'turn heads', 'head-turning', 'stunning'];
 
 export const CTA_LINES = [
-  'Tap the link or scan the code to shop it.',
-  'Want it? Tap the link, or scan the code.',
-  "It's linked right here. Or just scan the code.",
+  'Save this for later, and tap the link or scan the code to shop it.',
+  "Pin it so you don't lose it. It's linked right here, or just scan the code.",
+  'Save it for your next outfit. Tap the link, or scan the code to shop.',
 ];
 
 // ── Lexicons for grounding ────────────────────────────────────────────────────────────────────
@@ -313,8 +316,9 @@ RULES
 - SOUND HUMAN, not like an AI ad: short, specific, a little casual (like a stylish friend texting). Use concrete details
   (the fabric, the pockets, the length). Never use: ${AI_TELLS.slice(0, 22).join(', ')}.
 - You are a stylist curating finds. Never claim you own, wore or tested it ("I wore", "mine", "I tried").
-- VOICE lines are SPOKEN by a warm female voice: natural spoken English with contractions (I'd, it's, you'll), 5-11 words
-  each (the whole video must stay under 18 seconds), no hashtags, no emojis, no "POV". Same facts as the overlays, no new claims.
+- VOICE lines are SPOKEN by a warm female voice telling a friend about a find: natural spoken English with contractions
+  (I'd, it's, you'll), 6-14 words each (the whole video runs 35-45 seconds), no hashtags, no emojis, no "POV". Same facts
+  as the overlays, no new claims. Help her picture herself in it: the moment she wears it, how it feels, how easy it is.
 
 Return ONLY this JSON:
 {"short_name":"<= 5 words, garment-focused, no brand codes",
@@ -330,7 +334,10 @@ Return ONLY this JSON:
    "details":["4 spoken lines, one per detail"],
    "style_summary":"one spoken line naming the 3 occasions",
    "three_ways_intro":"e.g. 'Here are three ways I'd style this dress.'",
-   "looks":["3 spoken lines, one per styling look"]}}
+   "looks":["3 spoken lines, one per styling look"],
+   "reveal":"spoken line introducing it by name, e.g. 'Meet the ribbed midi dress you'll want to live in.'",
+   "feel":"one spoken line about wearing it, from the facts, e.g. 'It's soft and stretchy, so it moves with you all day.'",
+   "recap":"one spoken line summing up the top 3 reasons from the facts, e.g. 'Soft knit, real pockets, and a length that works anywhere.'"}}
 Give exactly 4 details, 3 styling lines and 4 pins (each pin a different angle: occasion, season, styling, the find itself).`;
 }
 
@@ -599,6 +606,9 @@ export async function buildPinPack(input: BuildPackInput): Promise<PinPack> {
     looks: styling.map((st, i) => sentence(spokenTrim(vGate(v.looks?.[i], 'voice look', { allowStyling: true }) || `For ${st.occasion.toLowerCase()}, ${st.line.charAt(0).toLowerCase()}${st.line.slice(1)}`))),
     quoteIntro: 'And one reviewer said,',
     cta: CTA_LINES[[...input.id].reduce((a, c) => a + c.charCodeAt(0), 0) % CTA_LINES.length],
+    reveal: sentence(spokenTrim(vGate(v.reveal, 'voice reveal') || `Meet the ${shortName.toLowerCase()}`, 14)),
+    feel: (() => { const x = vGate(v.feel, 'voice feel'); return x ? sentence(spokenTrim(x, 14)) : undefined; })(),
+    recap: (() => { const x = vGate(v.recap, 'voice recap'); return x ? sentence(spokenTrim(x, 14)) : undefined; })(),
   };
   const reviewQuote = pickReviewQuote(product);
 
@@ -638,5 +648,6 @@ export function deriveVoice(pack: PinPack): VoiceLines {
     looks: pack.styling.map((st) => spokenTrim(`For ${st.occasion.toLowerCase()}, ${st.line.charAt(0).toLowerCase()}${st.line.slice(1)}`)),
     quoteIntro: 'And one reviewer said,',
     cta: CTA_LINES[[...pack.id].reduce((a, c) => a + c.charCodeAt(0), 0) % CTA_LINES.length],
+    reveal: `Meet the ${pack.shortName.toLowerCase()}.`,
   };
 }

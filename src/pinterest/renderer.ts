@@ -11,6 +11,7 @@ import ffmpegStatic from 'ffmpeg-static';
 import type { Browser } from 'playwright';
 import type { RenderImage } from './templates';
 import { MUSIC_DIR } from './store';
+import { musicBed } from './musicBed';
 
 const FFMPEG = (ffmpegStatic as unknown as string) || 'ffmpeg';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
@@ -131,10 +132,11 @@ export async function loadImages(urls: string[], max = 7): Promise<RenderImage[]
   }
 }
 
-function pickMusic(seed: number): string | null {
+function pickMusic(seed: number, bed = false): string | null {
   try {
-    const files = fs.readdirSync(MUSIC_DIR).filter((f) => /\.(mp3|m4a|wav|aac|ogg)$/i.test(f)).sort();
-    if (!files.length) return null;
+    let files: string[] = [];
+    try { files = fs.readdirSync(MUSIC_DIR).filter((f) => /\.(mp3|m4a|wav|aac|ogg)$/i.test(f)).sort(); } catch { /* no folder */ }
+    if (!files.length) return bed ? musicBed(seed) : null;
     return path.join(MUSIC_DIR, files[Math.abs(seed) % files.length]);
   } catch {
     return null;
@@ -250,13 +252,13 @@ function audioArgs(duration: number, voice: VoicePlacement[], music: string | nu
   return { inputs, filter: f.join(';') };
 }
 
-export function renderVideo(html: string, opts: { duration: number; coverTime: number; outPath: string; fps?: number; musicSeed?: number; voice?: VoicePlacement[]; assets?: Record<string, string>; onProgress?: (pct: number) => void }): Promise<VideoRenderResult> {
+export function renderVideo(html: string, opts: { duration: number; coverTime: number; outPath: string; fps?: number; musicSeed?: number; musicBed?: boolean; voice?: VoicePlacement[]; assets?: Record<string, string>; onProgress?: (pct: number) => void }): Promise<VideoRenderResult> {
   return serial(async () => {
     const fps = opts.fps || 30;
     const total = Math.round(opts.duration * fps);
     const coverFrame = Math.min(total - 1, Math.round(opts.coverTime * fps));
     const coverPath = opts.outPath.replace(/\.mp4$/i, '_cover.jpg');
-    const music = pickMusic(opts.musicSeed ?? 0);
+    const music = pickMusic(opts.musicSeed ?? 0, !!opts.musicBed);
     const t0 = Date.now();
     const page = await preparePage(html, 1080, 1920, opts.assets);
 
@@ -267,7 +269,7 @@ export function renderVideo(html: string, opts: { duration: number; coverTime: n
     args.push('-filter_complex', audio.filter,
       '-map', '0:v', '-map', '[a]', '-t', opts.duration.toFixed(3),
       '-c:v', 'libx264', '-preset', 'medium', '-crf', '17', '-profile:v', 'high', '-level', '4.1', '-pix_fmt', 'yuv420p',
-      '-r', String(fps), '-g', String(fps * 2), '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-movflags', '+faststart', opts.outPath);
+      '-r', String(fps), '-g', String(fps * 2), '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-movflags', '+faststart', opts.outPath);
 
     const ff = spawn(FFMPEG, args, { windowsHide: true });
     let ffErr = '';

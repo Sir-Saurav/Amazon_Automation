@@ -83,6 +83,8 @@ export interface PinSettings {
   qrCode: boolean;
   useClips: boolean;
   linkInDescription: boolean;
+  /** Soft generated background music when the music folder is empty. */
+  musicBed: boolean;
 }
 
 export const DEFAULT_SETTINGS: PinSettings = {
@@ -108,6 +110,7 @@ export const DEFAULT_SETTINGS: PinSettings = {
   qrCode: true,
   useClips: false,
   linkInDescription: true,
+  musicBed: true,
 };
 
 export function loadSettings(): PinSettings {
@@ -178,8 +181,29 @@ export function localDayKey(date: Date, tz: string): string {
  * between pins, the gap between designs of the same product and the per-board limit. Pins go out
  * continuously, so a product's designs are usually all live within a few hours, not a week.
  */
-export function findSlot(q: QueueItem[], opts: { packId: string; boardKey: string; notBefore?: Date; settings?: PinSettings }): Date {
+/** Pinterest's busiest browsing hours (audience time zone): lunch and the evening wind-down. */
+export const PRIME_WINDOWS: Array<[number, number]> = [[12 * 60, 14 * 60], [19 * 60 + 30, 22 * 60 + 45]];
+/** A video may wait at most this long for a prime-time slot (images keep filling the gaps). */
+const PRIME_MAX_WAIT = 4 * 3600_000;
+
+/**
+ * Earliest valid time for a pin. Videos (the pins that need the most eyes in their first hours)
+ * take a prime-time slot when one is free within the next 4 hours; otherwise the earliest slot.
+ */
+export function findSlot(q: QueueItem[], opts: { packId: string; boardKey: string; notBefore?: Date; settings?: PinSettings; kind?: string }): Date {
   const s = opts.settings || loadSettings();
+  const first = scanSlot(q, opts, s, opts.notBefore?.getTime() || 0);
+  if (opts.kind !== 'video') return first;
+  const inPrime = (d: Date) => { const p = tzParts(d, s.timezone); const m = p.h * 60 + p.min; return PRIME_WINDOWS.some(([a, b]) => m >= a && m <= b); };
+  let c = first;
+  for (let i = 0; i < 80 && c.getTime() <= first.getTime() + PRIME_MAX_WAIT; i++) {
+    if (inPrime(c)) return c;
+    c = scanSlot(q, opts, s, c.getTime() + 5 * 60_000);
+  }
+  return first;
+}
+
+function scanSlot(q: QueueItem[], opts: { packId: string; boardKey: string }, s: PinSettings, notBeforeMs: number): Date {
   const STEP = 5 * 60_000;
   const gap = s.minGapMinutes * 60_000;
   const packGap = s.samePackGapMinutes * 60_000;
@@ -188,7 +212,7 @@ export function findSlot(q: QueueItem[], opts: { packId: string; boardKey: strin
   const startMin = sh * 60 + sm, endMin = eh * 60 + em;
   const active = q.filter((i) => !INACTIVE.includes(i.status) && i.kind !== 'save');
   const times = active.map((i) => ({ t: new Date(i.scheduledAt).getTime(), i }));
-  let t = Math.ceil(Math.max(Date.now() + 3 * 60_000, opts.notBefore?.getTime() || 0) / STEP) * STEP;
+  let t = Math.ceil(Math.max(Date.now() + 3 * 60_000, notBeforeMs) / STEP) * STEP;
   const nextDayStart = (ms: number) => {
     const p = tzParts(new Date(ms + 24 * 3600_000), s.timezone);
     return zonedToUtc(p.y, p.m, p.d, sh, sm, s.timezone).getTime();
@@ -214,10 +238,11 @@ export function findSlot(q: QueueItem[], opts: { packId: string; boardKey: strin
 export function compactSchedule(): number {
   const q = loadQueue();
   const keep = q.filter((i) => i.status !== 'scheduled' || i.kind === 'save');
-  const todo = q.filter((i) => i.status === 'scheduled' && i.kind !== 'save').sort((x, y) => x.scheduledAt.localeCompare(y.scheduledAt));
+  const todo = q.filter((i) => i.status === 'scheduled' && i.kind !== 'save')
+    .sort((x, y) => (x.kind === 'video' ? 0 : 1) - (y.kind === 'video' ? 0 : 1) || x.scheduledAt.localeCompare(y.scheduledAt));
   const placed: QueueItem[] = [...keep];
   for (const i of todo) {
-    const when = findSlot(placed, { packId: i.packId, boardKey: i.boardKey });
+    const when = findSlot(placed, { packId: i.packId, boardKey: i.boardKey, kind: i.kind });
     placed.push({ ...i, scheduledAt: when.toISOString() });
   }
   saveQueue(placed);
@@ -243,7 +268,7 @@ export interface EnqueueInput {
 export function enqueue(input: EnqueueInput): QueueItem {
   const q = loadQueue();
   const s = loadSettings();
-  const when = input.at ? new Date(input.at) : findSlot(q, { packId: input.packId, boardKey: input.boardKey, settings: s });
+  const when = input.at ? new Date(input.at) : findSlot(q, { packId: input.packId, boardKey: input.boardKey, settings: s, kind: input.kind });
   const item: QueueItem = {
     id: crypto.randomBytes(6).toString('hex'),
     packId: input.packId, kind: input.kind, template: input.template, file: input.file, cover: input.cover, coverTime: input.coverTime,
@@ -406,7 +431,7 @@ function capProblem(item: QueueItem, atMs: number): string | null {
 /** Move an item to the next free slot (after `notBefore`), clearing any remote post. */
 function reschedule(item: QueueItem, notBefore: number, note: string, extra: Partial<QueueItem> = {}): QueueItem {
   const others = loadQueue().filter((i) => i.id !== item.id);
-  const when = findSlot(others, { packId: item.packId, boardKey: item.boardKey, notBefore: new Date(notBefore) });
+  const when = findSlot(others, { packId: item.packId, boardKey: item.boardKey, notBefore: new Date(notBefore), kind: item.kind });
   return updateItem(item.id, { status: 'scheduled', scheduledAt: when.toISOString(), remotePostId: undefined, error: note, ...extra })!;
 }
 

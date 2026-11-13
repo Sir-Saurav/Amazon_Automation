@@ -269,6 +269,7 @@ function VideoSoulCard({ status }: { status: Status }) {
       <Toggle k="captions" label="Captions of the voice" hint="Most people scroll Pinterest with the sound off." />
       <Toggle k="qrCode" label="Cute QR code on the end card" hint="Scans straight to your tagged Amazon link (no redirect pages)." />
       <Toggle k="linkInDescription" label="Write the shop link in the description too" hint="The pin's own link button is always your affiliate link." />
+      <Toggle k="musicBed" label="Soft background music" hint="A calm generated music bed under the voice (used when your music folder is empty; your own tracks always win)." />
       <Toggle k="useClips" label="Use real clips from the listing's video" hint="Real fabric movement looks far less AI-made. Note: these clips belong to the seller or creator who made them." />
       {err && <div className="text-xs text-red-300">{err}</div>}
     </div>
