@@ -7,9 +7,9 @@ import path from 'path';
 import axios from 'axios';
 import { PIN_ROOT } from './store';
 
-const CACHE = path.join(PIN_ROOT, 'fonts.css');
+const CACHE = path.join(PIN_ROOT, 'fonts_v2.css'); // v2: + Caveat handwriting
 const CSS_URL = 'https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400;1,500'
-  + '&family=Jost:wght@300;400;500;600&family=Pinyon+Script&display=block';
+  + '&family=Jost:wght@300;400;500;600&family=Pinyon+Script&family=Caveat:wght@500;600;700&display=block';
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
 
 const FALLBACK_CSS = `/* offline fallback: system fonts */`;

@@ -22,6 +22,7 @@ interface Status {
   settings: any; capToday: number; queue: { scheduled: number; published: number; failed: number }; musicFiles: string[]; musicDir: string;
   themes: { key: string; label: string; daysToPeak: number; urgency: number; keywords: string[]; searches: string[] }[];
   videoTemplates: Record<string, { label: string; blurb: string }>; imageTemplates: Record<string, { label: string }>;
+  voices: { id: string; label: string; default?: boolean }[];
   boards: { key: string; name: string; description: string }[]; boardMap: Record<string, { id: string; name: string; sandbox: boolean }>;
 }
 interface Job { id: string; status: 'running' | 'done' | 'error'; step: string; pct: number; log: string[]; packId?: string; error?: string }
@@ -202,6 +203,7 @@ function CreateTab({ status, onCreate }: { status: Status; onCreate: (url: strin
         </button>
       </div>
       <div className="space-y-4">
+        <VideoSoulCard status={status} />
         <div className={`${card} p-5`}>
           <div className="text-sm font-medium mb-3 flex items-center gap-2"><Calendar size={14} /> What to pin right now</div>
           <p className="text-xs text-zinc-400 mb-3">Pinterest users plan 45–90 days ahead. These seasons are rising in search now:</p>
@@ -224,6 +226,51 @@ function CreateTab({ status, onCreate }: { status: Status; onCreate: (url: strin
           {!status.musicFiles.length && <p className="text-amber-300/90">No music yet: drop royalty-free tracks into <code className="text-amber-200">channel_assets/bellebliss/music</code>. Until then, videos have a silent track (most Pinterest viewers watch muted anyway).</p>}
         </div>
       </div>
+    </div>
+  );
+}
+
+function VideoSoulCard({ status }: { status: Status }) {
+  const [st, setSt] = useState(status.settings);
+  const [busy, setBusy] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const save = async (patch: any) => {
+    const next = { ...st, ...patch };
+    setSt(next);
+    try { await api('/api/pinterest/settings', { method: 'POST', json: patch }); } catch (e: any) { setErr(e.message); }
+  };
+  const preview = async () => {
+    setBusy(true); setErr(null);
+    try {
+      const r = await api<{ file: string }>('/api/pinterest/voice/preview', { method: 'POST', json: { voice: st.voice } });
+      setPreviewUrl(`${fileUrl(r.file)}&t=${Date.now()}`);
+    } catch (e: any) { setErr(e.message); } finally { setBusy(false); }
+  };
+  const Toggle = ({ k, label, hint }: { k: string; label: string; hint?: string }) => (
+    <label className="flex items-start gap-2 text-sm cursor-pointer">
+      <input type="checkbox" className="mt-1" checked={!!st[k]} onChange={(e) => save({ [k]: e.target.checked })} />
+      <span>{label}{hint && <span className="block text-[11px] text-zinc-500">{hint}</span>}</span>
+    </label>
+  );
+  return (
+    <div className={`${card} p-5 space-y-3`}>
+      <div className="text-sm font-medium flex items-center gap-2"><Heart size={14} className="text-rose-300" /> Voice, QR &amp; feel</div>
+      <Toggle k="voiceEnabled" label="Female voiceover" hint="Warm narration timed to each scene. Videos run about 15–20 s." />
+      {st.voiceEnabled && (
+        <div className="flex gap-2 items-center">
+          <select className={input} value={st.voice} onChange={(e) => { save({ voice: e.target.value }); setPreviewUrl(null); }}>
+            {status.voices.map((v) => <option key={v.id} value={v.id}>{v.label}</option>)}
+          </select>
+          <button className={btnGhost} disabled={busy} onClick={preview}>{busy ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />} Hear</button>
+        </div>
+      )}
+      {previewUrl && <audio src={previewUrl} controls autoPlay className="w-full h-9" />}
+      <Toggle k="captions" label="Captions of the voice" hint="Most people scroll Pinterest with the sound off." />
+      <Toggle k="qrCode" label="Cute QR code on the end card" hint="Scans straight to your tagged Amazon link (no redirect pages)." />
+      <Toggle k="linkInDescription" label="Write the shop link in the description too" hint="The pin's own link button is always your affiliate link." />
+      <Toggle k="useClips" label="Use real clips from the listing's video" hint="Real fabric movement looks far less AI-made. Note: these clips belong to the seller or creator who made them." />
+      {err && <div className="text-xs text-red-300">{err}</div>}
     </div>
   );
 }
@@ -410,6 +457,7 @@ function QueueTab({ status, queue, refresh, setError, setNotice }: { status: Sta
           {status.settings.autopublish ? <><Pause size={15} /> Pause auto-publish</> : <><Play size={15} /> Turn on auto-publish</>}
         </button>
       </div>
+      <PaceCard status={status} refresh={refresh} setError={setError} setNotice={setNotice} />
       {status.publisher === 'zernio' && <GuardPanel status={status} refresh={refresh} setError={setError} setNotice={setNotice} />}
       <div className="flex gap-2">
         {(['upcoming', 'published', 'failed'] as const).map((f) => <button key={f} onClick={() => setFilter(f)} className={`px-3 py-1.5 rounded-lg text-sm border ${filter === f ? 'border-rose-400/60 bg-rose-500/10' : 'border-white/10 text-zinc-400'}`}>{f[0].toUpperCase() + f.slice(1)}</button>)}
@@ -447,6 +495,27 @@ function QueueTab({ status, queue, refresh, setError, setNotice }: { status: Sta
   );
 }
 
+
+function PaceCard({ status, refresh, setError, setNotice }: { status: Status; refresh: () => void; setError: (s: string | null) => void; setNotice: (s: string | null) => void }) {
+  const s = status.settings;
+  const save = async (patch: any) => { try { await api('/api/pinterest/settings', { method: 'POST', json: patch }); refresh(); } catch (e: any) { setError(e.message); } };
+  const compact = async () => { try { const r = await api<{ moved: number }>('/api/pinterest/queue/compact', { method: 'POST' }); setNotice(`Re-packed ${r.moved} pin(s) into the earliest free times.`); refresh(); } catch (e: any) { setError(e.message); } };
+  const sel = 'px-2 py-1 bg-black/30 border border-white/10 rounded-lg text-sm';
+  return (
+    <div className={`${card} p-4 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm`}>
+      <div className="font-medium flex items-center gap-2"><Clock size={14} /> Pace</div>
+      <label className="flex items-center gap-2 text-zinc-300">Gap between pins
+        <select className={sel} value={s.minGapMinutes} onChange={(e) => save({ minGapMinutes: Number(e.target.value) })}>{[10, 15, 20, 30, 45, 60].map((m) => <option key={m} value={m}>{m} min</option>)}</select></label>
+      <label className="flex items-center gap-2 text-zinc-300">Same product
+        <select className={sel} value={s.samePackGapMinutes} onChange={(e) => save({ samePackGapMinutes: Number(e.target.value) })}>{[20, 30, 60, 120, 240].map((m) => <option key={m} value={m}>{m < 60 ? `${m} min` : `${m / 60} h`}</option>)}</select></label>
+      <label className="flex items-center gap-2 text-zinc-300">Hours (ET)
+        <input className={`${sel} w-20`} value={s.activeStart} onChange={(e) => save({ activeStart: e.target.value })} />–<input className={`${sel} w-20`} value={s.activeEnd} onChange={(e) => save({ activeEnd: e.target.value })} /></label>
+      <span className="text-zinc-500 text-xs">Today: up to {status.capToday} pins</span>
+      <button className={`${btnGhost} !py-1 text-xs ml-auto`} onClick={compact}><RefreshCw size={12} /> Re-pack schedule now</button>
+    </div>
+  );
+}
+
 function GuardPanel({ status, refresh, setError, setNotice }: { status: Status; refresh: () => void; setError: (s: string | null) => void; setNotice: (s: string | null) => void }) {
   const g = status.guard;
   const [busy, setBusy] = useState(false);
@@ -473,7 +542,7 @@ function GuardPanel({ status, refresh, setError, setNotice }: { status: Status; 
       {g.account && g.account.issues.length > 0 && <div className="text-xs text-red-200/80">{g.account.issues.join(' · ')}</div>}
       <div className="flex items-center gap-2">
         <button className={`${btnGhost} !py-1 text-xs`} disabled={busy || !status.ready} onClick={() => act('/api/pinterest/guard/check', 'Zernio account checked.')}><RefreshCw size={12} /> Check account now</button>
-        <span className="text-[11px] text-zinc-500">Before every hand-off: local file check, account health, max {g.safeDailyCap}/day, max 2 per 2 h, 30+ min apart. Missed slots get new times instead of a burst.</span>
+        <span className="text-[11px] text-zinc-500">Before every hand-off: local file check, account health, max {g.safeDailyCap}/day, max 4 per hour. Missed slots get new times instead of a burst.</span>
       </div>
     </div>
   );

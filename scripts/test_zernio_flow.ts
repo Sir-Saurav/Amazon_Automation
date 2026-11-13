@@ -168,17 +168,30 @@ const server = http.createServer((req, res) => {
     const moved = missed.map((m) => S.loadQueue().find((i) => i.id === m.id)!);
     const times = moved.map((m) => new Date(m.scheduledAt).getTime()).sort((a, b) => a - b);
     const minGap = Math.min(...times.slice(1).map((t, i) => t - times[i]));
-    check('4 missed pins → all moved to the future, ≥30 min apart', moved.every((m) => new Date(m.scheduledAt).getTime() > Date.now()) && minGap >= 30 * 60_000, `gap=${Math.round(minGap / 60000)}m ${moved.map((m) => m.status).join(',')}`);
+    check('4 missed pins → all moved to the future, ≥ gap apart', moved.every((m) => new Date(m.scheduledAt).getTime() > Date.now()) && minGap >= S.loadSettings().minGapMinutes * 60_000, `gap=${Math.round(minGap / 60000)}m ${moved.map((m) => m.status).join(',')}`);
     check('no publishNow burst', posts().every((p) => !p.body?.publishNow), String(posts().filter((p) => p.body?.publishNow).length));
 
-    // 10. Caps: a 3rd pin within 2 h of two already-sent pins is moved, not sent
+    // 10. Caps: a 5th pin within one hour of four already-sent pins is moved, not sent
     reset();
     const t0 = Date.now() + 10 * H;
-    for (const [n, off] of [[1, 0], [2, 0.6]] as const) { const x = S.enqueue({ ...base, packId: `c${n}`, at: new Date(t0 + off * H).toISOString() }); S.updateItem(x.id, { status: 'remote', remotePostId: `r${n}` }); }
-    const third = S.enqueue({ ...base, packId: 'c3', at: new Date(t0 + 1.2 * H).toISOString() });
-    await S.publishItem(third.id).catch(() => {});
-    it = S.loadQueue().find((i) => i.id === third.id)!;
-    check('3rd pin inside 2 h → rescheduled, 0 posts', it.status === 'scheduled' && new Date(it.scheduledAt).getTime() > t0 + 1.2 * H && posts().length === 0, `${it.status} ${it.scheduledAt} posts=${posts().length}`);
+    for (const [n, off] of [[1, -50], [2, -35], [3, -20], [4, -5]] as const) { const x = S.enqueue({ ...base, packId: `c${n}`, at: new Date(t0 + off * 60_000).toISOString() }); S.updateItem(x.id, { status: 'remote', remotePostId: `r${n}` }); }
+    const fifth = S.enqueue({ ...base, packId: 'c5', at: new Date(t0).toISOString() });
+    S.updateItem(fifth.id, { scheduledAt: new Date(t0).toISOString() });
+    await S.publishItem(fifth.id).catch(() => {});
+    it = S.loadQueue().find((i) => i.id === fifth.id)!;
+    check('5th pin inside one hour → rescheduled, 0 posts', it.status === 'scheduled' && new Date(it.scheduledAt).getTime() > t0 && posts().length === 0, `${it.status} ${it.scheduledAt} posts=${posts().length}`);
+
+    // 10b. Fast schedule: 4 designs of one product all land within a few hours, gap ≥ setting
+    reset();
+    S.saveSettings({ minGapMinutes: 20, samePackGapMinutes: 60, activeStart: '00:00', activeEnd: '23:55' });
+    const four = [1, 2, 3, 4].map((n) => S.enqueue({ ...base, packId: 'fast', boardKey: ['holiday', 'dresses', 'date_night', 'amazon_finds'][n - 1] }));
+    const ft = four.map((x) => new Date(S.loadQueue().find((i) => i.id === x.id)!.scheduledAt).getTime()).sort((a, b) => a - b);
+    const spanH = (ft[3] - ft[0]) / H;
+    check('4 designs of one product scheduled within ~3 h (60 min apart)', spanH <= 3.2 && ft.slice(1).every((t, i) => t - ft[i] >= 60 * 60_000 - 1000), `span=${spanH.toFixed(2)}h ${ft.map((t) => new Date(t).toISOString().slice(11, 16)).join(' ')}`);
+    const other = S.enqueue({ ...base, packId: 'other', boardKey: 'cozy' });
+    const ot = new Date(S.loadQueue().find((i) => i.id === other.id)!.scheduledAt).getTime();
+    check('a different product fills the gaps (20 min after a neighbour)', ft.every((t) => Math.abs(t - ot) >= 20 * 60_000 - 1000) && ot < ft[3], new Date(ot).toISOString());
+    S.saveSettings({ minGapMinutes: 80, activeStart: '07:00', activeEnd: '23:30' });
 
     // 11. Account in Zernio cooldown (rateLimitedUntil) → no hand-off at all
     reset();
@@ -217,7 +230,7 @@ const server = http.createServer((req, res) => {
     // 14. Settings clamps
     S.saveSettings({ minGapMinutes: 5, dailyCap: 60, handoffHours: 400 });
     const s = S.loadSettings();
-    check('settings clamped (gap≥30, cap≤20, hand-off≤120 h)', s.minGapMinutes >= 30 && s.dailyCap === 20 && s.handoffHours === 120, JSON.stringify({ g: s.minGapMinutes, c: s.dailyCap, h: s.handoffHours }));
+    check('settings clamped (gap≥10, cap≤20, hand-off≤120 h)', s.minGapMinutes === 10 && s.dailyCap === 20 && s.handoffHours === 120, JSON.stringify({ g: s.minGapMinutes, c: s.dailyCap, h: s.handoffHours }));
   } catch (e: any) {
     console.error('ERROR', e?.stack || e);
     fails++;

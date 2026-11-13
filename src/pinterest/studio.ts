@@ -14,9 +14,11 @@ import axios from 'axios';
 import type { Express, Request, Response } from 'express';
 import { BRAND, BOARDS, PALETTES, PROFILE_KIT, DISCLOSURE, boardByKey } from './brand';
 import { activeThemes, discoverySearches } from './seasonal';
-import { buildPinPack, type PinPack, type ScrapedFashion } from './copyEngine';
-import { buildVideoTemplate, buildImageTemplate, buildProfilePicture, buildProfileCover, buildBoardCover, VIDEO_TEMPLATES, IMAGE_TEMPLATES, type VideoTemplateKey, type ImageTemplateKey, type RenderImage } from './templates';
-import { loadImages, renderVideo, renderStill } from './renderer';
+import { buildPinPack, deriveVoice, type PinPack, type ScrapedFashion } from './copyEngine';
+import { cuteQrSvg } from './qr';
+import { synthScript, FEMALE_VOICES, DEFAULT_VOICE } from './voice';
+import { buildVideoTemplate, voiceScript, buildImageTemplate, buildProfilePicture, buildProfileCover, buildBoardCover, VIDEO_TEMPLATES, IMAGE_TEMPLATES, type VideoTemplateKey, type ImageTemplateKey, type RenderImage } from './templates';
+import { loadImages, renderVideo, renderStill, fetchClip, ASSET_ORIGIN, type VoicePlacement } from './renderer';
 import { getFontCss } from './fonts';
 import { PIN_ROOT, PRODUCTS_DIR, BRAND_DIR, MUSIC_DIR, productDir, readJson, writeJson, safeResolve, publicRel, slugify } from './store';
 import * as P from './api';
@@ -146,14 +148,46 @@ async function renderAsset(pack: StoredPack, kind: 'video' | 'image', template: 
   const fontCss = await getFontCss();
   const dir = productDir(pack.id);
   const id = crypto.randomBytes(4).toString('hex');
-  const ctx = { pack, images, fontCss, variant };
+  const ctx: Parameters<typeof buildVideoTemplate>[1] = { pack, images, fontCss, variant };
   const boardKey = pack.boards[(pack.assets.length) % pack.boards.length] || 'amazon_finds';
   const copyIndex = pack.assets.length % Math.max(1, pack.pins.length);
   if (kind === 'video') {
+    const settings = S.loadSettings();
+    const pal = PALETTES[pack.palette];
+    // QR: the direct tagged amazon.com link (same as the pin's own link), in brand colours.
+    if (settings.qrCode && pack.link) ctx.qrSvg = cuteQrSvg(pack.link, { ink: '#3A2A28', eye: pal.key === 'noir' ? '#B8955C' : pal.accent, bg: '#FFFDF8', heart: pal.key === 'noir' ? '#B8955C' : pal.accent }, 360);
+    // Real motion from the listing's own video (opt-in).
+    const assets: Record<string, string> = {};
+    if (settings.useClips) {
+      // Prefer real MP4 files (not HLS playlists), best resolution first, the listing's first video first.
+      const urls = readJson<string[]>(path.join(dir, 'videos.json'), []).map((u) => ({ raw: u, d: decodeURIComponent(u) }));
+      const res = (d: string) => Number((d.match(/\.(\d{3,4})\.mp4(?:$|\?)/) || [])[1] || 0);
+      const score = (d: string) => (/vertical/i.test(d) ? 10_000 : 0) + res(d); // 9:16 first, then resolution
+      const candidates = urls.filter((u) => /\.mp4(?:$|\?)/i.test(u.d)).sort((x, y) => score(y.d) - score(x.d)).slice(0, 8);
+      let c: Awaited<ReturnType<typeof fetchClip>> = null;
+      for (const cand of candidates) {
+        c = await fetchClip(cand.raw, path.join(dir, 'clips')).catch((e) => { console.warn('[Pinterest] clip failed:', e?.message || e); return null; });
+        if (c) break;
+      }
+      if (c) { const name = path.basename(c.file); assets[name] = c.file; ctx.clips = [{ src: `${ASSET_ORIGIN}${name}`, seconds: c.seconds }]; }
+      else console.warn(`[Pinterest] No usable clip from ${candidates.length} listing video(s); using photos.`);
+    }
+    // Voiceover: one line per scene, scenes timed to the real audio length.
+    let placements: VoicePlacement[] = [];
+    let lines: string[] = [];
+    let clipsVo: Awaited<ReturnType<typeof synthScript>> = [];
+    if (settings.voiceEnabled) {
+      const packV = pack.voice ? pack : { ...pack, voice: deriveVoice(pack) };
+      lines = voiceScript(template as VideoTemplateKey, packV, variant);
+      clipsVo = await synthScript(lines, settings.voice || DEFAULT_VOICE, path.join(dir, 'voice'), PORT, (m) => console.warn('[Pinterest]', m));
+      ctx.voice = { lines, seconds: clipsVo.map((c) => c.seconds) };
+      ctx.captions = settings.captions;
+    }
     const built = buildVideoTemplate(template as VideoTemplateKey, ctx);
+    placements = clipsVo.map((c, i) => (c.file ? { file: c.file, at: built.voiceStarts[i] } : null)).filter((x): x is VoicePlacement => !!x);
     const out = path.join(dir, `video_${template}_${id}.mp4`);
-    const r = await renderVideo(built.html, { duration: built.duration, coverTime: built.coverTime, outPath: out, musicSeed: seedOf(pack.id) + variant, onProgress });
-    console.log(`[Pinterest] Rendered ${template} video for ${pack.shortName}: ${r.frames} frames in ${(r.renderMs / 1000).toFixed(1)}s${r.music ? ` (music: ${r.music})` : ' (no music file — silent track)'}`);
+    const r = await renderVideo(built.html, { duration: built.duration, coverTime: built.coverTime, outPath: out, musicSeed: seedOf(pack.id) + variant, voice: placements, assets, onProgress });
+    console.log(`[Pinterest] Rendered ${template} video for ${pack.shortName}: ${built.duration.toFixed(1)}s, ${r.frames} frames in ${(r.renderMs / 1000).toFixed(1)}s, voice lines ${r.voiceLines}/${lines.length}${r.music ? `, music ${r.music}` : ''}${ctx.clips ? ', real clip' : ''}${ctx.qrSvg ? ', QR' : ''}`);
     return { id, kind, template, file: publicRel(out), cover: publicRel(r.coverPath), coverTime: built.coverTime, seconds: built.duration, copyIndex, boardKey, createdAt: new Date().toISOString() };
   }
   const html = buildImageTemplate(template as ImageTemplateKey, ctx, imageHeadline(pack, template as ImageTemplateKey));
@@ -187,6 +221,7 @@ export async function runPipeline(job: Job, opts: CreateOptions): Promise<Stored
 
   say('Collecting the hi-res photos for this colour…', 25);
   const urls = chooseImageUrls(scraped);
+  writeJson(path.join(productDir(id), 'videos.json'), ((scraped as any).productVideos || []).slice(0, 12));
   const imgs = await imagesFor(pack, urls);
   pack.imageCount = imgs.length;
   if (!imgs.length) throw new Error('Could not download any product photos from the listing.');
@@ -220,6 +255,21 @@ export async function runPipeline(job: Job, opts: CreateOptions): Promise<Stored
   return pack;
 }
 
+/**
+ * The pin's destination link (the clickable "Visit" button) is always the affiliate link. When enabled,
+ * the same direct link is also written in the description, above the disclosure, for people who copy it.
+ */
+export function withShopLink(desc: string, link: string): string {
+  if (!S.loadSettings().linkInDescription || !link || desc.includes(link)) return desc;
+  const line = `Shop it here: ${link}`;
+  const marker = desc.indexOf('\nShop the look through the link.');
+  const body = marker >= 0 ? desc.slice(0, marker) : desc;
+  const tail = marker >= 0 ? desc.slice(marker).replace('\nShop the look through the link.', '') : '';
+  const room = 800 - line.length - tail.length - 4;
+  const trimmed = body.length > room ? body.slice(0, Math.max(0, room)).replace(/\s+\S*$/, '') : body;
+  return `${trimmed}\n${line}${tail}`.slice(0, 800);
+}
+
 export function scheduleAssets(pack: StoredPack, assetIds: string[], at?: Record<string, string>): S.QueueItem[] {
   const out: S.QueueItem[] = [];
   for (const aid of assetIds) {
@@ -230,7 +280,7 @@ export function scheduleAssets(pack: StoredPack, assetIds: string[], at?: Record
     if (!file || !copy) continue;
     const item = S.enqueue({
       packId: pack.id, kind: a.kind, template: a.template, file, cover: a.cover ? safeResolve(a.cover) || undefined : undefined, coverTime: a.coverTime,
-      title: copy.title, description: copy.description, altText: copy.altText, link: pack.link, boardKey: a.boardKey,
+      title: copy.title, description: withShopLink(copy.description, pack.link), altText: copy.altText, link: pack.link, boardKey: a.boardKey,
       extraBoards: pack.boards.filter((b) => b !== a.boardKey).slice(0, 2), at: at?.[aid],
     });
     a.queueId = item.id;
@@ -355,7 +405,7 @@ export function registerPinterestRoutes(app: Express, port: number) {
       queue: { scheduled: q.filter((i) => i.status === 'scheduled').length, published: q.filter((i) => i.status === 'published').length, failed: q.filter((i) => i.status === 'failed').length },
       musicFiles: music, musicDir: MUSIC_DIR,
       themes: activeThemes().slice(0, 5).map((t) => ({ key: t.key, label: t.label, daysToPeak: t.daysToPeak, urgency: t.urgency, keywords: t.keywords, searches: t.searches })),
-      videoTemplates: VIDEO_TEMPLATES, imageTemplates: IMAGE_TEMPLATES,
+      videoTemplates: VIDEO_TEMPLATES, imageTemplates: IMAGE_TEMPLATES, voices: FEMALE_VOICES,
       boards: BOARDS.map((b) => ({ key: b.key, name: b.name, description: b.description })),
       boardMap: S.loadBoardMap(),
     });
@@ -414,6 +464,14 @@ export function registerPinterestRoutes(app: Express, port: number) {
     res.json({ ok: true, account: a });
   }));
 
+  app.post('/api/pinterest/voice/preview', wrap(async (req, res) => {
+    const voice = String(req.body?.voice || DEFAULT_VOICE);
+    const text = String(req.body?.text || "Okay, this cardigan has pockets, and it's so soft. Tap the link on this pin, or scan the code, to shop it.").slice(0, 300);
+    const [c] = await synthScript([text], voice, path.join(PIN_ROOT, 'voice_previews'), PORT, () => {});
+    if (!c?.file) return res.status(502).json({ error: 'Voice preview failed (TTS service unreachable?)' });
+    res.json({ file: publicRel(c.file), seconds: c.seconds });
+  }));
+
   app.get('/api/pinterest/guard', (_req, res) => { res.json(S.guardStatus()); });
 
   app.post('/api/pinterest/guard/check', wrap(async (_req, res) => { res.json(await S.refreshAccountCheck()); }));
@@ -442,7 +500,7 @@ export function registerPinterestRoutes(app: Express, port: number) {
   }));
 
   app.post('/api/pinterest/settings', wrap(async (req, res) => {
-    const allowed: (keyof S.PinSettings)[] = ['publisher', 'handoffHours', 'autopublish', 'timezone', 'slots', 'weekendSlots', 'minGapMinutes', 'dailyCap', 'accountStart', 'saveToExtraBoards', 'autopilot', 'defaultVideoTemplates', 'defaultImageTemplates'];
+    const allowed: (keyof S.PinSettings)[] = ['samePackGapMinutes', 'activeStart', 'activeEnd', 'voiceEnabled', 'voice', 'captions', 'qrCode', 'useClips', 'linkInDescription', 'publisher', 'handoffHours', 'autopublish', 'timezone', 'slots', 'weekendSlots', 'minGapMinutes', 'dailyCap', 'accountStart', 'saveToExtraBoards', 'autopilot', 'defaultVideoTemplates', 'defaultImageTemplates'];
     const patch: any = {};
     for (const k of allowed) if (k in (req.body || {})) patch[k] = req.body[k];
     res.json(S.saveSettings(patch));
@@ -543,6 +601,10 @@ export function registerPinterestRoutes(app: Express, port: number) {
     const packs = new Map(listPacks().map((p) => [p.id, p]));
     res.json({ items: S.loadQueue().sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt)).map((i) => ({ ...i, productName: packs.get(i.packId)?.shortName || i.packId, boardName: boardByKey(i.boardKey)?.name || i.boardKey, fileRel: i.file ? publicRel(i.file) : null, coverRel: i.cover ? publicRel(i.cover) : null })) });
   });
+
+  app.post('/api/pinterest/queue/compact', wrap(async (_req, res) => {
+    res.json({ moved: S.compactSchedule() });
+  }));
 
   app.post('/api/pinterest/queue/:id/publish', wrap(async (req, res) => {
     res.json(await S.publishItem(req.params.id, { now: true }));

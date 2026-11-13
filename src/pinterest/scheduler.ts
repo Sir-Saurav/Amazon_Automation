@@ -65,12 +65,24 @@ export interface PinSettings {
   slots: string[];            // local HH:MM
   weekendSlots: string[];
   minGapMinutes: number;
+  /** Minimum minutes between two pins of the same product (different designs). */
+  samePackGapMinutes: number;
+  /** Posting window in the audience time zone (HH:MM). Pins go out continuously inside it. */
+  activeStart: string;
+  activeEnd: string;
   dailyCap: number | 'auto';
   accountStart: string;       // ISO date: used for the ramp
   saveToExtraBoards: boolean;
   autopilot: { enabled: boolean; perDay: number; lastRun?: string };
   defaultVideoTemplates: number;
   defaultImageTemplates: number;
+  /** Video soul: female voiceover, captions, QR end card, real listing clips, link in the description. */
+  voiceEnabled: boolean;
+  voice: string;
+  captions: boolean;
+  qrCode: boolean;
+  useClips: boolean;
+  linkInDescription: boolean;
 }
 
 export const DEFAULT_SETTINGS: PinSettings = {
@@ -80,23 +92,33 @@ export const DEFAULT_SETTINGS: PinSettings = {
   timezone: 'America/New_York',
   slots: ['12:15', '15:30', '19:45', '21:15', '22:30'],
   weekendSlots: ['09:30', '11:45', '14:30', '19:30', '21:00'],
-  minGapMinutes: 80,
+  minGapMinutes: 20,
+  samePackGapMinutes: 60,
+  activeStart: '07:00',
+  activeEnd: '23:30',
   dailyCap: 'auto',
   accountStart: new Date().toISOString().slice(0, 10),
   saveToExtraBoards: true,
   autopilot: { enabled: false, perDay: 2 },
   defaultVideoTemplates: 2,
   defaultImageTemplates: 2,
+  voiceEnabled: true,
+  voice: 'en-US-AvaMultilingualNeural',
+  captions: true,
+  qrCode: true,
+  useClips: false,
+  linkInDescription: true,
 };
 
 export function loadSettings(): PinSettings {
   const s = readJson<Partial<PinSettings>>(SETTINGS_FILE, {});
   const m: PinSettings = { ...DEFAULT_SETTINGS, ...s, autopilot: { ...DEFAULT_SETTINGS.autopilot, ...(s.autopilot || {}) } };
   // Hard safety clamps, whatever is typed into settings:
-  //  - ≥ 30 min between pins (Pinterest flags bursts; Zernio velocity cap is 25/h),
+  //  - ≥ 10 min between pins (Pinterest flags bursts; Zernio velocity cap is 25/h),
   //  - ≤ 20 pins/day (Zernio's Pinterest cap is 25/day per account; keep headroom for retries),
   //  - hand-off 6–120 h (Zernio deletes uploaded temp media after 7 days).
-  m.minGapMinutes = Math.max(30, Number(m.minGapMinutes) || DEFAULT_SETTINGS.minGapMinutes);
+  m.minGapMinutes = Math.max(10, Number(m.minGapMinutes) || DEFAULT_SETTINGS.minGapMinutes);
+  m.samePackGapMinutes = Math.max(m.minGapMinutes, Number(m.samePackGapMinutes) || DEFAULT_SETTINGS.samePackGapMinutes);
   if (typeof m.dailyCap === 'number') m.dailyCap = Math.max(1, Math.min(ZERNIO_SAFE_DAILY, m.dailyCap));
   m.handoffHours = Math.max(6, Math.min(120, Number(m.handoffHours) || DEFAULT_SETTINGS.handoffHours));
   return m;
@@ -124,10 +146,9 @@ function saveQueue(q: QueueItem[]) { writeJson(QUEUE_FILE, q); }
 export function capForToday(s: PinSettings, now = new Date()): number {
   if (typeof s.dailyCap === 'number' && s.dailyCap > 0) return s.dailyCap;
   const age = Math.max(0, (now.getTime() - new Date(s.accountStart).getTime()) / 86_400_000);
-  if (age < 14) return Math.min(3, ZERNIO_SAFE_DAILY);
-  if (age < 45) return 5;
-  if (age < 90) return 7;
-  return 10;
+  if (age < 14) return Math.min(10, ZERNIO_SAFE_DAILY);
+  if (age < 45) return Math.min(15, ZERNIO_SAFE_DAILY);
+  return ZERNIO_SAFE_DAILY;
 }
 
 // ── time-zone helpers (no external deps) ─────────────────────────────────────────────────────
@@ -151,36 +172,56 @@ export function localDayKey(date: Date, tz: string): string {
   return `${p.y}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}`;
 }
 
-function jitterMinutes(seed: string): number {
-  const h = crypto.createHash('md5').update(seed).digest()[0];
-  return (h % 17) - 8; // ±8 min so posts don't look robotic
-}
 
-/** Next slot that satisfies cap, spacing, product and board rules. */
+/**
+ * Earliest free time (5-minute grid) inside the posting window that satisfies the daily cap, the gap
+ * between pins, the gap between designs of the same product and the per-board limit. Pins go out
+ * continuously, so a product's designs are usually all live within a few hours, not a week.
+ */
 export function findSlot(q: QueueItem[], opts: { packId: string; boardKey: string; notBefore?: Date; settings?: PinSettings }): Date {
   const s = opts.settings || loadSettings();
-  const active = q.filter((i) => !INACTIVE.includes(i.status));
-  const start = new Date(Math.max(Date.now() + 5 * 60_000, opts.notBefore?.getTime() || 0));
-  for (let dayOffset = 0; dayOffset < 120; dayOffset++) {
-    const dayDate = new Date(start.getTime() + dayOffset * 86_400_000);
-    const p = tzParts(dayDate, s.timezone);
-    const weekend = p.wd === 'Sat' || p.wd === 'Sun';
-    const dayKey = localDayKey(dayDate, s.timezone);
-    const sameDay = active.filter((i) => localDayKey(new Date(i.scheduledAt), s.timezone) === dayKey && i.kind !== 'save');
-    if (sameDay.length >= capForToday(s, dayDate)) continue;
-    if (sameDay.filter((i) => i.boardKey === opts.boardKey).length >= 2) continue;
-    for (const hhmm of weekend ? s.weekendSlots : s.slots) {
-      const [hh, mm] = hhmm.split(':').map(Number);
-      const t = zonedToUtc(p.y, p.m, p.d, hh, mm + jitterMinutes(`${opts.packId}${dayKey}${hhmm}`), s.timezone);
-      if (t.getTime() < start.getTime()) continue;
-      const tooClose = active.some((i) => Math.abs(new Date(i.scheduledAt).getTime() - t.getTime()) < s.minGapMinutes * 60_000);
-      if (tooClose) continue;
-      const samePackNear = active.some((i) => i.packId === opts.packId && i.kind !== 'save' && Math.abs(new Date(i.scheduledAt).getTime() - t.getTime()) < 2 * 86_400_000);
-      if (samePackNear) continue;
-      return t;
-    }
+  const STEP = 5 * 60_000;
+  const gap = s.minGapMinutes * 60_000;
+  const packGap = s.samePackGapMinutes * 60_000;
+  const [sh, sm] = s.activeStart.split(':').map(Number);
+  const [eh, em] = s.activeEnd.split(':').map(Number);
+  const startMin = sh * 60 + sm, endMin = eh * 60 + em;
+  const active = q.filter((i) => !INACTIVE.includes(i.status) && i.kind !== 'save');
+  const times = active.map((i) => ({ t: new Date(i.scheduledAt).getTime(), i }));
+  let t = Math.ceil(Math.max(Date.now() + 3 * 60_000, opts.notBefore?.getTime() || 0) / STEP) * STEP;
+  const nextDayStart = (ms: number) => {
+    const p = tzParts(new Date(ms + 24 * 3600_000), s.timezone);
+    return zonedToUtc(p.y, p.m, p.d, sh, sm, s.timezone).getTime();
+  };
+  for (let guard = 0; guard < 40_000; guard++) {
+    const p = tzParts(new Date(t), s.timezone);
+    const mod = p.h * 60 + p.min;
+    if (mod < startMin) { t = zonedToUtc(p.y, p.m, p.d, sh, sm, s.timezone).getTime(); continue; }
+    if (mod > endMin) { t = nextDayStart(t); continue; }
+    const dayKey = localDayKey(new Date(t), s.timezone);
+    const sameDay = times.filter((x) => localDayKey(new Date(x.t), s.timezone) === dayKey);
+    if (sameDay.length >= capForToday(s, new Date(t)) || sameDay.filter((x) => x.i.boardKey === opts.boardKey).length >= 4) { t = nextDayStart(t); continue; }
+    const clash = times.find((x) => Math.abs(x.t - t) < gap);
+    if (clash) { t = Math.ceil((clash.t + gap) / STEP) * STEP; continue; }
+    const packClash = times.find((x) => x.i.packId === opts.packId && Math.abs(x.t - t) < packGap);
+    if (packClash) { t = Math.ceil((packClash.t + packGap) / STEP) * STEP; continue; }
+    return new Date(t);
   }
-  return new Date(start.getTime() + 121 * 86_400_000);
+  return new Date(t);
+}
+
+/** Re-pack every not-yet-sent pin into the earliest free times (after a settings change, or to catch up). */
+export function compactSchedule(): number {
+  const q = loadQueue();
+  const keep = q.filter((i) => i.status !== 'scheduled' || i.kind === 'save');
+  const todo = q.filter((i) => i.status === 'scheduled' && i.kind !== 'save').sort((x, y) => x.scheduledAt.localeCompare(y.scheduledAt));
+  const placed: QueueItem[] = [...keep];
+  for (const i of todo) {
+    const when = findSlot(placed, { packId: i.packId, boardKey: i.boardKey });
+    placed.push({ ...i, scheduledAt: when.toISOString() });
+  }
+  saveQueue(placed);
+  return todo.length;
 }
 
 export interface EnqueueInput {
@@ -298,7 +339,7 @@ function saveGuard(g: Guard) { writeJson(GUARD_FILE, g); }
 const HOUR = 3600_000;
 const BREAKER_FAILURES = 2;
 const BREAKER_PAUSE_MS = 2 * HOUR;
-const MAX_PER_2H = 2;
+const MAX_PER_HOUR = 4; // Zernio allows 25/hour; 4 keeps the feed natural
 const ACCOUNT_CHECK_TTL = 15 * 60_000;
 
 function pauseGuard(kind: PauseKind, untilMs: number, reason: string) {
@@ -358,7 +399,7 @@ function capProblem(item: QueueItem, atMs: number): string | null {
   const before = postedCount(q, atMs - 24 * HOUR, atMs + 1, item.id);
   const after = postedCount(q, atMs, atMs + 24 * HOUR, item.id);
   if (before >= ZERNIO_SAFE_DAILY || after >= ZERNIO_SAFE_DAILY) return `would exceed ${ZERNIO_SAFE_DAILY} pins in 24 h`;
-  if (postedCount(q, atMs - 2 * HOUR, atMs + 2 * HOUR, item.id) >= MAX_PER_2H) return `would put more than ${MAX_PER_2H} pins within 2 h`;
+  if (postedCount(q, atMs - HOUR + 1, atMs + 1, item.id) >= MAX_PER_HOUR) return `would put more than ${MAX_PER_HOUR} pins in one hour`;
   return null;
 }
 

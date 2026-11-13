@@ -613,6 +613,10 @@ export const CURATED_VOICES = [
   { id: 'en-US-EmmaMultilingualNeural', name: 'Emma (US Female — Cheerful, Clear & Conversational)', gender: 'Female', region: 'US' },
   { id: 'en-US-ChristopherNeural', name: 'Christopher (US Male — Reliable, Authoritative & Crisp)', gender: 'Male', region: 'US' },
   { id: 'en-GB-RyanNeural', name: 'Ryan (British Male — Rich, Engaging & Natural)', gender: 'Male', region: 'UK' },
+  // Extra female voices (end of list so the YouTube fallback order is unchanged); used by the Pinterest studio.
+  { id: 'en-US-JennyNeural', name: 'Jenny (US Female — Warm, Friendly & Gentle)', gender: 'Female', region: 'US' },
+  { id: 'en-US-AriaNeural', name: 'Aria (US Female — Bright, Confident & Upbeat)', gender: 'Female', region: 'US' },
+  { id: 'en-GB-SoniaNeural', name: 'Sonia (British Female — Elegant & Polished)', gender: 'Female', region: 'UK' },
 ];
 
 const EDGE_TTS_VOICES = CURATED_VOICES.map(v => v.id);
@@ -1194,7 +1198,7 @@ async function synthUnitWithRetry(unit: SpeechUnit, voice: string): Promise<Buff
  * 4. House rate 1.09x (multiplied with optional persona rate) + small jitter
  * 5. ffmpeg highpass + compressor + loudnorm
  */
-async function generateEdgeTTS(text: string, preferredVoice?: string, rate?: string): Promise<Buffer> {
+async function generateEdgeTTS(text: string, preferredVoice?: string, rate?: string, fallbackVoices?: string[]): Promise<Buffer> {
   if (!text || !text.trim()) {
     throw new Error('Edge TTS: refusing to synthesise empty text');
   }
@@ -1223,7 +1227,8 @@ async function generateEdgeTTS(text: string, preferredVoice?: string, rate?: str
 
     const voiceQueue: string[] = [];
     if (preferredVoice && EDGE_TTS_VOICES.includes(preferredVoice)) voiceQueue.push(preferredVoice);
-    for (const v of EDGE_TTS_VOICES) {
+    // fallbackVoices (optional) restricts the fallback chain, e.g. female voices only for Pinterest.
+    for (const v of (fallbackVoices && fallbackVoices.length ? fallbackVoices.filter((x) => EDGE_TTS_VOICES.includes(x)) : EDGE_TTS_VOICES)) {
       if (!voiceQueue.includes(v)) voiceQueue.push(v);
     }
 
@@ -1932,7 +1937,7 @@ async function startServer() {
     }, TTS_ROUTE_TIMEOUT_MS);
 
     try {
-      const { text, voice, rate } = req.body;
+      const { text, voice, rate, fallbackVoices } = req.body;
 
       if (!text || !String(text).trim()) {
         clearTimeout(routeTimer);
@@ -1949,7 +1954,7 @@ async function startServer() {
       const preferredVoice = EDGE_TTS_VOICES.includes(voice) ? voice : EDGE_TTS_VOICES[0];
       console.log(`TTS: Edge TTS preferred="${preferredVoice}" | rate="${rate || 'default'}" | ${sanitizedText.length} chars (sanitized)`);
 
-      const audioBuffer = await generateEdgeTTS(sanitizedText, preferredVoice, rate);
+      const audioBuffer = await generateEdgeTTS(sanitizedText, preferredVoice, rate, Array.isArray(fallbackVoices) ? fallbackVoices.map(String) : undefined);
 
       clearTimeout(routeTimer);
       if (res.headersSent) return; // Route timer already sent a response

@@ -88,14 +88,29 @@ Design rules built in:
 
 ---
 
+## 3a. What's in every video (and why it doesn't look AI-made)
+
+- **Female voiceover** (Ava by default; Emma, Jenny, Aria or Sonia selectable, with a *Hear* preview). Each scene lasts exactly as long as its spoken line, so the video breathes like a creator edit. Spoken lines are capped at about 12 words, so videos land around **15–20 s**. The fallback voice chain is female-only.
+- **Captions** of the voice (most people watch muted), chunked like real subtitles.
+- **Cute QR sticker** on the end card: rounded "pearl" dots, heart centre, "scan to shop ♡". It encodes the **direct tagged amazon.com link** (no redirect page, which would earn no commission). It was tested: it decodes to the exact affiliate link even at 40% size.
+- **Link in the pin:** the pin's own clickable link is always the affiliate link. With *Write the shop link in the description*, the same link is also printed above the disclosure.
+- **Human feel:**
+  - Mixed cuts (hard cut, wipe, slide, zoom) instead of one crossfade.
+  - Handheld camera drift and eased pushes.
+  - Film grain, a warm grade, vignette and light leaks.
+  - Hand-drawn underlines, hearts and arrows; marker highlights; handwritten notes.
+  - A **real buyer quote** (picked verbatim from reviews by code, never written by AI) on a lined note card, when the listing has reviews.
+  - Stock AI phrases ("elevate", "must-have", "versatile", "on repeat"…) are banned.
+- **Real clips (optional):** *Use real clips from the listing's video* cuts 4.5 s of the listing's own video (the model walking, fabric moving). It looks the least AI-like, but those clips belong to the seller or creator who filmed them, so it's off by default. Amazon often only serves 480p, so clips are lightly sharpened.
+
 ## 3b. How uploads are paced so Zernio never errors
 
 Zernio's published limits (docs.zernio.com/guides/rate-limits and its OpenAPI spec, checked 2026-11-13) and what the studio does about each:
 
 | Zernio rule | Studio behaviour |
 |---|---|
-| 25 Pinterest posts/day per account | Never more than **20 in any rolling 24 h** (ramp: 3/day → 5 → 7 → 10). |
-| 25 posts/hour per account | **≥30 min apart**, never more than **2 pins in any 2-hour window**. |
+| 25 Pinterest posts/day per account | Never more than **20 in any rolling 24 h** (10/day the first 2 weeks, then 15, then 20). |
+| 25 posts/hour per account | Pins go out **continuously 7:00–23:30 ET**, default **20 min apart** (10–60 selectable), max **4 per hour**. Designs of the same product 60 min apart, so a product's 4 designs are all live within ~3 hours. |
 | 60 API requests/min (free plan) | Client self-limits to 40/min; at most 2 hand-offs per minute; honours `Retry-After`. |
 | **Account cooldown**: one spam/abuse failure, or 10+ failed posts in an hour, blocks posting 10→20→40 min (up to 24 h) **and fails pending posts inside it** | Every pin passes a **local preflight** (H.264, 4 s–15 min, ≤2 GB, aspect, title ≤100, description ≤800, https link) before anything is sent. **2 failures in an hour → 2-hour safety pause.** If Zernio reports a cooldown, publishing pauses until it ends, and pins inside it are moved to fresh slots. |
 | Account health / disconnected token | Checked (cached 15 min) before every hand-off. If the account can't post, everything waits (nothing fails) until it's fixed; then press **Resume**. |

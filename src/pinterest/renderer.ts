@@ -141,11 +141,36 @@ function pickMusic(seed: number): string | null {
   }
 }
 
-async function preparePage(html: string, width: number, height: number) {
+/** Local files the page may load (e.g. product clips) are served from https://assets.local/<name>. */
+export const ASSET_ORIGIN = 'https://assets.local/';
+
+async function preparePage(html: string, width: number, height: number, assets: Record<string, string> = {}) {
   const browser = await getBrowser();
   const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
+  // tsx/esbuild wraps named functions in __name(); code passed to page.evaluate needs that helper in the page.
+  await page.addInitScript('window.__name = function (f) { return f; };');
+  if (Object.keys(assets).length) {
+    await page.route(`${ASSET_ORIGIN}**`, async (route) => {
+      const name = decodeURIComponent(route.request().url().slice(ASSET_ORIGIN.length).split('?')[0]);
+      const file = assets[name];
+      if (!file || !fs.existsSync(file)) return route.fulfill({ status: 404, body: 'missing' });
+      await route.fulfill({ status: 200, contentType: file.endsWith('.mp4') ? 'video/mp4' : 'application/octet-stream', body: fs.readFileSync(file) });
+    });
+  }
   await page.setContent(html, { waitUntil: 'load', timeout: 60_000 });
+  await page.evaluate('window.__name = window.__name || function (f) { return f; };');
   await page.evaluate(async () => {
+    // Product clips: wait until each can be seeked, then drive them manually (no real-time playback).
+    const vids = Array.from(document.querySelectorAll<HTMLVideoElement>('video.clip'));
+    await Promise.all(vids.map((v) => new Promise<void>((res) => {
+      if (v.readyState >= 2) return res();
+      const done = () => res();
+      v.addEventListener('loadeddata', done, { once: true });
+      v.addEventListener('error', done, { once: true });
+      setTimeout(done, 15000);
+    })));
+    vids.forEach((v) => { v.pause(); v.muted = true; });
+    (window as any).__vids = vids;
     await (document as any).fonts.ready;
     // Decode every background image up front so no frame paints a blank photo.
     const urls = new Set<string>();
@@ -158,14 +183,74 @@ async function preparePage(html: string, width: number, height: number) {
     const anims = document.getAnimations();
     anims.forEach((an) => an.pause());
     (window as any).__anims = anims;
-    (window as any).__seek = (ms: number) => { for (const an of (window as any).__anims as Animation[]) an.currentTime = ms; };
+    (window as any).__seek = async (ms: number) => {
+      for (const an of (window as any).__anims as Animation[]) an.currentTime = ms;
+      const t = ms / 1000;
+      await Promise.all(((window as any).__vids as HTMLVideoElement[]).map((v) => {
+        if (!v.duration || Number.isNaN(v.duration)) return Promise.resolve();
+        const start = Number(v.dataset.start || 0);
+        const off = Number(v.dataset.offset || 0);
+        const local = Math.max(0, Math.min(v.duration - 0.05, t - start + off));
+        if (Math.abs(v.currentTime - local) < 0.004) return Promise.resolve();
+        return new Promise<void>((res) => {
+          const done = () => res();
+          v.addEventListener('seeked', done, { once: true });
+          setTimeout(done, 2000);
+          v.currentTime = local;
+        });
+      }));
+    };
   });
   return page;
 }
 
-export interface VideoRenderResult { videoPath: string; coverPath: string; seconds: number; frames: number; renderMs: number; music: string | null }
+export interface VideoRenderResult { videoPath: string; coverPath: string; seconds: number; frames: number; renderMs: number; music: string | null; voiceLines: number }
 
-export function renderVideo(html: string, opts: { duration: number; coverTime: number; outPath: string; fps?: number; musicSeed?: number; onProgress?: (pct: number) => void }): Promise<VideoRenderResult> {
+export interface VoicePlacement { file: string; at: number }
+
+/**
+ * Audio graph: voice lines placed at their scene times; optional music ducked under the voice
+ * (sidechain compression) at a low bed level; one loudness pass; fades; exact video length.
+ */
+function audioArgs(duration: number, voice: VoicePlacement[], music: string | null): { inputs: string[]; filter: string } {
+  const D = duration.toFixed(3);
+  const fadeOutStart = Math.max(0, duration - 1.2).toFixed(2);
+  const inputs: string[] = [];
+  const f: string[] = [];
+  let idx = 1;
+  const vLabels: string[] = [];
+  for (const v of voice) {
+    inputs.push('-i', v.file);
+    const ms = Math.max(0, Math.round(v.at * 1000));
+    f.push(`[${idx}:a]aresample=48000,aformat=channel_layouts=stereo,adelay=${ms}|${ms}[v${idx}]`);
+    vLabels.push(`[v${idx}]`);
+    idx++;
+  }
+  let musicLabel = '';
+  if (music) {
+    inputs.push('-stream_loop', '-1', '-i', music);
+    f.push(`[${idx}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:${D},asetpts=N/SR/TB,volume=${voice.length ? 0.22 : 0.8}[mus]`);
+    musicLabel = '[mus]';
+    idx++;
+  }
+  if (vLabels.length) {
+    f.push(`${vLabels.join('')}amix=inputs=${vLabels.length}:normalize=0:duration=longest[vox]`);
+    if (musicLabel) {
+      f.push('[vox]asplit=2[vox1][vox2]');
+      f.push('[mus][vox2]sidechaincompress=threshold=0.04:ratio=7:attack=25:release=450[duck]');
+      f.push('[vox1][duck]amix=inputs=2:normalize=0:duration=longest[mix]');
+    } else f.push('[vox]anull[mix]');
+  } else if (musicLabel) f.push('[mus]anull[mix]');
+  if (!vLabels.length && !musicLabel) {
+    inputs.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo');
+    f.push(`[${idx}:a]atrim=0:${D}[a]`);
+  } else {
+    f.push(`[mix]loudnorm=I=-15:TP=-1.5:LRA=11,apad=whole_dur=${D},atrim=0:${D},afade=t=in:d=0.15,afade=t=out:st=${fadeOutStart}:d=1.2[a]`);
+  }
+  return { inputs, filter: f.join(';') };
+}
+
+export function renderVideo(html: string, opts: { duration: number; coverTime: number; outPath: string; fps?: number; musicSeed?: number; voice?: VoicePlacement[]; assets?: Record<string, string>; onProgress?: (pct: number) => void }): Promise<VideoRenderResult> {
   return serial(async () => {
     const fps = opts.fps || 30;
     const total = Math.round(opts.duration * fps);
@@ -173,17 +258,13 @@ export function renderVideo(html: string, opts: { duration: number; coverTime: n
     const coverPath = opts.outPath.replace(/\.mp4$/i, '_cover.jpg');
     const music = pickMusic(opts.musicSeed ?? 0);
     const t0 = Date.now();
-    const page = await preparePage(html, 1080, 1920);
+    const page = await preparePage(html, 1080, 1920, opts.assets);
 
+    const voice = (opts.voice || []).filter((v) => v.file && fs.existsSync(v.file));
+    const audio = audioArgs(opts.duration, voice, music);
     const args = ['-y', '-hide_banner', '-loglevel', 'error',
-      '-f', 'image2pipe', '-c:v', 'mjpeg', '-framerate', String(fps), '-i', 'pipe:0'];
-    if (music) args.push('-stream_loop', '-1', '-i', music);
-    else args.push('-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo');
-    const fadeOutStart = Math.max(0, opts.duration - 1.6).toFixed(2);
-    args.push('-filter_complex',
-      music
-        ? `[1:a]atrim=0:${opts.duration},asetpts=N/SR/TB,loudnorm=I=-18:TP=-2:LRA=11,afade=t=in:d=0.6,afade=t=out:st=${fadeOutStart}:d=1.6[a]`
-        : `[1:a]atrim=0:${opts.duration}[a]`,
+      '-f', 'image2pipe', '-c:v', 'mjpeg', '-framerate', String(fps), '-i', 'pipe:0', ...audio.inputs];
+    args.push('-filter_complex', audio.filter,
       '-map', '0:v', '-map', '[a]', '-t', opts.duration.toFixed(3),
       '-c:v', 'libx264', '-preset', 'medium', '-crf', '17', '-profile:v', 'high', '-level', '4.1', '-pix_fmt', 'yuv420p',
       '-r', String(fps), '-g', String(fps * 2), '-c:a', 'aac', '-b:a', '160k', '-ar', '48000', '-movflags', '+faststart', opts.outPath);
@@ -218,7 +299,7 @@ export function renderVideo(html: string, opts: { duration: number; coverTime: n
     } finally {
       await page.close().catch(() => {});
     }
-    return { videoPath: opts.outPath, coverPath, seconds: opts.duration, frames: total, renderMs: Date.now() - t0, music: music ? path.basename(music) : null };
+    return { videoPath: opts.outPath, coverPath, seconds: opts.duration, frames: total, renderMs: Date.now() - t0, music: music ? path.basename(music) : null, voiceLines: voice.length };
   });
 }
 
@@ -233,4 +314,40 @@ export function renderStill(html: string, opts: { width: number; height: number;
       await page.close().catch(() => {});
     }
   });
+}
+
+/**
+ * Cut a short, muted, 1080-wide H.264 clip from a listing video URL (mp4 or HLS) for use as real motion.
+ * Returns null when the video can't be read. Cached per URL.
+ */
+export async function fetchClip(url: string, outDir: string, opts: { start?: number; seconds?: number } = {}): Promise<{ file: string; seconds: number } | null> {
+  const src = unproxyVideo(url);
+  if (!/^https:\/\//i.test(src)) return null;
+  fs.mkdirSync(outDir, { recursive: true });
+  const crypto = await import('crypto');
+  const file = path.join(outDir, `clip_${crypto.createHash('sha1').update(src).digest('hex').slice(0, 12)}.mp4`);
+  const seconds = opts.seconds ?? 4.5;
+  if (!fs.existsSync(file) || fs.statSync(file).size < 50_000) {
+    // Amazon often lists renditions (1080/720) that don't exist: check quickly before running ffmpeg.
+    try {
+      const head = await axios.get(src, { headers: { Range: 'bytes=0-1', 'User-Agent': UA }, timeout: 8000, responseType: 'arraybuffer', validateStatus: () => true });
+      if (head.status >= 400) return null;
+    } catch { return null; }
+    const ok = await new Promise<boolean>((resolve) => {
+      const ff = spawn(FFMPEG, ['-y', '-hide_banner', '-loglevel', 'error', '-user_agent', UA, '-ss', String(opts.start ?? 1.2), '-i', src, '-t', String(seconds),
+        '-an', '-vf', 'scale=1080:-2:flags=lanczos,unsharp=5:5:0.55:5:5:0,fps=30', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '19', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', file], { windowsHide: true });
+      const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch { /* ignore */ } resolve(false); }, 90_000);
+      ff.on('close', (code) => { clearTimeout(timer); resolve(code === 0); });
+      ff.on('error', () => { clearTimeout(timer); resolve(false); });
+    });
+    if (!ok || !fs.existsSync(file) || fs.statSync(file).size < 50_000) { try { fs.rmSync(file, { force: true }); } catch { /* ignore */ } return null; }
+  }
+  return { file, seconds };
+}
+
+function unproxyVideo(url: string): string {
+  try {
+    if (url.startsWith('/api/proxy-video')) return new URL(url, 'http://x').searchParams.get('url') || url;
+  } catch { /* keep */ }
+  return url;
 }

@@ -36,6 +36,17 @@ export interface PinCopy {
   keywords: string[];
 }
 
+/** Spoken lines for the voiceover (one per scene; templates pick what they need). */
+export interface VoiceLines {
+  hooks: string[];        // spoken versions of the 3 hooks
+  details: string[];      // one per detail overlay
+  styleSummary: string;   // editorial "how to style it" scene
+  threeWaysIntro: string; // "3 ways to wear" intro
+  looks: string[];        // one per styling look
+  quoteIntro: string;     // lead-in before the buyer quote
+  cta: string;            // always ends on the link / QR invitation
+}
+
 export interface PinPack {
   id: string;
   asin?: string;
@@ -55,7 +66,22 @@ export interface PinPack {
   hashtags: string[];
   warnings: string[];
   source: 'ai' | 'fallback';
+  voice?: VoiceLines;
+  /** Verbatim sentence from a real Amazon review (never written by AI). */
+  reviewQuote?: string;
 }
+
+/** Phrases that make copy sound machine-written. Dropped from overlays, voice and pin copy. */
+export const AI_TELLS = ['elevate', 'elevates', 'elevated look', 'must-have', 'must have', 'look no further', 'wardrobe staple', 'staple piece',
+  'versatile', 'on repeat', 'game changer', 'effortlessly', 'seamlessly', 'timeless elegance', 'take your', 'next level', 'chic and comfortable',
+  'perfect for any occasion', 'is a must', 'unleash', 'embrace', 'indulge', 'exude', 'radiate', 'treat yourself', 'say goodbye', 'say hello to',
+  'whether you', 'look and feel your best', 'turn heads', 'head-turning', 'stunning'];
+
+export const CTA_LINES = [
+  'Tap the link or scan the code to shop it.',
+  'Want it? Tap the link, or scan the code.',
+  "It's linked right here. Or just scan the code.",
+];
 
 // ── Lexicons for grounding ────────────────────────────────────────────────────────────────────
 const FABRICS = ['cotton', 'linen', 'polyester', 'spandex', 'elastane', 'silk', 'satin', 'wool', 'cashmere', 'rayon', 'viscose',
@@ -136,6 +162,7 @@ function hasBanned(s: string): string | null {
     if (re.test(t)) return w;
   }
   if (/no \w+ is perfect/i.test(s)) return 'no X is perfect';
+  for (const w of AI_TELLS) if (t.includes(w)) return `AI-sounding phrase "${w}"`;
   return null;
 }
 
@@ -190,7 +217,7 @@ export function extractFacts(p: ScrapedFashion): Fact[] {
   const facts: Fact[] = [];
   const seen = new Set<string>();
   const push = (text: string, kind?: FactKind) => {
-    const t = clip(stripEmojis(text).replace(/^[•\-–\s]+/, ''), 170);
+    const t = clip(stripEmojis(text).replace(/【([^】]{1,60})】\s*/g, '$1: ').replace(/\[([^\]]{1,60})\]\s*/g, '$1: ').replace(/^[•\-–\s]+/, ''), 170);
     if (t.length < 6) return;
     const key = t.toLowerCase().slice(0, 60);
     if (seen.has(key)) return;
@@ -209,6 +236,20 @@ export function extractFacts(p: ScrapedFashion): Fact[] {
   if (p.reviewsSummary) push(`Reviewers say: ${p.reviewsSummary}`, 'review');
   for (const r of (p.userReviewSnippets || []).slice(0, 4)) push(`A buyer wrote: "${clip(r, 140)}"`, 'review');
   return facts.slice(0, 28);
+}
+
+const POSITIVE = /\b(love|loved|soft|comfortable|comfy|compliments?|flattering|fits?|cute|gorgeous|beautiful|warm|cozy|quality|recommend|obsessed|favorite|favourite|true to size|stretchy|pockets?)\b/i;
+const NEGATIVE = /\b(return|returned|refund|cheap|disappoint|poor|bad|worst|small|tight|thin|see.?through|itchy|ripped|hole|smell|broke|not worth|wish|but|however|unfortunately|damn|shit|fuck)\b/i;
+
+/** Best short, positive, verbatim sentence from real reviews (code-picked, never AI-written). */
+export function pickReviewQuote(p: ScrapedFashion): string | undefined {
+  const sentences = (p.userReviewSnippets || []).flatMap((r) => clean(r).split(/(?<=[.!?])\s+/)).map((x) => x.replace(/^["'“]+|["'”]+$/g, '').trim());
+  const scored = sentences
+    .filter((x) => x.length >= 22 && x.length <= 110 && POSITIVE.test(x) && !NEGATIVE.test(x) && !/http|\$|amazon|seller|shipping|arrived|package/i.test(x))
+    .map((x) => ({ x, score: (x.match(new RegExp(POSITIVE.source, 'gi')) || []).length * 10 - Math.abs(60 - x.length) / 10 }))
+    .sort((a, b) => b.score - a.score);
+  const best = scored[0]?.x;
+  return best ? best.replace(/!+$/, '!').replace(/\.$/, '') : undefined;
 }
 
 /** Readable short name: drop brand-y first token when it is ALLCAPS gibberish, keep garment words. */
@@ -269,6 +310,11 @@ RULES
 - Pin titles: put the main search phrase first (e.g. "Ribbed Sweater Midi Dress Outfit for Fall Weddings"), <= 95 characters.
 - Pin descriptions: 2-3 natural sentences, 220-420 characters, include 2-3 search phrases naturally. No hashtags, no emojis, no disclosure (added later).
 - alt_text: literal description of what the pin shows for screen readers, <= 300 characters.
+- SOUND HUMAN, not like an AI ad: short, specific, a little casual (like a stylish friend texting). Use concrete details
+  (the fabric, the pockets, the length). Never use: ${AI_TELLS.slice(0, 22).join(', ')}.
+- You are a stylist curating finds. Never claim you own, wore or tested it ("I wore", "mine", "I tried").
+- VOICE lines are SPOKEN by a warm female voice: natural spoken English with contractions (I'd, it's, you'll), 5-11 words
+  each (the whole video must stay under 18 seconds), no hashtags, no emojis, no "POV". Same facts as the overlays, no new claims.
 
 Return ONLY this JSON:
 {"short_name":"<= 5 words, garment-focused, no brand codes",
@@ -279,7 +325,12 @@ Return ONLY this JSON:
  "pins":[{"title":"","description":"","alt_text":"","keywords":["5-8 Pinterest search phrases"]}],
  "boards":["up to 3 board keys, best match first"],
  "palette":"blush|champagne|sage|noir|mocha|sky",
- "hashtags":["3-5 hashtags"]}
+ "hashtags":["3-5 hashtags"],
+ "voice":{"hooks":["3 spoken openers matching the 3 hooks, e.g. 'Okay, this cardigan has pockets and it's so soft.'"],
+   "details":["4 spoken lines, one per detail"],
+   "style_summary":"one spoken line naming the 3 occasions",
+   "three_ways_intro":"e.g. 'Here are three ways I'd style this dress.'",
+   "looks":["3 spoken lines, one per styling look"]}}
 Give exactly 4 details, 3 styling lines and 4 pins (each pin a different angle: occasion, season, styling, the find itself).`;
 }
 
@@ -334,8 +385,35 @@ function bestSentence(sentences: string[], kind: FactKind, max = 72): string {
   const whole = ordered.find((s) => s.length <= max);
   if (whole) return whole;
   const first = ordered[0] || sentences[0] || '';
+  // Cut at a clause boundary ("…waist that makes…" → "…waist") rather than mid-thought.
+  const clause = first.match(new RegExp(`^(.{20,${max}}?)\\s+(?:that|which|while|so|because|making|allowing|ensuring|so that)\\b`, 'i'));
+  if (clause) return clause[1].replace(/[,;:\s]+$/, '');
   const commaCut = first.slice(0, max).split(/,\s/).slice(0, -1).join(', ');
   return commaCut.length > 24 ? commaCut : clip(first, max);
+}
+
+const VERB_END = /\b(features|makes|offers|provides|includes|is|are|has|have|gives|keeps|lets|with|and|the|a|an|your|for|that|which|of|to|in|on|it)$/i;
+
+/** Backup spoken line for a detail: friendly lead-in + the fact ("Feel the fabric, 95% polyester…"). */
+function spokenDetail(d: DetailLine): string {
+  const lead = /fabric|material/i.test(d.headline) ? 'Feel the fabric' : /size|fit/i.test(d.headline) ? 'The fit' : d.headline;
+  const sub = clean(d.sub).replace(/【[^】]*】\s*/g, '').replace(/^[A-Z][A-Za-z &]{1,24}:\s*/, '');
+  return spokenTrim(`${lead}, ${sub.charAt(0).toLowerCase()}${sub.slice(1)}`, 14);
+}
+
+/** A spoken line short enough to say in ~3 s: ≤ maxWords, cut at a clause/comma, never mid-thought. */
+export function spokenTrim(text: string, maxWords = 12): string {
+  let t = clean(text).replace(/【([^】]{1,60})】\s*/g, '').replace(/^[A-Z][A-Za-z &]{1,24}:\s*/, '').replace(/\s+/g, ' ').trim();
+  const words = t.split(' ');
+  if (words.length > maxWords) {
+    const head = words.slice(0, maxWords).join(' ');
+    const cut = head.match(/^(.{18,}?)(?:,|;|\s+(?:that|which|while|so|because|and|with)\b)/i);
+    t = (cut ? cut[1] : head).replace(/[,;:\s]+$/, '');
+  }
+  // Never end on a dangling word ("…fit that makes", "…dress features").
+  t = t.replace(/[.!?]+$/, '');
+  for (let i = 0; i < 4 && VERB_END.test(t) && t.split(' ').length > 3; i++) t = t.replace(/\s+\S+$/, '').replace(/[,;:\s]+$/, '');
+  return /[.!?]$/.test(t) ? t : `${t}.`;
 }
 
 function fallbackDetails(facts: Fact[]): DetailLine[] {
@@ -350,7 +428,7 @@ function fallbackDetails(facts: Fact[]): DetailLine[] {
     if (used.has(f.kind) && out.length < 3) continue; // one line per kind first
     const { label, sentences } = splitBullet(f.text);
     const sub = bestSentence(sentences, f.kind);
-    if (sub.length < 12) continue;
+    if (sub.length < 12 || sub.split(' ').length < 4 || VERB_END.test(sub)) continue;
     const headline = label && label.length <= 30 && !hasBanned(label) && !/flatter/i.test(label) ? label : head[f.kind];
     out.push({ headline, sub, factIds: [f.id] });
     used.add(f.kind);
@@ -410,11 +488,16 @@ export async function buildPinPack(input: BuildPackInput): Promise<PinPack> {
 
   let ai: any = null;
   if (input.aiCall && facts.length >= 2) {
+    const prompt = buildPrompt(product, facts, productType, seasonal);
     try {
-      const reply = await input.aiCall(buildPrompt(product, facts, productType, seasonal));
-      ai = parseJsonLoose(reply);
-    } catch (e: any) {
-      warnings.push(`AI copy failed, used house templates: ${e?.message || e}`);
+      ai = parseJsonLoose(await input.aiCall(prompt));
+    } catch (e1: any) {
+      try {
+        // Second try with a corrective note (a different prompt, so the AI cache can't replay the broken answer).
+        ai = parseJsonLoose(await input.aiCall(`${prompt}\n\nIMPORTANT: your previous reply was not valid JSON (${String(e1?.message || e1).slice(0, 80)}). Reply again with ONLY valid JSON. Use straight double quotes for keys and strings and never put a double quote inside a string.`));
+      } catch (e: any) {
+        warnings.push(`AI copy failed twice, used house templates: ${e?.message || e}`);
+      }
     }
   } else if (facts.length < 2) {
     warnings.push('Listing has fewer than 2 usable facts; overlays use generic styling copy. Review before posting.');
@@ -434,7 +517,7 @@ export async function buildPinPack(input: BuildPackInput): Promise<PinPack> {
 
   let hooks = (Array.isArray(ai?.hooks) ? ai.hooks : []).map((h: string) => gate(h, 60, 'hook')).filter(Boolean) as string[];
   const hookFallback = [
-    `POV: you found the ${productType} you'll wear on repeat`,
+    `POV: you found the ${productType} you'll actually reach for`,
     `The ${productType} that makes getting dressed easy`,
     `Would you wear this ${productType}?`,
   ];
@@ -501,6 +584,24 @@ export async function buildPinPack(input: BuildPackInput): Promise<PinPack> {
   const seed = [...input.id].reduce((a, c) => a + c.charCodeAt(0), 0);
   const palette: PaletteKey = ai?.palette && ai.palette in PALETTES ? ai.palette : paletteForProduct(lowerAll, seed);
 
+  // ── Voiceover lines (gated like overlays; derived from overlays when the model gave none) ──
+  const v = ai?.voice || {};
+  const vGate = (x: unknown, label: string, opts: { allowStyling?: boolean } = {}) => gate(String(x || '').replace(/\bpov:?\s*/i, ''), 140, label, opts);
+  const spokenHook = (h: string, i: number) => vGate(v.hooks?.[i], 'voice hook') || h.replace(/^POV:\s*/i, 'Okay, ').replace(/\?$/, '?');
+  const contract = (x: string) => x.replace(/I would/g, "I'd").replace(/it is/gi, (m) => (m[0] === 'I' ? "It's" : "it's")).replace(/you will/gi, (m) => (m[0] === 'Y' ? "You'll" : "you'll")).replace(/do not/g, "don't");
+  const sentence = (x: string) => contract(/[.!?]$/.test(x) ? x : `${x}.`);
+  const occList = styling.map((x) => x.occasion.toLowerCase());
+  const voice: VoiceLines = {
+    hooks: hooks.slice(0, 3).map((h, i) => sentence(spokenTrim(spokenHook(h, i)))),
+    details: details.map((d, i) => sentence((vGate(v.details?.[i], 'voice detail') ? spokenTrim(vGate(v.details?.[i], 'voice detail')!, 14) : spokenDetail(d)))),
+    styleSummary: sentence(spokenTrim(vGate(v.style_summary, 'voice style', { allowStyling: true }) || `Wear it for ${occList.slice(0, -1).join(', ')}, or ${occList[occList.length - 1]}`)),
+    threeWaysIntro: sentence(vGate(v.three_ways_intro, 'voice intro') || `Here are three ways I'd style this ${productType}`),
+    looks: styling.map((st, i) => sentence(spokenTrim(vGate(v.looks?.[i], 'voice look', { allowStyling: true }) || `For ${st.occasion.toLowerCase()}, ${st.line.charAt(0).toLowerCase()}${st.line.slice(1)}`))),
+    quoteIntro: 'And one reviewer said,',
+    cta: CTA_LINES[[...input.id].reduce((a, c) => a + c.charCodeAt(0), 0) % CTA_LINES.length],
+  };
+  const reviewQuote = pickReviewQuote(product);
+
   return {
     id: input.id,
     asin: input.asin,
@@ -520,5 +621,22 @@ export async function buildPinPack(input: BuildPackInput): Promise<PinPack> {
     hashtags,
     warnings,
     source: ai ? 'ai' : 'fallback',
+    voice,
+    reviewQuote,
+  };
+}
+
+/** Voice lines for packs made before voiceovers existed (derived from their overlays, no AI call). */
+export function deriveVoice(pack: PinPack): VoiceLines {
+  const sentence = (x: string) => (/[.!?]$/.test(x) ? x : `${x}.`);
+  const occ = pack.styling.map((x) => x.occasion.toLowerCase());
+  return {
+    hooks: pack.hooks.map((h) => spokenTrim(h.replace(/^POV:\s*/i, 'Okay, '))),
+    details: pack.details.map((d) => spokenDetail(d)),
+    styleSummary: sentence(`Style it for ${occ.slice(0, -1).join(', ')}, or ${occ[occ.length - 1] || 'every day'}`),
+    threeWaysIntro: `Here are three ways I'd style this ${pack.productType}.`,
+    looks: pack.styling.map((st) => spokenTrim(`For ${st.occasion.toLowerCase()}, ${st.line.charAt(0).toLowerCase()}${st.line.slice(1)}`)),
+    quoteIntro: 'And one reviewer said,',
+    cta: CTA_LINES[[...pack.id].reduce((a, c) => a + c.charCodeAt(0), 0) % CTA_LINES.length],
   };
 }
