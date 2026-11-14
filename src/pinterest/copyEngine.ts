@@ -21,6 +21,7 @@ export interface ScrapedFashion {
   userReviewSnippets?: string[];
   mainImages?: { src: string; alt?: string }[];
   customerPhotos?: { src: string }[];
+  variations?: { sizes?: string[]; colors?: string[]; selectedColor?: string };
 }
 
 export type FactKind = 'fabric' | 'fit' | 'feature' | 'care' | 'occasion' | 'review' | 'other';
@@ -48,6 +49,8 @@ export interface VoiceLines {
   reveal?: string;        // "Meet the …" line (longer story videos)
   feel?: string;          // how it feels to wear / see it from every angle
   recap?: string;         // the top reasons, summed up before the end card
+  fit?: string;           // spoken fit / sizes line
+  forYou?: string;        // "If you …, this one's for you."
 }
 
 export interface PinPack {
@@ -72,6 +75,13 @@ export interface PinPack {
   voice?: VoiceLines;
   /** Verbatim sentence from a real Amazon review (never written by AI). */
   reviewQuote?: string;
+  /** Size and colour options shown on the listing (scraped, never AI). */
+  sizes?: string[];
+  colors?: string[];
+  selectedColor?: string;
+  /** "It's for you if…" overlay lines and one honest buying note. */
+  forYou?: string[];
+  goodToKnow?: string;
 }
 
 /** Phrases that make copy sound machine-written. Dropped from overlays, voice and pin copy. */
@@ -337,7 +347,11 @@ Return ONLY this JSON:
    "looks":["3 spoken lines, one per styling look"],
    "reveal":"spoken line introducing it by name, e.g. 'Meet the ribbed midi dress you'll want to live in.'",
    "feel":"one spoken line about wearing it, from the facts, e.g. 'It's soft and stretchy, so it moves with you all day.'",
-   "recap":"one spoken line summing up the top 3 reasons from the facts, e.g. 'Soft knit, real pockets, and a length that works anywhere.'"}}
+   "recap":"one spoken line summing up the top 3 reasons from the facts, e.g. 'Soft knit, real pockets, and a length that works anywhere.'",
+   "fit":"one spoken line about the fit and length from the facts, e.g. 'It's a relaxed fit that falls just below the knee.'",
+   "for_you":"one spoken line telling her who it's for, e.g. 'If you want cozy but still put-together, this one's for you.'"},
+ "for_you":["3 overlay lines <= 7 words that help her decide it's for her, from facts and occasions, e.g. 'You want cozy, not frumpy'"],
+ "good_to_know":"one honest, useful buying note taken from the facts (fit, care, length, lining), <= 12 words, e.g. 'Slim fit through the body and sleeves'. No advice the facts don't support."}
 Give exactly 4 details, 3 styling lines and 4 pins (each pin a different angle: occasion, season, styling, the find itself).`;
 }
 
@@ -418,8 +432,10 @@ export function spokenTrim(text: string, maxWords = 12): string {
     t = (cut ? cut[1] : head).replace(/[,;:\s]+$/, '');
   }
   // Never end on a dangling word ("…fit that makes", "…dress features").
+  const cut = words.length > maxWords;
   t = t.replace(/[.!?]+$/, '');
-  for (let i = 0; i < 4 && VERB_END.test(t) && t.split(' ').length > 3; i++) t = t.replace(/\s+\S+$/, '').replace(/[,;:\s]+$/, '');
+  // Only a line WE shortened can end mid-thought (an untouched "…reach for." is fine).
+  for (let i = 0; cut && i < 4 && VERB_END.test(t) && t.split(' ').length > 3; i++) t = t.replace(/\s+\S+$/, '').replace(/[,;:\s]+$/, '');
   return /[.!?]$/.test(t) ? t : `${t}.`;
 }
 
@@ -595,7 +611,7 @@ export async function buildPinPack(input: BuildPackInput): Promise<PinPack> {
   const v = ai?.voice || {};
   const vGate = (x: unknown, label: string, opts: { allowStyling?: boolean } = {}) => gate(String(x || '').replace(/\bpov:?\s*/i, ''), 140, label, opts);
   const spokenHook = (h: string, i: number) => vGate(v.hooks?.[i], 'voice hook') || h.replace(/^POV:\s*/i, 'Okay, ').replace(/\?$/, '?');
-  const contract = (x: string) => x.replace(/I would/g, "I'd").replace(/it is/gi, (m) => (m[0] === 'I' ? "It's" : "it's")).replace(/you will/gi, (m) => (m[0] === 'Y' ? "You'll" : "you'll")).replace(/do not/g, "don't");
+  const contract = (x: string) => x.replace(/\bI would\b/g, "I'd").replace(/\bit is\b/gi, (m) => (m[0] === 'I' ? "It's" : "it's")).replace(/\byou will\b/gi, (m) => (m[0] === 'Y' ? "You'll" : "you'll")).replace(/\bdo not\b/g, "don't");
   const sentence = (x: string) => contract(/[.!?]$/.test(x) ? x : `${x}.`);
   const occList = styling.map((x) => x.occasion.toLowerCase());
   const voice: VoiceLines = {
@@ -606,11 +622,20 @@ export async function buildPinPack(input: BuildPackInput): Promise<PinPack> {
     looks: styling.map((st, i) => sentence(spokenTrim(vGate(v.looks?.[i], 'voice look', { allowStyling: true }) || `For ${st.occasion.toLowerCase()}, ${st.line.charAt(0).toLowerCase()}${st.line.slice(1)}`))),
     quoteIntro: 'And one reviewer said,',
     cta: CTA_LINES[[...input.id].reduce((a, c) => a + c.charCodeAt(0), 0) % CTA_LINES.length],
-    reveal: sentence(spokenTrim(vGate(v.reveal, 'voice reveal') || `Meet the ${shortName.toLowerCase()}`, 14)),
+    reveal: sentence(spokenTrim(revealLine(vGate(v.reveal, 'voice reveal'), shortName, product.productTitle), 14)),
     feel: (() => { const x = vGate(v.feel, 'voice feel'); return x ? sentence(spokenTrim(x, 14)) : undefined; })(),
     recap: (() => { const x = vGate(v.recap, 'voice recap'); return x ? sentence(spokenTrim(x, 14)) : undefined; })(),
   };
   const reviewQuote = pickReviewQuote(product);
+  const forYou = (Array.isArray(ai?.for_you) ? ai.for_you : []).map((x: string) => gate(x, 44, 'for you', { allowStyling: true })).filter(Boolean).slice(0, 3) as string[];
+  const goodToKnow = gate(ai?.good_to_know, 80, 'good to know') || undefined;
+  const fitV = vGate(v.fit, 'voice fit');
+  const forYouV = vGate(v.for_you, 'voice for you', { allowStyling: true });
+  if (fitV) voice.fit = sentence(spokenTrim(fitV, 14));
+  if (forYouV) voice.forYou = sentence(spokenTrim(forYouV, 14));
+  const vars = product.variations || {};
+  const sizes = cleanOptions(vars.sizes, 14, 24);
+  const colors = cleanOptions(vars.colors, 24, 40);
 
   return {
     id: input.id,
@@ -633,7 +658,76 @@ export async function buildPinPack(input: BuildPackInput): Promise<PinPack> {
     source: ai ? 'ai' : 'fallback',
     voice,
     reviewQuote,
+    sizes: sizes.length ? sizes : undefined,
+    colors: colors.length ? colors : undefined,
+    selectedColor: clean(vars.selectedColor || '') || undefined,
+    forYou: forYou.length ? forYou : undefined,
+    goodToKnow,
   };
+}
+
+/** "Meet the …" must use the short name, never the full Amazon title (brand codes, "Women's", sizes…). */
+function revealLine(ai: string | null, shortName: string, title: string): string {
+  const fallback = `Meet the ${shortName.toLowerCase()}`;
+  if (!ai) return fallback;
+  const words = ai.split(/\s+/);
+  const titleWords = new Set(clean(title).toLowerCase().split(/\s+/));
+  // 4+ consecutive title words = the model pasted the listing title.
+  let run = 0, maxRun = 0;
+  for (const w of words) { run = titleWords.has(w.toLowerCase().replace(/[.,!?]$/, '')) ? run + 1 : 0; maxRun = Math.max(maxRun, run); }
+  if (words.length > 12 || maxRun >= 4 || /women'?s|\bfor women\b/i.test(ai)) return fallback;
+  return ai;
+}
+
+function cleanOptions(list: unknown, max: number, maxLen: number): string[] {
+  if (!Array.isArray(list)) return [];
+  return Array.from(new Set(list.map((x) => clean(String(x)).replace(/^select\s+/i, '')).filter((x) => x && x.length <= maxLen && !/^(select|choose)/i.test(x)))).slice(0, max);
+}
+
+// ── Buyer questions: will it fit, which colour, is it for me ───────────────────────────────────
+export interface BuyerInfo {
+  sizes: string[];
+  sizeRange: string | null;    // "S – 2XL"
+  fitHeadline: string | null;  // "Slim fit"
+  fitText: string | null;      // fit fact sentence
+  fitWord: string | null;      // slim / relaxed / oversized …
+  colors: string[];
+  selectedColor: string | null;
+  forYou: string[];
+  goodToKnow: string | null;
+  fitInDetails: boolean;       // a detail scene already covers the fit fact
+  fitFactId: string | null;
+}
+
+const FIT_WORDS = ['slim', 'relaxed', 'oversized', 'loose', 'fitted', 'bodycon', 'regular', 'straight', 'flowy', 'stretchy', 'true to size'];
+
+export function buyerInfo(pack: PinPack): BuyerInfo {
+  const sizes = pack.sizes || [];
+  let sizeRange: string | null = sizes.length >= 2 ? `${sizes[0]} – ${sizes[sizes.length - 1]}` : sizes[0] || null;
+  if (!sizeRange) {
+    for (const f of pack.facts) {
+      const m = f.text.match(/\bsizes?\s*:?\s*([A-Z0-9]{1,4}X{0,3}L?)\s*(?:to|-|–)\s*([0-9]?X{0,3}L|[A-Z0-9]{1,4})\b/i);
+      if (m) { sizeRange = `${m[1].toUpperCase()} – ${m[2].toUpperCase()}`; break; }
+    }
+  }
+  const fitFact = pack.facts.find((f) => f.kind === 'fit');
+  const split = fitFact ? fitFact.text.match(/^(.{3,30}?)\s*[:—–-]\s+(.+)$/) : null;
+  let fitBody = split ? split[2] : fitFact?.text || '';
+  for (let i = 0; i < 3; i++) fitBody = fitBody.replace(/^[A-Za-z][A-Za-z &-]{2,24}:\s*/, ''); // "Fit: SLIM FIT: Fitted…" → "Fitted…"
+  const fitText = fitFact ? clip(fitBody.replace(/\.$/, ''), 90) : null;
+  const corpus = pack.facts.map((f) => f.text.toLowerCase()).join(' ');
+  const fitWord = FIT_WORDS.find((w) => corpus.includes(w)) || null;
+  const fitHeadline = split && split[1].length <= 26 ? titleCase(split[1].toLowerCase()) : fitWord ? `${fitWord[0].toUpperCase()}${fitWord.slice(1)} fit` : null;
+  const fitInDetails = !!fitFact && pack.details.some((d) => d.factIds.includes(fitFact.id));
+  const occ = pack.styling.map((s) => s.occasion.toLowerCase());
+  const forYou = pack.forYou?.length ? pack.forYou : [
+    `You want an easy, put-together ${pack.productType}`,
+    occ.length >= 2 ? `You have ${occ[0]} and ${occ[1]} plans` : 'You like pieces you can wear a lot',
+    fitWord ? `You love a ${fitWord} fit` : 'You like simple, pretty details',
+  ];
+  const care = pack.facts.find((f) => f.kind === 'care');
+  const goodToKnow = pack.goodToKnow || (care ? clip(care.text.replace(/^[^:]{2,24}:\s*/, ''), 70) : fitText && !fitInDetails ? fitText : null);
+  return { sizes, sizeRange, fitHeadline, fitText, fitWord, colors: pack.colors || [], selectedColor: pack.selectedColor || null, forYou, goodToKnow, fitInDetails, fitFactId: fitFact?.id || null };
 }
 
 /** Voice lines for packs made before voiceovers existed (derived from their overlays, no AI call). */

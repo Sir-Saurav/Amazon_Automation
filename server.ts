@@ -3293,6 +3293,8 @@ async function startServer() {
 
         // Extract image URLs
         const imgRegex = /https:\/\/[^"'\s\)\\]+?(?:media-amazon|images-amazon)\.com\/images\/I\/[^"'\s\)\\]+?\.(?:jpg|jpeg|png|webp)/gi;
+      // Size / colour options shown on the listing (Pinterest "will it fit / which colour" scenes).
+      const variations: { sizes: string[]; colors: string[]; selectedColor: string } = { sizes: [], colors: [], selectedColor: '' };
         const rawImgs = jinaMarkdown.match(imgRegex) || [];
         const uniqueRaw = Array.from(new Set(rawImgs)).filter(u => 
           !u.includes('sprite') && !u.includes('icon') && !u.includes('logo') && !u.includes('play-icon') && !u.includes('transparent-pixel')
@@ -3442,6 +3444,32 @@ async function startServer() {
 
         // ── SCRAPE REAL CUSTOMER REVIEW PHOTOS (Verified Buyer Unboxing / Hands-on) ──
         const customerPhotoSelectors = [
+        // Variation options: twister JSON first, then the visible size/colour pickers.
+        try {
+          const clean = (x: unknown) => String(x ?? '').replace(/\s+/g, ' ').trim();
+          const vm = html.match(/"variationValues"\s*:\s*(\{[^{}]*\})/);
+          if (vm) {
+            const v = JSON.parse(vm[1]);
+            variations.sizes = (v.size_name || v.size || []).map(clean).filter(Boolean);
+            variations.colors = (v.color_name || v.color || []).map(clean).filter(Boolean);
+          }
+          if (!variations.sizes.length) {
+            $('#native_dropdown_selected_size_name option, #variation_size_name li, [id^="inline-twister-row-size_name"] li').each((_, el) => {
+              const t = clean($(el).attr('data-a-html-content') || $(el).attr('title')?.replace(/^Click to select\s*/i, '') || $(el).find('.swatch-title-text, .a-button-text').first().text() || $(el).text());
+              if (t && t.length <= 24 && !/^select$/i.test(t)) variations.sizes.push(t);
+            });
+          }
+          if (!variations.colors.length) {
+            $('#variation_color_name li img, [id^="inline-twister-row-color_name"] li img').each((_, el) => {
+              const t = clean($(el).attr('alt'));
+              if (t && t.length <= 40) variations.colors.push(t);
+            });
+          }
+          variations.selectedColor = clean($('#variation_color_name .selection').first().text() || $('[id^="inline-twister-expanded-dimension-text-color_name"]').first().text());
+          variations.sizes = Array.from(new Set(variations.sizes)).slice(0, 14);
+          variations.colors = Array.from(new Set(variations.colors)).slice(0, 24);
+        } catch { /* optional */ }
+
           'div[data-hook="cr-media-desktop"] img',
           'div#cr-media-desktop-view img',
           'div.review-image-tile img',
@@ -3705,6 +3733,7 @@ async function startServer() {
       return res.json({ text: cachedResp.text, provider: cachedResp.provider, model: cachedResp.model, cached: true });
     }
 
+        variations,
     const providers = buildAiProviders();
     const ordered = orderAiProviders(provider, providers);
 

@@ -90,7 +90,7 @@ Design rules built in:
 
 ## 3a. What's in every video (and why it doesn't look AI-made)
 
-**Every video is a 35–45 s story (9–10 scenes), built so she pictures herself in it:**
+**Every video is a 40–55 s story (9–11 scenes) that answers what a shopper needs to know before buying, so she finishes thinking "yes, this is for me":**
 
 | Beat | What she sees and hears | Why |
 |---|---|---|
@@ -101,7 +101,14 @@ Design rules built in:
 | Where to wear it | Occasions + pairings (3 looks, a polaroid board or a styling panel) | She imagines the moment she wears it |
 | Every angle | One big frame flipping through the gallery, thumbnails lighting up | Answers "what does the back look like?" |
 | Why you'll love it / Which one's you? | Three reasons ticked by hand, or the 3 looks side by side with "tell me in the comments" | Recap before the ask; comments help reach |
-| End card | Arch photo, name, cute QR, "save this … tap the link or scan the code" | Saves are Pinterest's strongest signal, then clicks |
+| Size & fit | Every listed size as a chip (XS–XXL…), the fit in plain words, photo with a drawn tape measure | "Will it fit me?" is the #1 reason fashion shoppers hesitate |
+| Pick your colour | A real swatch for every listed colour, the one shown circled by hand | "Does it come in my colour?" — answered before she clicks |
+| It's for you if… | 3 lines she recognises herself in + an honest *Good to know* sticky note (fit, care, length) | Honesty builds trust; she decides inside the video |
+| End card | Arch photo, name, cute QR, "save this … tap the link or scan the code", soft bokeh | Saves are Pinterest's strongest signal, then clicks |
+
+Extra touches: outfit-formula chips on each look ("the sweater dress + knee-high boots + chunky scarf"), a rotating *BelleBliss pick* stamp on the reveal, drifting bokeh light. Sizes and colours come from the listing's own size/colour pickers (scraped, never written by AI); a scene is skipped when the listing doesn't answer that question. No star ratings or prices are shown: they change, and a stale one in a video can't be updated.
+
+**The link and the QR:** you never paste an affiliate link. The studio builds it from the product's ASIN and your tag (`AMAZON_ASSOCIATE_TAG` in .env, default `saurav80600-20`): `https://www.amazon.com/dp/<ASIN>?tag=saurav80600-20`. The same link is the pin's clickable link, the "Shop it here" line and the QR code. If a pasted URL has no ASIN, your tag is still forced onto it.
 
 The four designs (Editorial, Style it 3 ways, Moodboard, Close-up) use the same story with different scene styles, so four videos of one product never look alike. A soft background track sits under the voice. Your own tracks in `channel_assets/bellebliss/music/` always win; with the folder empty, the studio generates a calm music-box/pad bed (*Soft background music* toggle). Audio is mastered to about −15 LUFS, encoded H.264 High + AAC 192 kbps.
 

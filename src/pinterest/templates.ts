@@ -16,7 +16,7 @@
  *  - no prices (they change daily, and Amazon forbids stale prices).
  */
 import { BRAND, PALETTES, type Palette } from './brand';
-import { deriveVoice, type PinPack, type DetailLine, type StylingLine } from './copyEngine';
+import { deriveVoice, buyerInfo, type BuyerInfo, type PinPack, type DetailLine, type StylingLine } from './copyEngine';
 
 export interface RenderImage {
   dataUrl: string;
@@ -186,6 +186,8 @@ body{font-family:'Jost','Segoe UI',sans-serif}
 @keyframes stickerIn{0%{opacity:0;transform:scale(.6) rotate(-9deg)}60%{opacity:1;transform:scale(1.05) rotate(2deg)}100%{opacity:1;transform:scale(1) rotate(-1.5deg)}}
 @keyframes twinkle{0%,100%{opacity:.25;transform:scale(.8)}50%{opacity:1;transform:scale(1.15)}}
 @keyframes slideL{from{opacity:0;transform:translateX(70px)}to{opacity:1;transform:none}}
+@keyframes floatUp{0%{opacity:0;transform:translateY(0)}20%{opacity:1}100%{opacity:0;transform:translateY(-420px)}}
+@keyframes spin{to{transform:rotate(360deg)}}
 @keyframes capIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 `;
 }
@@ -351,7 +353,7 @@ function lifestyle(I: RenderImage[], skip = -1): RenderImage | undefined {
 // A 35-45 s story built like a stylish friend's recommendation, so she can picture herself in it:
 // hook (desire) → meet it → what it feels like (details) → a real buyer → where she'd wear it →
 // why she'll love it → save it / shop it. The plan drives BOTH the voiceover and the scenes.
-export type BeatKind = 'hook' | 'reveal' | 'detail' | 'quote' | 'look' | 'style' | 'gallery' | 'checklist' | 'triptych' | 'end';
+export type BeatKind = 'hook' | 'reveal' | 'detail' | 'quote' | 'look' | 'style' | 'gallery' | 'checklist' | 'triptych' | 'fit' | 'colors' | 'foryou' | 'end';
 export interface Beat { kind: BeatKind; i: number; voice: string; min: number }
 
 const PICK_ONE = ['So which look is yours? One, two, or three?', 'Which one would you wear first? One, two, or three?', 'Okay, tell me. One, two, or three?'];
@@ -372,25 +374,39 @@ export function storyPlan(key: VideoTemplateKey, pack: PinPack, variant: number)
   const hasQ = !!quote;
   const Q = (fallbackDetail: number) => (hasQ ? B('quote', quote, 4.0) : D(fallbackDetail));
   const L = (i: number) => B('look', v.looks[i] || '', 3.0, i);
-  let beats: Beat[];
+  // Buyer questions (will it fit / which colour / is it for me) — only when the listing answers them.
+  const info = buyerInfo(pack);
+  const hasFit = info.sizes.length >= 2 || (!!info.fitText && !info.fitInDetails);
+  const fitVoice = v.fit && !info.fitInDetails ? v.fit
+    : info.sizeRange ? `It comes in sizes ${info.sizeRange.replace(' – ', ' to ')}${info.fitWord ? `, with a ${info.fitWord} fit` : ''}.`
+    : v.fit || (info.fitText ? `The fit: ${info.fitText.charAt(0).toLowerCase()}${info.fitText.slice(1)}.` : '');
+  const named = info.colors.filter((c) => c.length <= 16).slice(0, 3);
+  const colorVoice = `It comes in ${info.colors.length} colours${named.length >= 2 ? `, like ${named.slice(0, -1).join(', ')} and ${named[named.length - 1]}` : ''}.`;
+  const F = hasFit && fitVoice ? B('fit', fitVoice, 3.6) : null;
+  const C = info.colors.length >= 2 ? B('colors', colorVoice, 3.8) : null;
+  const Y = B('foryou', v.forYou || "If that sounds like you, this one's for you.", 4.4);
+  let raw: (Beat | null)[];
   switch (key) {
     case 'threeways':
-      beats = [B('hook', v.threeWaysIntro, 3.0), B('reveal', pick(v.hooks, variant), 3.2), D(0), L(0), L(1), L(2), Q(1), B('gallery', feel, 3.6), B('triptych', pick(PICK_ONE, variant), 3.6)];
+      raw = [B('hook', v.threeWaysIntro, 3.0), B('reveal', pick(v.hooks, variant), 3.2), D(0), F, L(0), L(1), L(2), hasQ ? Q(1) : null, C, B('triptych', pick(PICK_ONE, variant), 3.6), Y];
       break;
     case 'moodboard':
-      beats = [B('hook', pick(v.hooks, variant + 1), 3.2), D(0), D(1), B('reveal', reveal, 3.4), Q(2), hasQ ? D(2) : D(3), B('style', v.styleSummary, 3.8), B('gallery', feel, 3.6), B('checklist', recap, 3.8)];
+      raw = [B('hook', pick(v.hooks, variant + 1), 3.2), D(0), D(1), B('reveal', reveal, 3.4), Q(2), F, C, B('style', v.styleSummary, 3.8), B('gallery', feel, 3.6), Y];
       break;
     case 'details':
-      beats = [B('hook', pick(v.hooks, variant + 2), 3.2), B('reveal', reveal, 3.4), D(0), D(1), D(2), Q(3), B('gallery', feel, 3.6), B('style', v.styleSummary, 3.8), B('checklist', recap, 3.8)];
+      raw = [B('hook', pick(v.hooks, variant + 2), 3.2), B('reveal', reveal, 3.4), D(0), D(1), D(2), F, Q(3), B('gallery', feel, 3.6), C, Y];
       break;
     default:
-      beats = [B('hook', pick(v.hooks, variant), 3.2), B('reveal', reveal, 3.2), D(0), D(1), Q(2), hasQ ? D(2) : D(3), B('style', v.styleSummary, 3.6), B('checklist', recap, 3.8)];
+      raw = [B('hook', pick(v.hooks, variant), 3.2), B('reveal', reveal, 3.2), D(0), D(1), F, Q(2), C, B('style', v.styleSummary, 3.6), Y];
   }
+  let beats = raw.filter((x): x is Beat => !!x);
+  // With a size & fit scene, a detail scene about the same fit fact would repeat it.
+  if (F && info.fitFactId) beats = beats.filter((b) => b.kind !== 'detail' || !pack.details[b.i]?.factIds.includes(info.fitFactId!));
   // Drop detail beats the listing can't fill (thin listings) rather than repeating a line.
   beats = beats.filter((b) => b.kind !== 'detail' || (b.i < nDet && b.voice));
   beats.push(B('end', cta, 5.6));
   // Spoken questions end with "?" (older packs sometimes stored "Do you need ….").
-  for (const b of beats) if (/^(do|does|did|is|are|would|could|can|have|what|who|why|how|which|ever)/i.test(b.voice) && /.$/.test(b.voice) && !/[,]/.test(b.voice)) b.voice = b.voice.replace(/.$/, '?');
+  for (const b of beats) if (/^(do|does|did|is|are|would|could|can|have|what|who|why|how|which|ever|looking for)\b/i.test(b.voice) && /\.$/.test(b.voice) && !/,/.test(b.voice)) b.voice = b.voice.replace(/\.$/, '?');
   return beats;
 }
 
@@ -480,6 +496,8 @@ function revealScene(ctx: TemplateCtx, p: Palette, img: RenderImage | undefined,
       <div class="abs center script onphoto" style="top:1200px;font-size:120px;line-height:1;color:${p.onPhoto};animation:${a('riseSm', 0.7, s + 0.25)}">meet the</div>
       <div class="abs center serif onphoto" style="top:1330px;padding:0 70px;font-size:${fit(name, 100, 16)}px;line-height:1.04;color:${p.onPhoto};font-weight:500">${words(name, s + 0.5, 0.07)}</div>
       ${underline(p.onPhoto, 330, 1560, 420, s + 1.1)}
+      ${brandStamp(p, 830, 190, s + 0.6, true)}
+      ${bokeh(s + 0.2, e - s, 1)}
     </div>`;
   }
   return `<div class="scene" style="animation:${sceneAnim(s, e, kind)}">
@@ -490,6 +508,7 @@ function revealScene(ctx: TemplateCtx, p: Palette, img: RenderImage | undefined,
     <div class="abs center serif" style="top:1470px;padding:0 70px;font-size:${fit(name, 92, 18)}px;line-height:1.04;font-weight:500">${words(name, s + 0.5, 0.07)}</div>
     <div class="abs" style="top:190px;left:120px;font-size:46px;color:${p.accent};animation:twinkle 1.7s ease-in-out ${r2(s + 0.8)}s infinite">✦</div>
     <div class="abs" style="top:330px;left:900px;font-size:34px;color:${p.accent};animation:twinkle 1.4s ease-in-out ${r2(s + 1.1)}s infinite">✧</div>
+    ${brandStamp(p, 800, 1080, s + 0.6)}
   </div>`;
 }
 
@@ -546,7 +565,9 @@ function lookScene(ctx: TemplateCtx, p: Palette, st: StylingLine, i: number, img
     <div class="abs label" style="top:230px;left:100px;color:${p.accent};animation:${a('riseSm', 0.6, s + 0.05)}">Look 0${i + 1}</div>
     <div class="abs serif" style="top:280px;left:96px;right:330px;font-size:${fit(st.occasion, 120, 9)}px;line-height:1;font-weight:500">${words(st.occasion, s + 0.1, 0.06, { highlight: `${p.accent}44` })}</div>
     <div class="abs serif" style="top:450px;left:100px;right:120px;font-style:italic;font-size:${fit(st.line, 54, 36)}px;line-height:1.15;color:${p.soft};animation:${a('riseSm', 0.8, s + 0.45)}">${esc(st.line)}</div>
-    ${photo(img, { box: { x: 100, y: 660, w: 880, h: 1010 }, shape: 'round', radius: 30, photoBg: photoBgFor(p), enter: a('revealUp', 0.9, s, EASE), kb: { start: s, dur: e - s + 0.6, s0: 1.12, s1: 1.02, y0: 20, y1: 0 } })}
+    ${photo(img, { box: { x: 100, y: formulaItems(st.line).length ? 730 : 660, w: 880, h: formulaItems(st.line).length ? 940 : 1010 }, shape: 'round', radius: 30, photoBg: photoBgFor(p), enter: a('revealUp', 0.9, s, EASE), kb: { start: s, dur: e - s + 0.6, s0: 1.12, s1: 1.02, y0: 20, y1: 0 } })}
+    ${(() => { const items = formulaItems(st.line); if (!items.length) return ''; const chip = (t: string, hi: boolean, d: number) => `<div style="padding:12px 22px;border-radius:30px;background:${hi ? p.accent : '#FFFDF8'};color:${hi ? '#FFFDF8' : '#3A2A28'};font:500 26px 'Jost',sans-serif;box-shadow:0 4px 12px rgba(0,0,0,.10);white-space:nowrap;animation:${a('popIn', 0.35, d)}">${esc(t)}</div>`;
+      return `<div class="abs" style="top:640px;left:100px;right:100px;display:flex;flex-wrap:nowrap;gap:10px;align-items:center;overflow:hidden">${chip(`the ${ctx.pack.productType}`, true, s + 0.7)}${items.map((it, j) => `<span style="font:500 34px 'Jost';color:${p.accent};animation:${a('popIn', 0.3, s + 0.8 + j * 0.15)}">+</span>${chip(it, false, s + 0.85 + j * 0.15)}`).join('')}</div>`; })()}
     <div class="abs" style="top:1720px;left:100px;width:880px;display:flex;gap:16px">${[0, 1, 2].map((k) => `<div style="flex:1;height:6px;border-radius:6px;background:${k <= i ? p.accent : p.bg2}"></div>`).join('')}</div>
   </div>`;
 }
@@ -645,6 +666,128 @@ function triptychScene(ctx: TemplateCtx, p: Palette, pics: (RenderImage | undefi
   </div>`;
 }
 
+// ── buyer-question scenes: will it fit, which colour, is it for me ─────────────────────────
+
+/** Fashion colour names → swatch colours (patterns get a two-tone swatch). Unknown names use the palette. */
+const COLOR_WORDS: Array<[RegExp, string]> = [
+  [/leopard|cheetah/, 'linear-gradient(135deg,#C89B5E 0 30%,#3A2A1E 30% 40%,#C89B5E 40% 70%,#3A2A1E 70% 80%,#C89B5E 80%)'],
+  [/floral|flower|print/, 'radial-gradient(circle at 30% 30%,#F2A7B5 0 18%,transparent 19%),radial-gradient(circle at 70% 65%,#F7D27A 0 16%,transparent 17%),#8DAA91'],
+  [/stripe/, 'repeating-linear-gradient(90deg,#F5EFE6 0 8px,#2E3A59 8px 14px)'],
+  [/plaid|check/, 'repeating-linear-gradient(0deg,rgba(120,30,40,.6) 0 6px,transparent 6px 14px),repeating-linear-gradient(90deg,rgba(120,30,40,.6) 0 6px,#E9DCC8 6px 14px)'],
+  [/black|onyx|jet/, '#1E1B1A'], [/charcoal/, '#3B3B3D'], [/(dark|heather) gr[ae]y/, '#5E5E62'], [/gr[ae]y|grey|silver|ash/, '#A7A6A8'],
+  [/off.?white|ivory|cream|vanilla|ecru/, '#F3EBDD'], [/white|snow/, '#FAFAF7'], [/oatmeal|oat|sand|nude/, '#D9C7AE'], [/beige|khaki|stone|taupe/, '#C8B49A'],
+  [/camel|caramel|tan|toffee/, '#B98A57'], [/hazel|mocha|coffee|cocoa|chocolate|brown|espresso/, '#6B4A35'], [/rust|cinnamon|terracotta|brick/, '#A9532E'],
+  [/burgundy|wine|maroon|merlot|claret/, '#6E1F2E'], [/red|cherry|scarlet/, '#B3262E'], [/hot pink|fuchsia|magenta/, '#D1307A'], [/blush|light pink|baby pink/, '#F1C6C6'],
+  [/pink|rose/, '#E39AA6'], [/mauve|dusty/, '#B88A92'], [/lavender|lilac/, '#C3B1DA'], [/purple|plum|violet|grape/, '#6D3F7A'],
+  [/navy|midnight/, '#1F2A44'], [/royal|cobalt/, '#2C4BA0'], [/sky|light blue|baby blue|powder/, '#A9C8E6'], [/denim|blue/, '#4F6F96'],
+  [/teal|turquoise/, '#2E7C7B'], [/mint/, '#B5DDC8'], [/sage/, '#A8B79A'], [/olive|army|khaki green/, '#6F7046'], [/emerald|hunter|dark green|forest/, '#24563F'], [/green/, '#4D8B5C'],
+  [/mustard|ochre/, '#C9A13B'], [/yellow|lemon|butter/, '#F0D67A'], [/apricot|peach/, '#F2B38E'], [/coral/, '#EE7F6B'], [/orange/, '#E07B39'], [/gold|champagne/, '#CBAE76'],
+];
+function swatchFor(name: string, p: Palette): string {
+  const n = name.toLowerCase();
+  for (const [re, c] of COLOR_WORDS) if (re.test(n)) return c;
+  return p.bg2;
+}
+
+/** Soft out-of-focus light dots drifting upwards (used on the reveal and the end card). */
+function bokeh(start: number, dur: number, seed: number, color = 'rgba(255,236,214,.55)'): string {
+  let out = '';
+  for (let i = 0; i < 9; i++) {
+    const r = ((seed * 31 + i * 97) % 100) / 100;
+    const x = Math.round(60 + ((i * 113 + seed * 7) % 960));
+    const y = Math.round(900 + r * 900);
+    const size = Math.round(18 + r * 46);
+    out += `<div class="abs" style="left:${x}px;top:${y}px;width:${size}px;height:${size}px;border-radius:50%;background:radial-gradient(circle, ${color} 0%, rgba(255,255,255,0) 70%);filter:blur(${(r * 3).toFixed(1)}px);animation:${a('floatUp', dur + 1, start + r * 0.8, 'linear')}"></div>`;
+  }
+  return out;
+}
+
+/** A small rotating brand stamp ("BELLEBLISS PICK"), like a sticker on a lookbook page. */
+function brandStamp(p: Palette, x: number, y: number, start: number, onPhoto = false): string {
+  const ink = onPhoto ? p.onPhoto : p.accent;
+  const text = 'BELLEBLISS PICK · BELLEBLISS PICK · ';
+  return `<div class="abs" style="left:${x}px;top:${y}px;width:190px;height:190px;animation:${a('stickerIn', 0.6, start, 'cubic-bezier(.2,.9,.25,1.2)')}">
+    <svg viewBox="0 0 200 200" style="width:190px;height:190px;animation:spin 14s linear ${r2(start)}s infinite;overflow:visible">
+      <defs><path id="stampPath" d="M100,100 m-74,0 a74,74 0 1,1 148,0 a74,74 0 1,1 -148,0"/></defs>
+      <circle cx="100" cy="100" r="96" fill="${onPhoto ? 'rgba(0,0,0,.18)' : '#FFFDF8'}" stroke="${ink}" stroke-width="2.5"/>
+      <text font-family="Jost, sans-serif" font-size="19" font-weight="500" letter-spacing="4.2" fill="${ink}"><textPath href="#stampPath">${text}</textPath></text>
+    </svg>
+    <div class="abs" style="inset:0;display:flex;align-items:center;justify-content:center;font-size:54px;color:${ink}">♡</div></div>`;
+}
+
+/** "Will it fit?": fit headline, every listed size as a chip, the fit sentence, photo with a drawn tape measure. */
+function fitScene(ctx: TemplateCtx, p: Palette, info: BuyerInfo, img: RenderImage | undefined, s: number, e: number, kind: Trans): string {
+  const head = info.fitHeadline || (info.sizeRange ? 'Find your size' : 'The fit');
+  const sizes = info.sizes.length ? info.sizes.slice(0, 10) : [];
+  const chipW = sizes.length > 7 ? 104 : 124;
+  const chips = sizes.length
+    ? `<div class="abs" style="top:500px;left:90px;right:90px;display:flex;flex-wrap:wrap;justify-content:center;gap:16px">${sizes.map((z, i) => `<div style="min-width:${chipW}px;padding:16px 18px;border-radius:40px;border:2px solid ${p.ink}33;background:#FFFDF8;text-align:center;font:500 ${z.length > 4 ? 26 : 34}px 'Jost',sans-serif;color:#3A2A28;box-shadow:0 6px 16px rgba(40,25,20,.08);animation:${a('popIn', 0.35, s + 0.35 + i * 0.07)}">${esc(z)}</div>`).join('')}</div>`
+    : info.sizeRange ? `<div class="abs center serif" style="top:500px;font-size:84px;font-weight:500;animation:${a('popIn', 0.5, s + 0.35)}">Sizes ${esc(info.sizeRange)}</div>` : '';
+  const textTop = sizes.length > 6 ? 720 : 640;
+  const tape = Array.from({ length: 13 }, (_, i) => `<line x1="0" y1="${i * 60}" x2="${i % 2 ? 22 : 38}" y2="${i * 60}" stroke="${p.ink}" stroke-width="3" opacity=".55"/>`).join('');
+  return `<div class="scene" style="animation:${sceneAnim(s, e, kind)}">
+    <div class="paper"></div><div class="grain"></div>
+    ${topLabel(p, 'Size & fit', s + 0.05, 180)}
+    <div class="abs center serif" style="top:255px;padding:0 90px;font-size:${fit(head, 104, 16)}px;line-height:1.02;font-weight:500">${words(head, s + 0.15, 0.07, { highlight: `${p.accent}55` })}</div>
+    ${chips}
+    ${info.fitText ? `<div class="abs" style="top:${textTop}px;left:120px;right:120px;text-align:center;font-size:${fit(info.fitText, 38, 60, 0.8)}px;line-height:1.36;color:${p.soft};animation:${a('riseSm', 0.7, s + 0.8)}">${esc(info.fitText)}</div>` : ''}
+    ${photo(img, { box: { x: 210, y: textTop + 170, w: 660, h: 1720 - textTop - 170 }, shape: 'round', radius: 30, photoBg: photoBgFor(p), enter: a('rise', 0.8, s + 0.2), kb: { start: s, dur: e - s + 0.6, s0: 1.1, s1: 1.0 } })}
+    <div class="abs" style="left:120px;top:${textTop + 170}px;width:56px;height:${1720 - textTop - 170}px;border-radius:8px;background:#F4D9A8;box-shadow:0 6px 14px rgba(40,25,20,.12);transform-origin:top;animation:${a('revealUp', 0.9, s + 0.5)}">
+      <svg style="position:absolute;left:0;top:20px;width:56px;height:100%;overflow:visible">${tape}</svg></div>
+    <div class="abs hand" style="top:${textTop + 120}px;right:120px;font-size:52px;color:${p.accent};transform:rotate(5deg);animation:${a('popIn', 0.4, s + 1.1)}">${sizes.length ? 'find yours ♡' : 'good to know'}</div>
+  </div>`;
+}
+
+/** "Pick your colour": swatches for every listed colour, the one shown is circled by hand. */
+function colorsScene(ctx: TemplateCtx, p: Palette, info: BuyerInfo, img: RenderImage | undefined, s: number, e: number, kind: Trans): string {
+  const list = info.colors.slice(0, 12);
+  const n = info.colors.length;
+  const cols = list.length <= 6 ? 3 : 4;
+  const cell = cols === 3 ? 260 : 200;
+  const dot = cols === 3 ? 130 : 108;
+  const sel = info.selectedColor ? list.findIndex((c) => c.toLowerCase() === info.selectedColor!.toLowerCase()) : -1;
+  const step = Math.min(0.12, (e - s - 1.4) / Math.max(1, list.length));
+  const grid = list.map((c, i) => `<div style="width:${cell}px;display:flex;flex-direction:column;align-items:center;gap:12px;animation:${a('popIn', 0.35, s + 0.5 + i * step)}">
+      <div style="position:relative;width:${dot}px;height:${dot}px;border-radius:50%;background:${swatchFor(c, p)};box-shadow:inset 0 0 0 2px rgba(0,0,0,.08), 0 0 0 3px ${p.ink}33, 0 8px 18px rgba(40,25,20,.14)">
+        ${i === sel ? `<svg class="doodle" style="position:absolute;left:-18px;top:-18px;width:${dot + 36}px;height:${dot + 36}px;overflow:visible" viewBox="0 0 100 100"><path d="M50 4 C 80 4, 97 24, 96 50 C 95 78, 74 96, 48 96 C 20 95, 4 76, 5 49 C 6 22, 26 6, 55 7" pathLength="1" fill="none" stroke="${p.accent}" stroke-width="3.5" stroke-linecap="round" style="animation:${a('draw', 0.6, s + 1.3, 'ease-out', 'forwards')}"/></svg>` : ''}
+      </div>
+      <div style="font-size:${c.length > 14 ? 22 : 26}px;line-height:1.15;text-align:center;color:${p.ink};max-width:${cell - 10}px">${esc(c)}</div></div>`).join('');
+  return `<div class="scene" style="animation:${sceneAnim(s, e, kind)}">
+    <div class="paper"></div><div class="grain"></div>
+    ${photo(img, { box: { x: 300, y: 150, w: 480, h: 600 }, shape: 'arch', photoBg: photoBgFor(p), enter: a('archIn', 0.8, s), kb: { start: s, dur: e - s + 0.6, s0: 1.1, s1: 1.0 } })}
+    <div class="abs center label" style="top:790px;color:${p.accent};animation:${a('riseSm', 0.5, s + 0.15)}">Pick your colour</div>
+    <div class="abs center serif" style="top:840px;font-size:92px;line-height:1;font-weight:500">${words(`Comes in ${n} colours`, s + 0.2, 0.07, { highlight: `${p.accent}55` })}</div>
+    <div class="abs" style="top:1000px;left:60px;right:60px;display:flex;flex-wrap:wrap;justify-content:center;row-gap:26px">${grid}</div>
+    ${sel >= 0 ? `<div class="abs hand" style="top:200px;right:90px;font-size:50px;color:${p.accent};transform:rotate(6deg);animation:${a('popIn', 0.4, s + 1.5)}">shown here ↓</div>` : ''}
+  </div>`;
+}
+
+/** "It's for you if…": three reasons she recognises herself in, plus an honest sticky note. */
+function forYouScene(ctx: TemplateCtx, p: Palette, info: BuyerInfo, img: RenderImage | undefined, s: number, e: number, kind: Trans): string {
+  const lines = info.forYou.slice(0, 3);
+  const step = Math.min(0.6, Math.max(0.4, (e - s - 2) / Math.max(1, lines.length)));
+  return `<div class="scene" style="animation:${sceneAnim(s, e, kind)}">
+    <div class="paper"></div><div class="grain"></div>
+    <div class="abs center script" style="top:150px;font-size:118px;line-height:1;color:${p.accent};animation:${a('riseSm', 0.6, s + 0.05)}">it's for you if…</div>
+    ${lines.map((l, i) => `<div class="abs" style="left:110px;right:100px;top:${330 + i * 150}px;display:flex;gap:26px;align-items:center;animation:${a('slideL', 0.5, s + 0.25 + i * step)}">
+        <div style="flex:none;font-size:52px;color:${p.accent}">♡</div>
+        <div class="serif" style="font-size:${fit(l, 60, 28)}px;line-height:1.1;font-weight:500">${esc(l)}</div></div>`).join('')}
+    ${photo(img, { box: { x: 110, y: 820, w: 520, h: 700 }, shape: 'arch', photoBg: photoBgFor(p), enter: a('archIn', 0.8, s + 0.2), kb: { start: s, dur: e - s + 0.6, s0: 1.1, s1: 1.0 } })}
+    ${info.goodToKnow ? `<div class="abs" style="left:560px;top:1030px;width:430px;padding:46px 34px 34px;background:#FFF6D8;box-shadow:0 16px 34px rgba(50,35,20,.18);transform:rotate(3deg);animation:${a('stickerIn', 0.6, s + 0.45 + lines.length * step)}">
+        <div style="position:absolute;top:-20px;left:50%;margin-left:-70px;width:140px;height:42px;background:${p.accent};opacity:.5;transform:rotate(-3deg)"></div>
+        <div class="label" style="font-size:22px;color:${p.accent};letter-spacing:.24em">Good to know</div>
+        <div class="hand" style="margin-top:10px;font-size:${fit(info.goodToKnow, 50, 40, 0.65)}px;line-height:1.08;color:#3A2A28">${esc(info.goodToKnow)}</div></div>` : ''}
+  </div>`;
+}
+
+/** "Pair it with A and B" → ["A", "B"] for the outfit-formula chips. */
+function formulaItems(line: string): string[] {
+  const rest = line.replace(/^.*?\b(?:with|over|into|under)\s+/i, '');
+  if (rest === line) return [];
+  return rest.split(/,\s*|\s+and\s+|\s*&\s*/i).map((x) => x.replace(/^(a|an|the|your|some)\s+/i, '').replace(/\s+(for|to|at|on|in|so)\b.*$/i, '').replace(/[.,;]+$/, '').trim()).filter((x) => x && x.length <= 22).slice(0, 2);
+}
+
+
 // ── story builder ───────────────────────────────────────────────────────────────────────────
 const TRANS_BY_TEMPLATE: Record<VideoTemplateKey, Trans[]> = {
   editorial: ['cut', 'zoom', 'slide', 'cut', 'wipe', 'fade', 'slide', 'fade', 'zoom'],
@@ -657,6 +800,7 @@ function buildStory(key: VideoTemplateKey, ctx: TemplateCtx): BuiltVideo {
   const p = PALETTES[ctx.pack.palette];
   const I = imgs(ctx);
   const plan = storyPlan(key, ctx.pack, ctx.variant);
+  const info = buyerInfo(ctx.pack);
   const revealImg = plan.some((b) => b.kind === 'reveal') ? lifestyle(I) : undefined;
   const next = imageCursor(I, revealImg);
   const mins = plan.map((b) => (b.kind === 'end' && ctx.qrSvg ? Math.max(b.min, 5.6) : b.min));
@@ -722,8 +866,17 @@ function buildStory(key: VideoTemplateKey, ctx: TemplateCtx): BuiltVideo {
       case 'triptych':
         body += triptychScene(ctx, p, [0, 1, 2].map((j) => lookPics[j] || pick(I, j + 1)), s, e, k);
         break;
+      case 'fit':
+        body += fitScene(ctx, p, info, next(), s, e, k);
+        break;
+      case 'colors':
+        body += colorsScene(ctx, p, info, pick(I, 0), s, e, k);
+        break;
+      case 'foryou':
+        body += forYouScene(ctx, p, info, lifestyle(I, 0), s, e, k);
+        break;
       case 'end':
-        body += endCard(ctx, p, s, pick(I, 0), k);
+        body += endCard(ctx, p, s, pick(I, 0), k) + bokeh(s + 0.3, E[i] - s, 3);
         break;
     }
   }

@@ -25,7 +25,7 @@ import * as P from './api';
 import * as S from './scheduler';
 import * as Z from './zernio';
 import { searchAmazonProducts } from '../utils/amazonDiscoveryServer';
-import { DEFAULT_OWN_TAG } from '../utils/affiliateGuard';
+import { DEFAULT_OWN_TAG, fixAmazonComUrl } from '../utils/affiliateGuard';
 
 export interface Asset {
   id: string;
@@ -214,7 +214,7 @@ export async function runPipeline(job: Job, opts: CreateOptions): Promise<Stored
   const id = asin || slugify(scraped.productTitle);
 
   say('Writing on-brand copy and checking every claim against the listing…', 15);
-  const pack0 = await buildPinPack({ id, asin: asin || undefined, link: asin ? affiliateLink(asin) : fullUrl, product: scraped, aiCall });
+  const pack0 = await buildPinPack({ id, asin: asin || undefined, link: asin ? affiliateLink(asin) : (fixAmazonComUrl(fullUrl)?.url || fullUrl), product: scraped, aiCall });
   const prev = loadPack(id);
   const pack: StoredPack = { ...pack0, url: fullUrl, imageCount: 0, assets: prev?.assets || [] };
   imageCache.delete(id);
