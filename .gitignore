@@ -16,3 +16,15 @@ data/pron_audition/
 # Pinterest studio: tokens, queue, rendered media
 data/pinterest/
 channel_assets/bellebliss/music/
+
+# Runtime data and secrets (never commit)
+youtube_channels.json
+uploaded_history.json
+data/pending_uploads/
+data/pending_thumbnails/
+data/discovery_history.json
+data/eval/
+data/tts_smoke*
+scripts/__pycache__/
+scraped_*_raw.json
+/C

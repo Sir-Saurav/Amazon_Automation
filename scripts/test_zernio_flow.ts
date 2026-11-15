@@ -230,7 +230,7 @@ const server = http.createServer((req, res) => {
     // 14. Settings clamps
     S.saveSettings({ minGapMinutes: 5, dailyCap: 60, handoffHours: 400 });
     const s = S.loadSettings();
-    check('settings clamped (gap≥10, cap≤20, hand-off≤120 h)', s.minGapMinutes === 10 && s.dailyCap === 20 && s.handoffHours === 120, JSON.stringify({ g: s.minGapMinutes, c: s.dailyCap, h: s.handoffHours }));
+    check('settings clamped (gap≥10, cap≤24, hand-off≤120 h)', s.minGapMinutes === 10 && s.dailyCap === 24 && s.handoffHours === 120, JSON.stringify({ g: s.minGapMinutes, c: s.dailyCap, h: s.handoffHours }));
   } catch (e: any) {
     console.error('ERROR', e?.stack || e);
     fails++;

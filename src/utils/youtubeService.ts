@@ -12,6 +12,14 @@ export interface YouTubeChannelConfig {
   isQuotaExceeded?: boolean;
   status?: 'connected' | 'expired' | 'unauthorized' | 'no_credentials';
   statusMessage?: string;
+  /** Channel can set thumbnails/comments through another channel's Cloud project when its own quota runs out. */
+  hasBackup?: boolean;
+  backupClientOf?: string;
+  isBackupProvider?: boolean;
+  cloudProject?: string;
+  pendingThumbnails?: number;
+  pendingUploads?: number;
+  uploadResumeAt?: number;
 }
 
 export interface YouTubeUploadParams {
@@ -34,6 +42,9 @@ export interface YouTubeUploadResult {
   videoUrl?: string;
   error?: string;
   isQuotaExceeded?: boolean;
+  /** Channel was paused (YouTube upload limit / safety cap); the server saved the video and uploads it later. */
+  queued?: boolean;
+  resumeAt?: number;
   channelName?: string;
   gadgetLensSync?: {
     success: boolean;
@@ -160,6 +171,8 @@ export async function uploadVideoToYouTube(params: YouTubeUploadParams, retriesL
               success: false,
               error: json.error || `Upload failed with status ${xhr.status}`,
               isQuotaExceeded: isQuota,
+              queued: Boolean(json.queued),
+              resumeAt: json.resumeAt,
               channelName: json.channelName,
             });
           }

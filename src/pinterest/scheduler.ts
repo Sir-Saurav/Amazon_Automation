@@ -118,7 +118,7 @@ export function loadSettings(): PinSettings {
   const m: PinSettings = { ...DEFAULT_SETTINGS, ...s, autopilot: { ...DEFAULT_SETTINGS.autopilot, ...(s.autopilot || {}) } };
   // Hard safety clamps, whatever is typed into settings:
   //  - ≥ 10 min between pins (Pinterest flags bursts; Zernio velocity cap is 25/h),
-  //  - ≤ 20 pins/day (Zernio's Pinterest cap is 25/day per account; keep headroom for retries),
+  //  - ≤ 24 pins/day (Zernio's Pinterest cap is 25/day per account; 1 spare for a retry),
   //  - hand-off 6–120 h (Zernio deletes uploaded temp media after 7 days).
   m.minGapMinutes = Math.max(10, Number(m.minGapMinutes) || DEFAULT_SETTINGS.minGapMinutes);
   m.samePackGapMinutes = Math.max(m.minGapMinutes, Number(m.samePackGapMinutes) || DEFAULT_SETTINGS.samePackGapMinutes);
@@ -128,7 +128,7 @@ export function loadSettings(): PinSettings {
 }
 
 /** Zernio caps Pinterest at 25 posts/day per account; we never plan more than this in any rolling 24 h. */
-export const ZERNIO_SAFE_DAILY = 20;
+export const ZERNIO_SAFE_DAILY = 24;
 export function saveSettings(patch: Partial<PinSettings>): PinSettings {
   const next = { ...loadSettings(), ...patch };
   writeJson(SETTINGS_FILE, next);
@@ -351,7 +351,7 @@ let publishing = false;
  *  - Cooldown: if Zernio reports a cooldown (429 / user_abuse / rateLimitedUntil) → pause until it ends,
  *    and move pins that fell inside it to new slots (Zernio fails pending posts inside a cooldown).
  *  - Reconnect: auth/account problems pause everything until the account is healthy again.
- *  - Caps: ≤ 20 pins in any rolling 24 h and ≤ 2 in any 2 h window, whatever the settings say.
+ *  - Caps: ≤ 24 pins in any rolling 24 h and ≤ 2 in any 2 h window, whatever the settings say.
  *  - Missed slots (PC was off): rescheduled to fresh slots instead of firing all at once.
  */
 const GUARD_FILE = path.join(PIN_ROOT, 'guard.json');

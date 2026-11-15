@@ -819,6 +819,8 @@ export default function BatchMode({
   const [isProcessing, setIsProcessing] = useState(false);
   const [refreshingChannels, setRefreshingChannels] = useState(false);
   const [showOAuthHelp, setShowOAuthHelp] = useState(false);
+  // Channel whose thumbnail-backup setup guide is open
+  const [backupGuideFor, setBackupGuideFor] = useState<string | null>(null);
   const [copiedGroupId, setCopiedGroupId] = useState<string | null>(null);
   const [toast, setToast] = useState<{ type: 'success' | 'info' | 'error'; message: string } | null>(null);
   const [bulkPasteGroup, setBulkPasteGroup] = useState<BatchGroup | null>(null);
@@ -881,6 +883,22 @@ export default function BatchMode({
     window.addEventListener('message', handleAuthMessage);
     return () => window.removeEventListener('message', handleAuthMessage);
   }, []);
+
+  // Authorise a channel through another channel's OAuth app (its Cloud project pays for thumbnails
+  // and comments when this channel's own project is out of quota).
+  const connectThumbnailBackup = async (channelId: string) => {
+    try {
+      const r = await fetch(`/api/youtube/backup-auth-url?channelId=${encodeURIComponent(channelId)}`);
+      const data = await r.json();
+      if (!r.ok || !data.authUrl) throw new Error(data.error || 'Could not start Google sign-in');
+      const width = 600, height = 720;
+      const left = window.screenX + (window.innerWidth - width) / 2;
+      const top = window.screenY + (window.innerHeight - height) / 2;
+      window.open(data.authUrl, `yt_backup_${channelId}`, `width=${width},height=${height},top=${top},left=${left}`);
+    } catch (err: any) {
+      alert(`Failed to start thumbnail backup sign-in: ${err.message}`);
+    }
+  };
 
   const connectChannel = async (channelId: string) => {
     try {
@@ -1183,6 +1201,7 @@ export default function BatchMode({
       const uploadResultsList: { channelName: string; videoUrl?: string; type?: string; error?: string }[] = [];
       const itemUploadedChannels = new Set<string>();
       let successfulUploadsCount = 0;
+      let queuedUploadsCount = 0; // saved on the server, uploads automatically when the channel may upload again
       let youtubeUploadFailed = false;
       let youtubeErrorMsg = '';
       const effectiveContentType = group.contentType || contentType || 'standard';
@@ -1284,9 +1303,14 @@ export default function BatchMode({
         try {
           const mainImage = allImages.length > 0 ? allImages[0].src : (scrapeData.mainImages && scrapeData.mainImages.length > 0 ? (typeof scrapeData.mainImages[0] === 'string' ? scrapeData.mainImages[0] : scrapeData.mainImages[0].src) : '');
           if (mainImage) {
+            // Listing order first: Amazon's main image is the clean, product-only shot.
+            const listingImgs: string[] = (scrapeData.mainImages || []).map((im: any) => typeof im === 'string' ? im : im?.src).filter(Boolean);
             thumbnailBlob = await generateThumbnailBlob({
               productTitle,
-              imageSrc: mainImage,
+              imageSrc: listingImgs[0] || mainImage,
+              imageCandidates: [...listingImgs, ...allImages.map((im: any) => im.src)],
+              specs: scrapeData.specsList,
+              bullets: scrapeData.featureBullets,
               price: scrapeData.price,
               channelName: chName,
               layout: dna.thumbnailLayout || 'reaction',
@@ -1420,11 +1444,16 @@ export default function BatchMode({
                 itemUploadedChannels.add(chKey);
                 successfulUploadsCount++;
                 uploadResultsList.push({ channelName: `${chName}`, videoUrl: uploadRes.videoUrl });
+              } else if (uploadRes.queued) {
+                queuedUploadsCount++;
+                console.info(`[Batch] ⏸ ${chName}: ${uploadRes.error}`);
+                uploadResultsList.push({ channelName: `${chName}`, type: 'queued', error: uploadRes.error });
+                updateItem(group.id, item.id, { phase: `${chName}: paused by YouTube's upload limit, video queued` });
               } else {
                 console.warn(`[Batch] YouTube upload warning for "${chName}": ${uploadRes.error}`);
                 uploadResultsList.push({ channelName: `${chName}`, error: uploadRes.error || 'Upload failed' });
                 if (uploadRes.isQuotaExceeded) {
-                  setChannels((prev) => prev.map((c) => (c.id === chKey || c.channelId === chKey) ? { ...c, isQuotaExceeded: true, statusMessage: 'Daily Limit Reached (Resets in 24h)' } : c));
+                  setChannels((prev) => prev.map((c) => (c.id === chKey || c.channelId === chKey) ? { ...c, isQuotaExceeded: true, statusMessage: uploadRes.resumeAt ? `Paused until ${new Date(uploadRes.resumeAt).toLocaleString()}` : 'Upload limit reached' } : c));
                 }
               }
             } catch (upErr: any) {
@@ -1567,6 +1596,10 @@ export default function BatchMode({
                       console.log(`[Batch] ✓ YouTube Short SUCCESS: ${shortUploadRes.videoUrl} (Channel: ${shortChan.name})`);
                       uploadResultsList.push({ channelName: `${shortChan.name} (Short)`, videoUrl: shortUploadRes.videoUrl });
                       successfulUploadsCount++;
+                    } else if (shortUploadRes.queued) {
+                      queuedUploadsCount++;
+                      console.info(`[Batch] ⏸ ${shortChan.name} (Short): ${shortUploadRes.error}`);
+                      uploadResultsList.push({ channelName: `${shortChan.name} (Short)`, type: 'queued', error: shortUploadRes.error });
                     } else {
                       console.warn(`[Batch] YouTube Short upload warning for "${shortChan.name}":`, shortUploadRes.error);
                       uploadResultsList.push({ channelName: `${shortChan.name} (Short)`, error: shortUploadRes.error || 'Short upload failed' });
@@ -1607,6 +1640,9 @@ export default function BatchMode({
             uploadedVideoUrl: firstUrl,
             uploadedVideoUrls: successfulList
           });
+        } else if (queuedUploadsCount > 0 && uploadResultsList.every(r => r.videoUrl || r.type === 'queued')) {
+          // Nothing failed: the channel is paused and the server will upload these automatically.
+          updateItem(group.id, item.id, { phase: `Queued: ${queuedUploadsCount} upload(s) will go out automatically when YouTube allows` });
         } else if (activeChannels.length > 0) {
           youtubeUploadFailed = true;
           youtubeErrorMsg = uploadResultsList.map((r) => `${r.channelName}: ${r.error}`).join('; ');
@@ -2349,6 +2385,34 @@ export default function BatchMode({
                   </div>
                 </div>
 
+                {(ch.uploadResumeAt || (ch.pendingUploads || 0) > 0) && (
+                  <div className="text-[10px] leading-snug text-sky-200 bg-sky-500/10 border border-sky-500/30 rounded-lg px-2 py-1" title="YouTube limits uploads per channel. Saved videos upload automatically, one every 15 minutes, once the pause ends.">
+                    {ch.uploadResumeAt ? <>⏸ Uploads paused until {new Date(ch.uploadResumeAt).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}</> : <>⏳ Uploading saved videos</>}
+                    {(ch.pendingUploads || 0) > 0 && <span className="block text-sky-300/80">{ch.pendingUploads} video(s) saved, will upload automatically</span>}
+                  </div>
+                )}
+
+                {isConnected && !ch.isBackupProvider && (
+                  ch.hasBackup ? (
+                    <div className="flex items-center justify-between text-[10px] text-emerald-300/90 bg-emerald-500/5 border border-emerald-500/20 rounded-lg px-2 py-1">
+                      <span title="Thumbnails and verdict comments fall back to this project when the channel's own quota runs out">✓ Thumbnail backup on</span>
+                      {(ch.pendingThumbnails || 0) > 0 && <span className="text-amber-300">{ch.pendingThumbnails} waiting</span>}
+                    </div>
+                  ) : (
+                    <button
+                      onClick={() => setBackupGuideFor(ch.id)}
+                      className={`w-full text-[10px] font-semibold rounded-lg px-2 py-1 border transition-all ${
+                        (ch.pendingThumbnails || 0) > 0
+                          ? 'bg-amber-500/15 border-amber-500/50 text-amber-200 hover:bg-amber-500/25'
+                          : 'bg-white/5 border-white/10 text-zinc-300 hover:bg-white/10'
+                      }`}
+                      title="Sign in to this channel once more through the backup app, so thumbnails never fail when this channel's API quota runs out"
+                    >
+                      {(ch.pendingThumbnails || 0) > 0 ? `⚠ ${ch.pendingThumbnails} thumbnails missing: connect backup` : 'Connect thumbnail backup'}
+                    </button>
+                  )
+                )}
+
                 <div className="pt-0.5">
                   {isConnected ? (
                     <div className="flex items-center justify-between gap-2">
@@ -2380,6 +2444,40 @@ export default function BatchMode({
           })}
         </div>
       </div>
+
+      {/* Thumbnail backup setup guide */}
+      {backupGuideFor && (() => {
+        const target = channels.find(c => c.id === backupGuideFor);
+        const provider = channels.find(c => c.isBackupProvider);
+        const projectUrl = `https://console.cloud.google.com/auth/audience?project=${provider?.cloudProject || ''}`;
+        return (
+          <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setBackupGuideFor(null)}>
+            <div className="bg-zinc-900 border border-zinc-700 rounded-2xl max-w-lg w-full p-6 text-sm text-zinc-300 space-y-4" onClick={e => e.stopPropagation()}>
+              <h3 className="text-lg font-bold text-white">Thumbnail backup for {target?.name}</h3>
+              <p>
+                {target?.name}'s own Google Cloud project is refusing thumbnail requests. The backup sets them through
+                <b className="text-white"> {provider?.name || 'Gadget Verse'}</b>'s project instead. Google only allows this once
+                {' '}{provider?.name || 'Gadget Verse'}'s app accepts {target?.name}'s Google account.
+              </p>
+              <div className="bg-black/30 border border-white/10 rounded-xl p-3 space-y-2">
+                <div className="font-semibold text-white">One-time setup (do this first)</div>
+                <ol className="list-decimal pl-5 space-y-1.5">
+                  <li>Open the <a className="text-sky-400 underline" href={projectUrl} target="_blank" rel="noreferrer">{provider?.name || 'Gadget Verse'} project's Audience page</a>, signed in as the Google account that owns that project.</li>
+                  <li>Under <b>Test users</b>, click <b>Add users</b> and add the Google account that owns <b>{target?.name}</b> (and the owners of the other channels). Save.</li>
+                </ol>
+                <div className="text-[12px] text-zinc-400">Alternative: click <b>Publish app</b> on the same page. Then any of your accounts can sign in after clicking <i>Advanced → Go to app</i> on Google's warning screen.</div>
+              </div>
+              <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 text-[12px] text-amber-100">
+                On Google's account screen, choose the account and channel for <b>{target?.name}</b>, not {provider?.name || 'Gadget Verse'}.
+              </div>
+              <div className="flex justify-end gap-2">
+                <button className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200" onClick={() => setBackupGuideFor(null)}>Cancel</button>
+                <button className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-zinc-950 font-bold" onClick={() => { const id = backupGuideFor; setBackupGuideFor(null); if (id) connectThumbnailBackup(id); }}>I've done this: connect</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Google OAuth Persistent Login Guide Modal */}
       <AnimatePresence>

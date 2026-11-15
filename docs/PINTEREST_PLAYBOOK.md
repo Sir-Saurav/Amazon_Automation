@@ -131,7 +131,7 @@ Zernio's published limits (docs.zernio.com/guides/rate-limits and its OpenAPI sp
 
 | Zernio rule | Studio behaviour |
 |---|---|
-| 25 Pinterest posts/day per account | Never more than **20 in any rolling 24 h** (10/day the first 2 weeks, then 15, then 20). |
+| 25 Pinterest posts/day per account | Never more than **24 in any rolling 24 h** (your setting: 24/day; one slot of headroom under Zernio's 25 for a retry). With the cap on *auto* it ramps 10 → 15 → 24. |
 | Best time to post | **Videos take a prime-time slot** (12:00–14:00 or 19:30–22:45 ET, Pinterest's busiest browsing hours) when one is free within the next 4 hours; image pins keep filling the gaps. |
 | 25 posts/hour per account | Pins go out **continuously 7:00–23:30 ET**, default **20 min apart** (10–60 selectable), max **4 per hour**. Designs of the same product 60 min apart, so a product's 4 designs are all live within ~3 hours. |
 | 60 API requests/min (free plan) | Client self-limits to 40/min; at most 2 hand-offs per minute; honours `Retry-After`. |

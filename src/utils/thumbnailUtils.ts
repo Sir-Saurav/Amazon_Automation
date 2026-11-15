@@ -9,12 +9,31 @@ export interface ThumbnailData {
   layout?: ThumbnailLayout;
   description?: string;
   script?: string;
+  /** All listing images (main first); the engine picks the cleanest product shot. */
+  imageCandidates?: string[];
+  specs?: string[];
+  bullets?: string[];
 }
 
 /**
  * Main entry point for generating high-CTR YouTube thumbnails using the Art-Directed Modular Engine.
  */
 export async function generateThumbnailBlob(data: ThumbnailData): Promise<Blob> {
+  // Pro engine: real product cut-out, grounded 3-4 word hook, per-channel brand look.
+  try {
+    const { generateProThumbnail } = await import('./thumbnail_engine/pro_thumbnail');
+    const res = await generateProThumbnail({
+      productTitle: data.productTitle,
+      imageSrcs: [data.imageSrc, ...(data.imageCandidates || [])].filter(Boolean),
+      specs: data.specs,
+      bullets: data.bullets,
+      channelName: data.channelName,
+    });
+    console.log(`[Thumbnail] Pro thumbnail for ${data.channelName || 'default'}: "${res.meta.lines.join(' / ')}" (${res.meta.palette}, cutout=${res.meta.cutout}, ${(res.blob.size / 1024).toFixed(0)}KB)`);
+    return res.blob;
+  } catch (err) {
+    console.warn('[Thumbnail] Pro engine failed, using the previous engine:', err);
+  }
   return generateThumbnailBlobBridge({
     productTitle: data.productTitle,
     imageSrc: data.imageSrc,

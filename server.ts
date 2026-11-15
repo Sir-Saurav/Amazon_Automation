@@ -139,10 +139,19 @@ export interface YouTubeChannelRecord {
   apiKey: string;
   clientId?: string;
   clientSecret?: string;
+  /** Second authorisation of this channel made through ANOTHER channel's OAuth app (its Cloud project
+   *  pays the quota). Used for thumbnails/comments when this channel's own project is out of quota. */
+  backupTokens?: any;
+  /** id of the channel whose OAuth client (clientId/secret) issued backupTokens. */
+  backupClientOf?: string;
   dailyLimit: number;
   uploadsToday: number;
   lastUploadDate: string;
   quotaExceededDate?: string;
+  /** YouTube's per-channel upload limit (uploadLimitExceeded): no upload attempts before this time (ms). */
+  uploadBlockedUntil?: number;
+  lastUploadBlockAt?: number;
+  uploadBlockCount?: number;
   statusMessage?: string;
   tokens?: any;
 }
@@ -300,6 +309,45 @@ function getOAuth2Client(channel?: YouTubeChannelRecord) {
   return oauth2;
 }
 
+/** Channel whose Cloud project lends quota to the others (override with YOUTUBE_BACKUP_CHANNEL). */
+function getBackupProviderChannel(channels: YouTubeChannelRecord[], preferId?: string): YouTubeChannelRecord | undefined {
+  const want = preferId || process.env.YOUTUBE_BACKUP_CHANNEL || 'gadget-verse';
+  return channels.find(c => c.id === want && c.clientId && c.clientSecret) || channels.find(c => c.clientId && c.clientSecret);
+}
+
+/** OAuth client that calls YouTube for `channel` but bills `channel.backupClientOf`'s project. */
+function getBackupOAuthClient(channel: YouTubeChannelRecord): any | null {
+  if (!channel?.backupTokens || !channel.backupClientOf) return null;
+  const channels = loadYouTubeChannels();
+  const provider = channels.find(c => c.id === channel.backupClientOf);
+  if (!provider?.clientId || !provider?.clientSecret) return null;
+  const redirectUri = process.env.YOUTUBE_REDIRECT_URI || `http://localhost:${process.env.PORT || 4000}/api/youtube/oauth2callback`;
+  const oauth2 = new google.auth.OAuth2(provider.clientId, provider.clientSecret, redirectUri);
+  oauth2.setCredentials(channel.backupTokens);
+  oauth2.on('tokens', (tokens) => {
+    const all = loadYouTubeChannels();
+    const cur = all.find(c => c.id === channel.id);
+    if (cur) { cur.backupTokens = { ...cur.backupTokens, ...tokens }; saveYouTubeChannels(all); }
+  });
+  return oauth2;
+}
+
+/**
+ * Runs a YouTube call with the channel's own project first; if that project is out of quota and the
+ * channel has a backup authorisation, repeats it through the backup project.
+ */
+async function withYouTubeQuotaFallback<T>(channel: YouTubeChannelRecord, label: string, fn: (yt: any) => Promise<T>, primary?: any): Promise<T> {
+  try {
+    return await fn(primary || google.youtube({ version: 'v3', auth: getOAuth2Client(channel) }));
+  } catch (err: any) {
+    if (!isQuotaError(err)) throw err;
+    const backup = getBackupOAuthClient(channel);
+    if (!backup) throw err;
+    console.log(`[YouTube API] ${channel.name}: own project is out of quota for ${label}; using backup project (${channel.backupClientOf}).`);
+    return await fn(google.youtube({ version: 'v3', auth: backup }));
+  }
+}
+
 // ── Pending verdict/buy-link comments ───────────────────────────────────────
 // Each channel's Google Cloud project has its own daily YouTube API quota (resets at midnight
 // Pacific). When posting the comment hits "quotaExceeded", retrying immediately is pointless and
@@ -361,11 +409,11 @@ async function processPendingComments(): Promise<void> {
       const channel = channels.find(c => c.id === item.channelId || c.channelId === item.channelId);
       if (!channel?.tokens) { item.attempts++; item.lastError = 'channel not connected'; item.nextAttemptAt = Date.now() + 6 * 3600_000; continue; }
       try {
-        const youtube = google.youtube({ version: 'v3', auth: getOAuth2Client(channel) });
-        await youtube.commentThreads.insert({
+        const guardedText = (await guardAffiliateLinks(item.text)).text;
+        await withYouTubeQuotaFallback(channel, 'verdict comment', (yt) => yt.commentThreads.insert({
           part: ['snippet'],
-          requestBody: { snippet: { videoId: item.videoId, topLevelComment: { snippet: { textOriginal: (await guardAffiliateLinks(item.text)).text } } } },
-        });
+          requestBody: { snippet: { videoId: item.videoId, topLevelComment: { snippet: { textOriginal: guardedText } } } },
+        }));
         console.log(`[Comments] ✓ Posted queued verdict comment on ${item.videoId} (${channel.name}). Pin it in YouTube Studio for best results.`);
         (item as any).done = true;
       } catch (err: any) {
@@ -380,6 +428,139 @@ async function processPendingComments(): Promise<void> {
     savePendingComments(list.filter(p => !(p as any).done));
   } finally {
     processingPendingComments = false;
+  }
+}
+
+// ── YouTube per-channel upload limit: block window + pending upload queue ────
+// "uploadLimitExceeded" is YouTube's anti-spam cap on uploads per channel (separate from API quota).
+// It is a rolling window, not a midnight reset, and repeated attempts while blocked can extend it.
+// So: block the channel for 24h from the refusal (longer if it keeps happening), never call YouTube
+// for it while blocked, keep the rendered video on disk, and upload it automatically afterwards.
+const PENDING_UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'pending_uploads');
+const PENDING_UPLOADS_FILE = path.join(PENDING_UPLOADS_DIR, 'queue.json');
+const SAFE_DAILY_UPLOADS = Math.max(1, Number(process.env.YOUTUBE_SAFE_DAILY_UPLOADS) || 10);
+interface PendingUpload {
+  id: string;
+  channelId: string;
+  fields: Record<string, string>;
+  videoFile: string;
+  videoName: string;
+  videoMime: string;
+  thumbFile?: string;
+  createdAt: string;
+  attempts: number;
+  lastError?: string;
+}
+function loadPendingUploads(): PendingUpload[] {
+  try { if (fs.existsSync(PENDING_UPLOADS_FILE)) return JSON.parse(fs.readFileSync(PENDING_UPLOADS_FILE, 'utf8')) || []; } catch (_) {}
+  return [];
+}
+function savePendingUploads(list: PendingUpload[]): void {
+  try { fs.mkdirSync(PENDING_UPLOADS_DIR, { recursive: true }); fs.writeFileSync(PENDING_UPLOADS_FILE, JSON.stringify(list, null, 2), 'utf8'); }
+  catch (e: any) { console.warn('[UploadQueue] Could not save queue:', e.message); }
+}
+function uploadsInLast24h(channel: YouTubeChannelRecord): number {
+  const now = Date.now();
+  return loadUploadHistory().filter(h => (h.channelId === channel.id || h.channelId === channel.channelId) && now - Date.parse(h.uploadedAt) < 24 * 3600_000).length;
+}
+/** Why this channel must not upload right now (or null if it may). */
+function uploadHoldReason(channel: YouTubeChannelRecord): { until: number; reason: string } | null {
+  const now = Date.now();
+  if (channel.uploadBlockedUntil && channel.uploadBlockedUntil > now) {
+    return { until: channel.uploadBlockedUntil, reason: 'YouTube upload limit' };
+  }
+  const recent = loadUploadHistory()
+    .filter(h => (h.channelId === channel.id || h.channelId === channel.channelId) && now - Date.parse(h.uploadedAt) < 24 * 3600_000)
+    .map(h => Date.parse(h.uploadedAt)).sort((a, b) => a - b);
+  if (recent.length >= SAFE_DAILY_UPLOADS) {
+    return { until: recent[recent.length - SAFE_DAILY_UPLOADS] + 24 * 3600_000 + 60_000, reason: `safety cap of ${SAFE_DAILY_UPLOADS} uploads per 24h` };
+  }
+  return null;
+}
+function markUploadBlocked(channelId: string): number {
+  const channels = loadYouTubeChannels();
+  const ch = channels.find(c => c.id === channelId);
+  if (!ch) return Date.now() + 24 * 3600_000;
+  const now = Date.now();
+  const repeat = ch.lastUploadBlockAt && now - ch.lastUploadBlockAt < 4 * 24 * 3600_000;
+  ch.uploadBlockCount = repeat ? (ch.uploadBlockCount || 0) + 1 : 1;
+  const hours = [24, 36, 48, 72][Math.min(ch.uploadBlockCount - 1, 3)];
+  ch.lastUploadBlockAt = now;
+  ch.uploadBlockedUntil = now + hours * 3600_000;
+  ch.quotaExceededDate = getTodayString();
+  ch.statusMessage = `YouTube upload limit: paused ${hours}h`;
+  saveYouTubeChannels(channels);
+  console.warn(`[YouTube API] ⏸ "${ch.name}" hit YouTube's per-channel upload limit (${ch.uploadBlockCount}x recently). No uploads to it for ${hours}h, until ${new Date(ch.uploadBlockedUntil).toLocaleString()}. Videos wait in the upload queue.`);
+  return ch.uploadBlockedUntil;
+}
+function queuePendingUpload(channelId: string, fields: Record<string, any>, video: { path: string; originalname?: string; mimetype?: string }, thumb?: { path: string } | null): PendingUpload | null {
+  try {
+    fs.mkdirSync(PENDING_UPLOADS_DIR, { recursive: true });
+    const id = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const ext = /webm/i.test(String(video.mimetype || video.originalname)) ? 'webm' : 'mp4';
+    const videoFile = path.join(PENDING_UPLOADS_DIR, `${id}.${ext}`);
+    fs.copyFileSync(video.path, videoFile);
+    let thumbFile: string | undefined;
+    if (thumb?.path && fs.existsSync(thumb.path)) { thumbFile = path.join(PENDING_UPLOADS_DIR, `${id}_thumb.jpg`); fs.copyFileSync(thumb.path, thumbFile); }
+    const keep: Record<string, string> = {};
+    for (const k of ['channelId', 'title', 'description', 'privacyStatus', 'amazonUrl', 'pinnedComment', 'comment', 'tags', 'allowDuplicate']) {
+      if (fields[k] !== undefined && fields[k] !== null) keep[k] = typeof fields[k] === 'string' ? fields[k] : JSON.stringify(fields[k]);
+    }
+    const item: PendingUpload = { id, channelId, fields: keep, videoFile, videoName: `video.${ext}`, videoMime: ext === 'webm' ? 'video/webm' : 'video/mp4', thumbFile, createdAt: new Date().toISOString(), attempts: 0 };
+    const list = loadPendingUploads();
+    list.push(item);
+    savePendingUploads(list);
+    console.log(`[UploadQueue] Saved "${keep.title}" for ${channelId}; it uploads automatically when the channel may upload again.`);
+    return item;
+  } catch (e: any) {
+    console.warn('[UploadQueue] Could not queue upload:', e.message);
+    return null;
+  }
+}
+let processingPendingUploads = false;
+async function processPendingUploads(): Promise<void> {
+  if (processingPendingUploads) return;
+  processingPendingUploads = true;
+  try {
+    const list = loadPendingUploads();
+    if (list.length === 0) return;
+    const channels = loadYouTubeChannels();
+    const doneChannels = new Set<string>();
+    for (const item of list) {
+      if (doneChannels.has(item.channelId)) continue; // at most one upload per channel per run (spacing)
+      const ch = channels.find(c => c.id === item.channelId);
+      if (!ch || uploadHoldReason(ch)) continue;
+      if (!fs.existsSync(item.videoFile)) { (item as any).done = true; continue; }
+      doneChannels.add(item.channelId);
+      try {
+        const form = new FormData();
+        form.append('video', new Blob([fs.readFileSync(item.videoFile)], { type: item.videoMime }), item.videoName);
+        if (item.thumbFile && fs.existsSync(item.thumbFile)) form.append('thumbnail', new Blob([fs.readFileSync(item.thumbFile)], { type: 'image/jpeg' }), 'thumbnail.jpg');
+        for (const [k, v] of Object.entries(item.fields)) form.append(k, v);
+        form.append('_queueId', item.id);
+        const r = await fetch(`http://127.0.0.1:${Number(process.env.PORT) || 4000}/api/youtube/upload`, { method: 'POST', body: form });
+        const j: any = await r.json().catch(() => ({}));
+        if (r.ok && j.success) {
+          (item as any).done = true;
+          console.log(`[UploadQueue] ✓ Uploaded queued video "${item.fields.title}" to ${ch.name}: ${j.videoUrl}`);
+        } else {
+          item.attempts++;
+          item.lastError = String(j.error || r.status).slice(0, 300);
+          if (!j.isQuotaExceeded && item.attempts >= 5) (item as any).done = true;
+          console.warn(`[UploadQueue] Queued upload for ${ch.name} not done yet: ${item.lastError}`);
+        }
+      } catch (e: any) {
+        item.attempts++;
+        item.lastError = e.message;
+      }
+    }
+    for (const it of list) if ((it as any).done) { for (const f of [it.videoFile, it.thumbFile]) { try { if (f) fs.unlinkSync(f); } catch (_) {} } }
+    // Re-read so uploads queued while we were working are kept.
+    const doneIds = new Set(list.filter(i => (i as any).done).map(i => i.id));
+    const updated = new Map(list.map(i => [i.id, i]));
+    savePendingUploads(loadPendingUploads().filter(i => !doneIds.has(i.id)).map(i => updated.get(i.id) || i));
+  } finally {
+    processingPendingUploads = false;
   }
 }
 
@@ -462,8 +643,7 @@ async function processPendingThumbnails(): Promise<void> {
       const channel = channels.find(c => c.id === item.channelId || c.channelId === item.channelId);
       if (!channel?.tokens) { item.attempts++; item.lastError = 'channel not connected'; item.nextAttemptAt = Date.now() + 6 * 3600_000; continue; }
       try {
-        const youtube = google.youtube({ version: 'v3', auth: getOAuth2Client(channel) });
-        await youtube.thumbnails.set({ videoId: item.videoId, media: { mimeType: 'image/jpeg', body: fs.createReadStream(item.file) } });
+        await withYouTubeQuotaFallback(channel, 'thumbnail', (yt) => yt.thumbnails.set({ videoId: item.videoId, media: { mimeType: 'image/jpeg', body: fs.createReadStream(item.file) } }));
         console.log(`[Thumbnails] ✓ Applied queued custom thumbnail to ${item.videoId} (${channel.name}).`);
         (item as any).done = true;
       } catch (err: any) {
@@ -3264,6 +3444,8 @@ async function startServer() {
       const featureBullets: string[] = [];
       const specsList: string[] = [];
       const colorImages: string[] = [];
+      // Size / colour options shown on the listing (Pinterest "will it fit / which colour" scenes).
+      const variations: { sizes: string[]; colors: string[]; selectedColor: string } = { sizes: [], colors: [], selectedColor: '' };
       let reviewsSummary = '';
       const userReviewSnippets: string[] = [];
       const mainImages: { src: string; alt: string; isCustomerPhoto?: boolean }[] = [];
@@ -3307,8 +3489,6 @@ async function startServer() {
 
         // Extract image URLs
         const imgRegex = /https:\/\/[^"'\s\)\\]+?(?:media-amazon|images-amazon)\.com\/images\/I\/[^"'\s\)\\]+?\.(?:jpg|jpeg|png|webp)/gi;
-      // Size / colour options shown on the listing (Pinterest "will it fit / which colour" scenes).
-      const variations: { sizes: string[]; colors: string[]; selectedColor: string } = { sizes: [], colors: [], selectedColor: '' };
         const rawImgs = jinaMarkdown.match(imgRegex) || [];
         const uniqueRaw = Array.from(new Set(rawImgs)).filter(u => 
           !u.includes('sprite') && !u.includes('icon') && !u.includes('logo') && !u.includes('play-icon') && !u.includes('transparent-pixel')
@@ -3415,6 +3595,32 @@ async function startServer() {
           }
         } catch { /* optional */ }
 
+        // Variation options: twister JSON first, then the visible size/colour pickers.
+        try {
+          const clean = (x: unknown) => String(x ?? '').replace(/\s+/g, ' ').trim();
+          const vm = html.match(/"variationValues"\s*:\s*(\{[^{}]*\})/);
+          if (vm) {
+            const v = JSON.parse(vm[1]);
+            variations.sizes = (v.size_name || v.size || []).map(clean).filter(Boolean);
+            variations.colors = (v.color_name || v.color || []).map(clean).filter(Boolean);
+          }
+          if (!variations.sizes.length) {
+            $('#native_dropdown_selected_size_name option, #variation_size_name li, [id^="inline-twister-row-size_name"] li').each((_, el) => {
+              const t = clean($(el).attr('data-a-html-content') || $(el).attr('title')?.replace(/^Click to select\s*/i, '') || $(el).find('.swatch-title-text, .a-button-text').first().text() || $(el).text());
+              if (t && t.length <= 24 && !/^select$/i.test(t)) variations.sizes.push(t);
+            });
+          }
+          if (!variations.colors.length) {
+            $('#variation_color_name li img, [id^="inline-twister-row-color_name"] li img').each((_, el) => {
+              const t = clean($(el).attr('alt'));
+              if (t && t.length <= 40) variations.colors.push(t);
+            });
+          }
+          variations.selectedColor = clean($('#variation_color_name .selection').first().text() || $('[id^="inline-twister-expanded-dimension-text-color_name"]').first().text());
+          variations.sizes = Array.from(new Set(variations.sizes)).slice(0, 14);
+          variations.colors = Array.from(new Set(variations.colors)).slice(0, 24);
+        } catch { /* optional */ }
+
         // Technical Specs
         $('#productDetails_techSpec_section_1 tr, #prodDetails table tr, table.techSpecRow tr, #technicalSpecifications_section_1 tr').each((_, el) => {
           const key = $(el).find('th').text().trim().replace(/\s+/g, ' ');
@@ -3458,32 +3664,6 @@ async function startServer() {
 
         // ── SCRAPE REAL CUSTOMER REVIEW PHOTOS (Verified Buyer Unboxing / Hands-on) ──
         const customerPhotoSelectors = [
-        // Variation options: twister JSON first, then the visible size/colour pickers.
-        try {
-          const clean = (x: unknown) => String(x ?? '').replace(/\s+/g, ' ').trim();
-          const vm = html.match(/"variationValues"\s*:\s*(\{[^{}]*\})/);
-          if (vm) {
-            const v = JSON.parse(vm[1]);
-            variations.sizes = (v.size_name || v.size || []).map(clean).filter(Boolean);
-            variations.colors = (v.color_name || v.color || []).map(clean).filter(Boolean);
-          }
-          if (!variations.sizes.length) {
-            $('#native_dropdown_selected_size_name option, #variation_size_name li, [id^="inline-twister-row-size_name"] li').each((_, el) => {
-              const t = clean($(el).attr('data-a-html-content') || $(el).attr('title')?.replace(/^Click to select\s*/i, '') || $(el).find('.swatch-title-text, .a-button-text').first().text() || $(el).text());
-              if (t && t.length <= 24 && !/^select$/i.test(t)) variations.sizes.push(t);
-            });
-          }
-          if (!variations.colors.length) {
-            $('#variation_color_name li img, [id^="inline-twister-row-color_name"] li img').each((_, el) => {
-              const t = clean($(el).attr('alt'));
-              if (t && t.length <= 40) variations.colors.push(t);
-            });
-          }
-          variations.selectedColor = clean($('#variation_color_name .selection').first().text() || $('[id^="inline-twister-expanded-dimension-text-color_name"]').first().text());
-          variations.sizes = Array.from(new Set(variations.sizes)).slice(0, 14);
-          variations.colors = Array.from(new Set(variations.colors)).slice(0, 24);
-        } catch { /* optional */ }
-
           'div[data-hook="cr-media-desktop"] img',
           'div#cr-media-desktop-view img',
           'div.review-image-tile img',
@@ -3704,6 +3884,7 @@ async function startServer() {
         relatedImages: uniqueMain.slice(0, 6),
         productVideos: finalProxiedVideos.slice(0, 10),
         colorImages: Array.from(new Set(colorImages)).slice(0, 12),
+        variations,
         provider: successProvider
       });
     } catch (error: any) {
@@ -3747,7 +3928,6 @@ async function startServer() {
       return res.json({ text: cachedResp.text, provider: cachedResp.provider, model: cachedResp.model, cached: true });
     }
 
-        variations,
     const providers = buildAiProviders();
     const ordered = orderAiProviders(provider, providers);
 
@@ -4212,9 +4392,10 @@ async function startServer() {
         }
       }
 
-      const isQuotaExceeded = c.quotaExceededDate === getTodayString();
-      if (isQuotaExceeded && isConnected) {
-        statusMessage = 'Daily YouTube Upload Limit Reached (Resets in 24h)';
+      const hold = uploadHoldReason(c);
+      const isQuotaExceeded = Boolean(hold);
+      if (hold && isConnected) {
+        statusMessage = `Uploads paused (${hold.reason}) until ${new Date(hold.until).toLocaleString()}`;
       }
 
       return {
@@ -4231,6 +4412,13 @@ async function startServer() {
         isConnected,
         status,
         statusMessage,
+        hasBackup: Boolean(c.backupTokens?.refresh_token || c.backupTokens?.access_token),
+        backupClientOf: c.backupClientOf,
+        isBackupProvider: getBackupProviderChannel(channels)?.id === c.id,
+        cloudProject: (c.clientId || '').split('-')[0] || undefined,
+        pendingThumbnails: loadPendingThumbnails().filter(p => p.channelId === c.id).length,
+        pendingUploads: loadPendingUploads().filter(p => p.channelId === c.id).length,
+        uploadResumeAt: hold?.until,
       };
     }));
 
@@ -4264,6 +4452,46 @@ async function startServer() {
     return res.json({ success: true, authUrl, channelId: channel ? channel.id : channelId });
   });
 
+  // GET /api/youtube/backup-auth-url → authorise a channel through another channel's OAuth app,
+  // so thumbnails/comments can bill that project when the channel's own project is out of quota.
+  app.get('/api/youtube/backup-auth-url', (req, res) => {
+    reloadEnv();
+    const channels = loadYouTubeChannels();
+    const channel = channels.find((c) => c.id === String(req.query.channelId || ''));
+    if (!channel) return res.status(404).json({ success: false, error: 'Channel not found' });
+    const provider = getBackupProviderChannel(channels, req.query.via ? String(req.query.via) : undefined);
+    if (!provider || provider.id === channel.id) return res.status(400).json({ success: false, error: 'No other channel app is available to act as backup' });
+    const oauth2 = getOAuth2Client({ ...provider, tokens: undefined } as any);
+    const authUrl = oauth2.generateAuthUrl({
+      access_type: 'offline',
+      prompt: 'consent select_account',
+      scope: [
+        'https://www.googleapis.com/auth/youtube.upload',
+        'https://www.googleapis.com/auth/youtube.force-ssl',
+        'https://www.googleapis.com/auth/youtube.readonly',
+      ],
+      state: `backup:${channel.id}:${provider.id}`,
+    });
+    return res.json({ success: true, authUrl, via: provider.name });
+  });
+
+  // POST /api/youtube/drain-queues → apply queued thumbnails/comments that are due (or all of one channel's now)
+  app.post('/api/youtube/drain-queues', async (req, res) => {
+    const channelId = req.body?.channelId ? String(req.body.channelId) : '';
+    if (channelId) {
+      const list = loadPendingThumbnails();
+      for (const p of list) if (p.channelId === channelId) p.nextAttemptAt = 0;
+      savePendingThumbnails(list);
+      const cl = loadPendingComments();
+      for (const p of cl) if (p.channelId === channelId) p.nextAttemptAt = 0;
+      savePendingComments(cl);
+    }
+    await processPendingThumbnails();
+    await processPendingComments();
+    const left = loadPendingThumbnails().filter(p => !channelId || p.channelId === channelId).length;
+    return res.json({ success: true, pendingThumbnails: left });
+  });
+
   // GET /api/youtube/oauth2callback → handles OAuth2 redirect from Google
   app.get('/api/youtube/oauth2callback', async (req, res) => {
     const code = req.query.code as string;
@@ -4271,6 +4499,42 @@ async function startServer() {
 
     if (!code) {
       return res.status(400).send('<h3>Google OAuth Error: No authorization code received.</h3>');
+    }
+
+    if (stateChannelId.startsWith('backup:')) {
+      const [, targetId, providerId] = stateChannelId.split(':');
+      const page = (ok: boolean, title: string, msg: string) => `<!DOCTYPE html><html><head><meta charset="utf-8"><title>${title}</title>
+<style>body{font-family:'Segoe UI',sans-serif;background:#09090b;color:#fafafa;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center}
+.card{background:#18181b;border:1px solid #27272a;border-radius:16px;padding:36px;max-width:500px}.i{width:52px;height:52px;border-radius:50%;background:${ok ? '#10b981' : '#e11d48'};display:flex;align-items:center;justify-content:center;margin:0 auto 18px;font-size:26px}
+p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class="card"><div class="i">${ok ? '✓' : '!'}</div><h2>${title}</h2><p>${msg}</p></div>
+<script>if(window.opener&&${ok}){window.opener.postMessage({type:'YOUTUBE_AUTH_SUCCESS',channelId:${JSON.stringify(targetId)}},'*');setTimeout(()=>window.close(),2500)}</script></body></html>`;
+      try {
+        const channels = loadYouTubeChannels();
+        const target = channels.find(c => c.id === targetId);
+        const provider = channels.find(c => c.id === providerId);
+        if (!target || !provider) return res.status(400).send(page(false, 'Backup not saved', 'Unknown channel.'));
+        const oauth2 = getOAuth2Client({ ...provider, tokens: undefined } as any);
+        const { tokens } = await oauth2.getToken(code);
+        oauth2.setCredentials(tokens);
+        // Make sure the user picked the right channel (brand accounts make this easy to get wrong).
+        const me = await google.youtube({ version: 'v3', auth: oauth2 }).channels.list({ part: ['snippet'], mine: true });
+        const got = me.data.items?.[0];
+        if (target.channelId && got?.id && got.id !== target.channelId) {
+          return res.status(400).send(page(false, 'Wrong channel selected', `You signed in as <b>${got.snippet?.title || got.id}</b>, but this backup is for <b>${target.name}</b>. Close this window and try again, choosing ${target.name} on Google's account screen.`));
+        }
+        target.backupTokens = tokens;
+        target.backupClientOf = provider.id;
+        saveYouTubeChannels(channels);
+        console.log(`[YouTube API] ✓ Thumbnail backup connected for "${target.name}" via ${provider.name}'s project.`);
+        // Apply this channel's waiting thumbnails/comments right away.
+        const list = loadPendingThumbnails(); for (const p of list) if (p.channelId === target.id) p.nextAttemptAt = 0; savePendingThumbnails(list);
+        const cl = loadPendingComments(); for (const p of cl) if (p.channelId === target.id) p.nextAttemptAt = 0; savePendingComments(cl);
+        processPendingThumbnails().catch(() => {}).then(() => processPendingComments().catch(() => {}));
+        return res.send(page(true, 'Thumbnail backup connected', `<b>${target.name}</b> will now set thumbnails and verdict comments through ${provider.name}'s project whenever its own quota runs out. Waiting thumbnails are being applied now.`));
+      } catch (err: any) {
+        const m = String(err?.response?.data?.error_description || err?.response?.data?.error?.message || err.message || err);
+        return res.status(500).send(page(false, 'Backup not saved', m.replace(/</g, '&lt;')));
+      }
     }
 
     try {
@@ -4683,6 +4947,25 @@ async function startServer() {
         }
       }
 
+      // YouTube per-channel upload limit / safety cap: don't call YouTube, keep the video for later.
+      const hold = uploadHoldReason(channel);
+      if (hold) {
+        const when = new Date(hold.until).toLocaleString();
+        const fromQueue = Boolean(req.body._queueId);
+        const queued = fromQueue ? null : queuePendingUpload(channel.id, req.body, uploadedVideoFile, uploadedThumbnailFile);
+        cleanupTempFiles();
+        console.log(`[YouTube API] ⏸ "${channel.name}" is paused (${hold.reason}) until ${when}; ${fromQueue ? 'queued item stays queued' : queued ? 'video saved to the upload queue' : 'could not queue'}.`);
+        return res.status(202).json({
+          success: false,
+          queued: Boolean(queued) || fromQueue,
+          isQuotaExceeded: true,
+          channelId: channel.id,
+          channelName: channel.name,
+          resumeAt: hold.until,
+          error: `"${channel.name}" is paused (${hold.reason}) until ${when}. ${queued ? 'The video is saved and will upload automatically then.' : ''}`.trim(),
+        });
+      }
+
       console.log(`[YouTube API] Uploading "${title}" (${(fileSize / (1024 * 1024)).toFixed(2)} MB) to channel "${channel.name}" (${channel.id})...`);
 
       const oauth2 = getOAuth2Client(channel);
@@ -4817,10 +5100,10 @@ async function startServer() {
         for (let thumbAttempt = 1; thumbAttempt <= 3; thumbAttempt++) {
           try {
             console.log(`[YouTube API] Uploading custom thumbnail for ${videoId} (attempt ${thumbAttempt}/3, ${thumbSizeKB}KB)...`);
-            await youtube.thumbnails.set({
+            await withYouTubeQuotaFallback(channel, 'thumbnail', (yt) => yt.thumbnails.set({
               videoId,
               media: { mimeType: prepared.mime, body: fs.createReadStream(prepared.path) },
-            });
+            }), youtube);
             console.log(`[YouTube API] ✓ Custom thumbnail set for ${videoId} (${channel.name})`);
             thumbnailUploaded = true;
             break;
@@ -4828,7 +5111,7 @@ async function startServer() {
             const rawMsg = String(thumbErr.response?.data?.error?.message || thumbErr.message || thumbErr).replace(/<[^>]+>/g, '');
             const thumbMsg = describeThumbnailError(rawMsg);
             if (isQuotaError(thumbErr)) {
-              console.warn(`[YouTube API] Thumbnail for ${videoId} blocked by ${channel.name}'s daily API quota.`);
+              console.warn(`[YouTube API] Thumbnail for ${videoId} blocked by ${channel.name}'s API quota${channel.backupTokens ? ' (backup project too)' : ' — connect a "Thumbnail backup" for this channel in the channel hub'}.`);
               queuePendingThumbnail(channel.id, videoId, prepared.path, msUntilQuotaReset(), rawMsg);
               break;
             }
@@ -4870,7 +5153,7 @@ async function startServer() {
         for (let attempt = 1; attempt <= 3; attempt++) {
           try {
             console.log(`[YouTube API] Posting verdict & direct buy link comment to video ${videoId} (attempt ${attempt}/3)...`);
-            const commentRes = await youtube.commentThreads.insert({
+            const commentRes: any = await withYouTubeQuotaFallback(channel, 'verdict comment', (yt) => yt.commentThreads.insert({
               part: ['snippet'],
               requestBody: {
                 snippet: {
@@ -4882,7 +5165,7 @@ async function startServer() {
                   },
                 },
               },
-            });
+            }), youtube);
             console.log(`[YouTube API] ✓ Pinned comment posted successfully on video ${videoId} (Comment ID: ${commentRes.data?.id})`);
             commentPosted = true;
             break;
@@ -4970,20 +5253,23 @@ async function startServer() {
       const channelIdStr = targetChannel?.id || req.body?.channelId || '';
 
       if (isUploadLimitExceeded) {
+        let resumeAt = Date.now() + 24 * 3600_000;
+        let queuedItem: PendingUpload | null = null;
         try {
-          const channels = loadYouTubeChannels();
-          const target = channels.find((c) => (targetChannel && (c.id === targetChannel.id || c.channelId === targetChannel.channelId)) || c.id === req.body?.channelId);
-          if (target) {
-            target.quotaExceededDate = getTodayString();
-            target.statusMessage = 'Daily YouTube upload limit reached for today (resets in 24h)';
-            saveYouTubeChannels(channels);
+          const chId = targetChannel?.id || String(req.body?.channelId || '');
+          resumeAt = markUploadBlocked(chId);
+          if (!req.body?._queueId && uploadedVideoFile?.path && fs.existsSync(uploadedVideoFile.path)) {
+            queuedItem = queuePendingUpload(chId, req.body, uploadedVideoFile, uploadedThumbnailFile);
           }
         } catch {}
+        cleanupTempFiles();
 
         console.warn(`[YouTube API] ⚠️ Daily YouTube upload limit reached for channel "${channelName}". YouTube restricts video uploads per channel per 24 hours.`);
         const quotaErrPayload = {
           success: false,
-          error: `YouTube daily upload limit reached for channel "${channelName}" (uploadLimitExceeded). YouTube limits how many videos can be uploaded per day. Please select a different connected channel or try again after YouTube resets the quota (usually 24h).`,
+          queued: Boolean(queuedItem) || Boolean(req.body?._queueId),
+          resumeAt,
+          error: `YouTube's upload limit for "${channelName}" was reached (uploadLimitExceeded). Uploads to this channel are paused until ${new Date(resumeAt).toLocaleString()}${queuedItem ? '; this video is saved and will upload automatically then' : ''}.`,
           isQuotaExceeded: true,
           channelId: channelIdStr,
           channelName: channelName,
@@ -5230,7 +5516,9 @@ async function startServer() {
   const host = process.env.DOCKER === 'true' || isCI ? '0.0.0.0' : '127.0.0.1';
   // Post any verdict comments that were waiting for a channel's API quota to reset.
   // Thumbnails first (they matter more for clicks), then verdict comments.
-  const drainYouTubeQueues = () => processPendingThumbnails().catch(() => {}).then(() => processPendingComments().catch(() => {}));
+  const drainYouTubeQueues = () => processPendingUploads().catch(() => {})
+    .then(() => processPendingThumbnails().catch(() => {}))
+    .then(() => processPendingComments().catch(() => {}));
   // DISABLE_BACKGROUND_JOBS=true lets a second test instance run without posting to YouTube twice.
   if (process.env.DISABLE_BACKGROUND_JOBS !== 'true') {
     setTimeout(drainYouTubeQueues, 30_000);
