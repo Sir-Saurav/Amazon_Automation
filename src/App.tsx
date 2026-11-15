@@ -893,6 +893,8 @@ export default function App() {
         affiliateLink: product.affiliateUrl,
         targetGroupId,
         productTitle: product.title,
+        asin: product.asin,
+        requestId: `${product.asin}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       },
     ]);
     // Silently switch to batch mode if not already there so BatchMode's useEffect can process
@@ -908,6 +910,8 @@ export default function App() {
         affiliateLink: p.affiliateUrl,
         targetGroupId,
         productTitle: p.title,
+        asin: p.asin,
+        requestId: `${p.asin}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       })),
     ]);
     setMode('batch');

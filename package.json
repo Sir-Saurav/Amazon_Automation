@@ -19,6 +19,7 @@
     "test:fact": "tsx scripts/test_fact_sheet.ts",
     "test:speech": "tsx scripts/test_speech_prep_v2.ts && tsx scripts/test_speech_prep.ts",
     "pron:audition": "tsx scripts/pronunciation_audition.ts",
+    "test:audience": "tsx scripts/test_audience_and_laptops.ts",
     "eval:scripts": "tsx scripts/eval_scripts.ts",
     "test:pinterest": "tsx scripts/test_pinterest_copy.ts",
     "test:zernio": "tsx scripts/test_zernio_flow.ts",

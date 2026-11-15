@@ -13,6 +13,7 @@ import { generateText, type AIProvider } from '../aiUtils';
 import type { FactSheet, ScriptStatus } from './types';
 import { factLines } from './factSheet';
 import { impliedCapabilityTerms } from '../../config/capabilityLexicon';
+import { isGenericPersonaLabel } from '../audienceSpecificity';
 
 // ── Prompt builders (plan 4.1 / 4.2 verbatim contracts) ─────────────────────
 
@@ -52,7 +53,7 @@ PRODUCT TYPE: ${productType}
 Return JSON:
 {"personas":[
   {"id":"P1",
-   "who":"a specific person, 3-8 words (e.g. 'weekend DIYer with a small garage')",
+   "who":"a specific person AND their task, 5-14 words (e.g. 'computer-science student compiling code and running a couple of VMs', 'weekend DIYer with a small garage')",
    "pain":"their problem in their own words, first person, max 18 words",
    "moment":"the exact moment they feel it, max 14 words",
    "fact_ids":["facts that solve it"],
@@ -63,6 +64,7 @@ Return JSON:
 Rules:
 - 4 to 6 personas. Make them DIFFERENT kinds of people: at least one professional, one hobbyist or home user, one practical/budget-minded buyer, and one gift or upgrade buyer IF the facts support it.
 - Every persona must cite at least one fact id that truly solves their pain.
+- "who" is never a bare group ("students", "professionals", "gamers", "busy parents", "everyone"): name the role AND the concrete task the cited fact makes possible.
 - No persona may rely on a feature the facts do not confirm.
 - 1 or 2 "not_for" entries, each grounded in a fact or a confirmed limitation.
 Return ONLY valid JSON, no markdown fences.`;
@@ -131,6 +133,8 @@ export function validateBuyerMap(raw: any, sheet: FactSheet): { map: BuyerMap; d
       .map(String)
       .filter((id: string) => validIds.has(id));
     if (!who || ids.length === 0) { dropped++; continue; }
+    // Bare groups ("students", "busy professionals") sell nothing; drop them so the retry asks again.
+    if (isGenericPersonaLabel(who)) { dropped++; continue; }
     personas.push({
       id: String(p?.id || `P${personas.length + 1}`),
       who,

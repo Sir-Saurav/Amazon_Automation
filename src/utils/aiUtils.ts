@@ -29,6 +29,7 @@ import {
   parseJsonLoose,
 } from './dynamicScriptEngine';
 import { runClaimGates, toWriterSentences } from './scriptEngine/claimGates';
+import { AUDIENCE_RULES, buildPersonaAnchors } from './audienceSpecificity';
 import { buildDeterministicFactSheet } from './scriptEngine/factSheet';
 
 export {
@@ -190,7 +191,7 @@ export function cleanScript(script: string): string {
 
   // 7. Strip prompt echo headers & block-level instructions BEFORE spoken text
   const promptInstructionBlockPatterns = [
-    /^(?:ROLE|INPUT DATA|ABSOLUTE FACT RULES|STRUCTURE|RETENTION RULES|STYLE RULES|BANNED WORDS|HONESTY AND COMPLIANCE|You are a veteran|You are a trusted|CORE MISSION:|CRITICAL PRODUCT NAME|PERSUASIVE SELLING & FEATURE BREAKDOWN|OUTPUT FORMAT:|CHANNEL TARGET & PERSONA|Destination Channel:|Target Audience:|Editorial Angle:|Voice Personality:|Write a (?:high-converting|persuasive|engaging|comprehensive|deep-dive)\b|TRUE PRODUCT NAME|FULL PRODUCT DETAILS|Product name:|Price:|Verified specs:|Unique\/rarely discussed points:|Real drawbacks:|Ideal buyer:|Not for:|Target length:|OPENING HOOK INSTRUCTION:|REQUIRED (?:HIGH-CONVERTING|\d+-PART|DEEP-DIVE|EXPERT|6-PART|7-PART|5-PART).*?STRUCTURE|TARGET (?:LENGTH|WORD COUNT):|CRITICAL DURATION & WORD COUNT|CRITICAL LENGTH EXPANSION MANDATE|DETAILED FEATURE BREAKDOWN:|UNIQUE SELLING POINTS|FOMO & PSYCHOLOGICAL MOTIVATION|SATISFACTION GUARANTEE|NATURAL SPOKEN DELIVERY|Plain spoken script ONLY|BANNED:\s*["“]|The Spoken Product Name is explicitly|Extract specs & benefits|Output ONLY the words to be spoken aloud|Start DIRECTLY with the first spoken word|Deliver a compelling, highly engaging, and persuasive product breakdown|Strictly minimum 5 minutes|Roughly 3-4 minutes).*/gim,
+    /^(?:ROLE|WHO IT'S FOR: BE SPECIFIC|PERSONA IDEAS GROUNDED IN THIS PRODUCT|INPUT DATA|ABSOLUTE FACT RULES|STRUCTURE|RETENTION RULES|STYLE RULES|BANNED WORDS|HONESTY AND COMPLIANCE|You are a veteran|You are a trusted|CORE MISSION:|CRITICAL PRODUCT NAME|PERSUASIVE SELLING & FEATURE BREAKDOWN|OUTPUT FORMAT:|CHANNEL TARGET & PERSONA|Destination Channel:|Target Audience:|Editorial Angle:|Voice Personality:|Write a (?:high-converting|persuasive|engaging|comprehensive|deep-dive)\b|TRUE PRODUCT NAME|FULL PRODUCT DETAILS|Product name:|Price:|Verified specs:|Unique\/rarely discussed points:|Real drawbacks:|Ideal buyer:|Not for:|Target length:|OPENING HOOK INSTRUCTION:|REQUIRED (?:HIGH-CONVERTING|\d+-PART|DEEP-DIVE|EXPERT|6-PART|7-PART|5-PART).*?STRUCTURE|TARGET (?:LENGTH|WORD COUNT):|CRITICAL DURATION & WORD COUNT|CRITICAL LENGTH EXPANSION MANDATE|DETAILED FEATURE BREAKDOWN:|UNIQUE SELLING POINTS|FOMO & PSYCHOLOGICAL MOTIVATION|SATISFACTION GUARANTEE|NATURAL SPOKEN DELIVERY|Plain spoken script ONLY|BANNED:\s*["“]|The Spoken Product Name is explicitly|Extract specs & benefits|Output ONLY the words to be spoken aloud|Start DIRECTLY with the first spoken word|Deliver a compelling, highly engaging, and persuasive product breakdown|Strictly minimum 5 minutes|Roughly 3-4 minutes).*/gim,
     // Numbered prompt instruction echoes like: "1. HOOK (0:00-0:20...)" or "1. Magnetic Hook: ..."
     /^\s*\d+[\.\)]\s*(?:HOOK|PROMISE\s*(?:\+|and)\s*OPEN\s*LOOP|QUICK\s*SNAPSHOT|THE\s*STANDOUT\s*FEATURES|STANDOUT\s*FEATURES|THE\s*HONEST\s*PART|HONEST\s*PART|VALUE\s*CHECK|VERDICT\s*(?:\+|and)\s*CTA|Magnetic Hook|The Core Problem It Solves|Standout Features Deep-Dive|Irresistible FOMO & Value|Strong Call to Action)\s*\([^)]*\)\s*[:–—-].*/gim,
     // Numbered prompt mandate bullets
@@ -1169,39 +1170,44 @@ export function deriveDrawbacks(title: string, specs: string[]): string[] {
 }
 
 export function deriveIdealBuyer(title: string, specs: string[]): string {
+  // Specific people tied to listed specs ("a computer-science student compiling code and running a
+  // couple of virtual machines (16GB RAM)") instead of "students and professionals".
+  const anchors = buildPersonaAnchors(title, [], specs);
+  if (anchors.length >= 2) return anchors.slice(0, 4).join('; ');
   const lower = title.toLowerCase();
   const bp = getCategoryBlueprint(title, specs.join(' '));
+  const lead = anchors.length ? `${anchors[0]}; ` : '';
 
   if (bp.id === 'smart_home') {
-    return 'Homeowners, renters, parents, and apartment dwellers looking for automatic hands-free illumination and smart home convenience in hallways, stairways, and closets without hiring an electrician';
+    return `${lead}a renter who wants a dark hallway or closet lit automatically without hiring an electrician; a parent who wants hands-free light for night-time trips down the stairs`;
   }
   if (bp.id === 'wearable') {
-    return 'Active individuals, fitness enthusiasts, and busy professionals who want reliable health tracking, sleep monitoring, and glanceable notifications without reaching for their smartphone';
+    return `${lead}a runner who wants pace and heart rate on the wrist without carrying a phone; someone tracking sleep night by night`;
   }
   if (bp.id === 'tv_display') {
-    return 'Movie buffs, sports fans, console gamers, and families wanting a vibrant, responsive entertainment centerpiece for their living room or media room';
+    return `${lead}a console gamer who wants a responsive screen for weekend sessions; a family that watches movies together in the living room`;
   }
   if (bp.id === 'audio') {
     const isSpeaker = /\b(?:speakers?|bookshelf|soundbar|subwoofer|studio\s*monitor|acoustic|edifier)\b/i.test(lower);
     if (isSpeaker) {
-      return 'Music lovers, desk setup builders, vinyl turntable owners, and PC or TV audio upgraders looking for rich stereo sound without needing a bulky external receiver';
+      return `${lead}a desk-setup builder replacing tinny laptop speakers for music while working; a vinyl listener adding powered speakers to a turntable without a separate receiver`;
     }
-    return 'Daily commuters, gym-goers, remote workers, and podcast listeners who value clear vocal separation, punchy sound quality, and comfortable long-session wear';
+    return `${lead}a commuter who wants clear sound on a loud train; a remote worker taking calls from a busy café`;
   }
   if (bp.id === 'power') {
-    return 'Travelers, multi-device tech users, and remote professionals needing fast, reliable wattage to power phones, tablets, and laptops from a single compact unit';
+    return `${lead}a traveler keeping a phone and tablet charged through a long airport layover; a student topping up a USB-C laptop between classes`;
   }
   if (bp.id === 'computing') {
     if (lower.includes('gaming') || specs.some(s => s.includes('RTX') || s.includes('GTX'))) {
-      return 'Gamers and content creators looking for solid frame rates and responsive processing at a fair price';
+      return `${lead}a PC gamer who wants new releases to run smoothly on the listed graphics card; a streamer who games and edits clips on the same machine`;
     }
     if (lower.includes('laptop')) {
-      return 'On-the-go professionals and students who prioritize battery efficiency, portable weight, and reliable daily computing';
+      return `${lead}a high-schooler doing Google Docs, research and Zoom classes; a remote worker who moves between the kitchen table and a coffee shop with the listed battery life`;
     }
-    return 'Home office professionals, students, remote workers, and families who need dependable, everyday multitasking performance without complicated setup';
+    return `${lead}a home-office worker running video calls, spreadsheets and email side by side; a family sharing one computer for homework and photo storage`;
   }
 
-  return 'Everyday consumers seeking reliable performance, solid build quality, and straightforward daily utility in this category';
+  return `${lead}pick 2-3 specific people from the specs above (person + exact task + the listed spec that makes it fit), not generic groups`;
 }
 
 export function deriveNotFor(title: string, specs: string[]): string {
@@ -1209,15 +1215,15 @@ export function deriveNotFor(title: string, specs: string[]): string {
   const lower = title.toLowerCase();
   const hasDedicated = specs.some(s => s.includes('Dedicated Graphics'));
   if (bp.id === 'computing' && !hasDedicated) {
-    return 'Competitive high-refresh AAA PC gamers or professional 3D visual effects animators needing discrete GPU horsepower';
+    return 'a gamer who wants new AAA releases at high settings, or a 3D artist rendering heavy scenes; both need a dedicated graphics card this machine does not list';
   }
   if (bp.id === 'computing' && lower.includes('gaming')) {
-    return 'Shoppers who only need a simple, inexpensive web-browsing machine';
+    return 'a student who only needs Google Docs, email and streaming; a cheaper, lighter laptop does that job';
   }
   if (bp.id === 'audio') {
     const isSpeaker = /\b(?:speakers?|bookshelf|soundbar|subwoofer|studio\s*monitor|acoustic|edifier)\b/i.test(lower);
     if (isSpeaker) {
-      return 'Buyers looking for portable battery-powered outdoor speakers or wireless streaming-only setups without wired connections';
+      return 'someone who wants a battery-powered speaker to carry to the beach or a backyard party';
     }
   }
   return bp.fallbackNotFor;
@@ -1262,6 +1268,8 @@ SPEECH-READY WRITING (Edge TTS will read this aloud — write for the ear):
 BANNED WORDS AND PHRASES:
 gamechanger, game-changing, unparalleled, perfect choice, absolute steal, revolutionary, cutting-edge, seamless, powerhouse, next level, transform the way you live, you'll never regret, a world of possibilities, the future of computing, a cut above the rest, unbeatable, "this is a desktop that can handle anything."
 Never repeat any adjective or key phrase more than once. Mention any single feature a maximum of twice.
+
+${AUDIENCE_RULES}
 
 HONESTY AND COMPLIANCE:
 - Include a brief natural line that the link is an affiliate link and may earn a commission, if this is an affiliate video.

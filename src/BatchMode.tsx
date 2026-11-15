@@ -105,6 +105,8 @@ export interface BatchGroupSummary {
   channelName: string;
   targetChannelId?: string;
   itemCount: number;
+  /** ASINs already queued in this group (lets the discovery modal block duplicates). */
+  asins?: string[];
 }
 
 export interface DiscoveredBatchItemPayload {
@@ -112,6 +114,24 @@ export interface DiscoveredBatchItemPayload {
   affiliateLink: string;
   targetGroupId?: string;
   productTitle?: string;
+  /** Unique per click, so the same product can be re-added after it was removed from the batch. */
+  requestId?: string;
+  asin?: string;
+}
+
+/** Result of ingesting discovery items, broadcast as the 'batch_discovery_result' window event. */
+export interface DiscoveryIngestResult {
+  requestIds: string[];
+  added: string[];       // ASINs (or URLs) added to at least one group
+  duplicates: string[];  // already in every target group
+  target: string;        // human description of where they went
+}
+
+/** ASIN from any Amazon URL (or the URL itself, lowercased, when no ASIN is present). */
+export function batchItemKey(url: string): string {
+  const u = String(url || '').trim();
+  const m = u.match(/(?:\/dp\/|\/gp\/product\/|\/product\/|[?&]asin=)([A-Z0-9]{10})/i) || u.match(/^([A-Z0-9]{10})$/i);
+  return m ? m[1].toUpperCase() : u.toLowerCase();
 }
 
 // ── Saved batch queue ──────────────────────────────────────────────────────
@@ -651,7 +671,8 @@ export default function BatchMode({
       name: g.name,
       channelName: g.channelName || 'All Channels (11 Channels)',
       targetChannelId: g.targetChannelId || 'all-channels',
-      itemCount: g.items.filter(it => it.amazonUrl && it.amazonUrl.trim() !== '').length
+      itemCount: g.items.filter(it => it.amazonUrl && it.amazonUrl.trim() !== '').length,
+      asins: g.items.filter(it => it.amazonUrl && it.amazonUrl.trim() !== '').map(it => batchItemKey(it.amazonUrl)),
     }));
     try {
       localStorage.setItem('batch_group_summaries', JSON.stringify(summaries));
@@ -661,123 +682,136 @@ export default function BatchMode({
     }
   }, [groups]);
 
-  // Guard against duplicate ingestion in React StrictMode
+  // Guard against duplicate ingestion (React StrictMode runs effects twice): keyed by the
+  // per-click requestId, so re-adding a product after removing it from the batch still works.
   const processedBatchKeysRef = useRef<Set<string>>(new Set());
 
-  // Ingest items added via Amazon Product Discovery
+  // Ingest items added via Amazon Product Discovery. Duplicates are detected by ASIN against the
+  // live groups, and the exact outcome is broadcast back to the modal so its feedback is truthful.
   useEffect(() => {
     if (!discoveredBatchItems || discoveredBatchItems.length === 0) return;
 
-    // Filter items not yet ingested in this session by key: URL + targetGroupId
-    const itemsToIngest = discoveredBatchItems.filter(
-      item => item.amazonUrl && !processedBatchKeysRef.current.has(`${item.amazonUrl.trim().toLowerCase()}::${item.targetGroupId || 'all'}`)
-    );
+    const keyOf = (item: DiscoveredBatchItemPayload) =>
+      item.requestId || `${item.amazonUrl.trim().toLowerCase()}::${item.targetGroupId || 'all'}`;
+    const itemsToIngest = discoveredBatchItems.filter(item => item.amazonUrl && !processedBatchKeysRef.current.has(keyOf(item)));
 
     // Immediately signal parent to clear queue so it doesn't linger
     onClearDiscoveredBatchItems?.();
-
     if (itemsToIngest.length === 0) return;
+    itemsToIngest.forEach(item => processedBatchKeysRef.current.add(keyOf(item)));
 
-    // Record as processed
-    itemsToIngest.forEach(item => {
-      processedBatchKeysRef.current.add(`${item.amazonUrl.trim().toLowerCase()}::${item.targetGroupId || 'all'}`);
+    const makeItem = (url: string, aff: string): BatchItem => ({
+      id: Math.random().toString(36).substring(7),
+      amazonUrl: url,
+      affiliateLink: aff,
+      alibabaAffiliateLink: '',
+      status: 'idle',
+    });
+    const makeGroup = (name: string, items: BatchItem[]): BatchGroup => ({
+      id: Math.random().toString(36).substring(7),
+      name,
+      introVideo: null,
+      outroVideo: null,
+      bgMusic: null,
+      bgMusicVolume: 0.20,
+      channelName: 'All Channels (13 Channels)',
+      targetChannelId: 'all-channels',
+      autoUploadToYouTube: true,
+      autoUploadShortsToYouTube: false,
+      createShorts: true,
+      showSocialOverlay: localStorage.getItem('showSocialOverlay') !== 'false',
+      showQRCode: localStorage.getItem('showQRCode') !== 'false',
+      showStockFootage: localStorage.getItem('showStockFootage') !== 'false',
+      useStockFootageOnly: localStorage.getItem('useStockFootageOnly') === 'true',
+      items,
+      exportMethod: (localStorage.getItem('exportMethod') as 'live' | 'cpu') || 'cpu',
+      contentType: (localStorage.getItem('contentType') as 'standard' | 'long') || 'standard',
+      isExpanded: true,
     });
 
+    // Compute the new groups from the current snapshot (outside the state updater, so StrictMode's
+    // double-invoked updaters cannot create two "new" groups or double-count).
+    let next = [...groupsRef.current];
+    const added: string[] = [];
+    const duplicates: string[] = [];
     let targetSummaryDesc = 'batch';
+    const addTo = (group: BatchGroup, url: string, aff: string): { group: BatchGroup; added: boolean } => {
+      const existing = group.items.filter(it => it.amazonUrl && it.amazonUrl.trim() !== '');
+      if (existing.some(it => batchItemKey(it.amazonUrl) === batchItemKey(url))) return { group: { ...group, items: existing.length ? existing : group.items }, added: false };
+      return { group: { ...group, items: [...existing, makeItem(url, aff)] }, added: true };
+    };
 
-    setGroups(prev => {
-      let next = [...prev];
-      if (next.length === 0) return next;
+    for (const item of itemsToIngest) {
+      const cleanUrl = item.amazonUrl.trim();
+      const cleanAffiliate = (item.affiliateLink || '').trim();
+      const key = item.asin || batchItemKey(cleanUrl);
+      let target = item.targetGroupId || 'all';
+      // A stale group id (group deleted since the modal opened) falls back to all groups.
+      if (target !== 'all' && target !== 'new' && !next.some(g => g.id === target)) target = 'all';
+      if (target === 'all' && next.length === 0) target = 'new';
 
-      for (const item of itemsToIngest) {
-        const cleanUrl = item.amazonUrl.trim();
-        const cleanAffiliate = item.affiliateLink.trim();
-        const target = item.targetGroupId || 'all';
-
-        if (target === 'all') {
-          targetSummaryDesc = `ALL ${next.length} groups`;
-          next = next.map(group => {
-            const existingItems = group.items.filter(it => it.amazonUrl && it.amazonUrl.trim() !== '');
-            const alreadyHasUrl = existingItems.some(it => it.amazonUrl.trim().toLowerCase() === cleanUrl.toLowerCase());
-            if (alreadyHasUrl) return group;
-
-            const newItem: BatchItem = {
-              id: Math.random().toString(36).substring(7),
-              amazonUrl: cleanUrl,
-              affiliateLink: cleanAffiliate,
-              alibabaAffiliateLink: '',
-              status: 'idle',
-            };
-            return {
-              ...group,
-              items: [...existingItems, newItem]
-            };
-          });
-        } else if (target === 'new') {
-          const newGroupId = Math.random().toString(36).substring(7);
-          const newGroupName = `Group ${nextGroupNumber.current++}`;
-          targetSummaryDesc = `newly created "${newGroupName}"`;
-          const newItem: BatchItem = {
-            id: Math.random().toString(36).substring(7),
-            amazonUrl: cleanUrl,
-            affiliateLink: cleanAffiliate,
-            alibabaAffiliateLink: '',
-            status: 'idle',
-          };
-          next.push({
-            id: newGroupId,
-            name: newGroupName,
-            introVideo: null,
-            outroVideo: null,
-            bgMusic: null,
-            bgMusicVolume: 0.20,
-            channelName: 'All Channels (13 Channels)',
-            targetChannelId: 'all-channels',
-            autoUploadToYouTube: true,
-            autoUploadShortsToYouTube: false,
-            createShorts: true,
-            showSocialOverlay: localStorage.getItem('showSocialOverlay') !== 'false',
-            showQRCode: localStorage.getItem('showQRCode') !== 'false',
-            showStockFootage: localStorage.getItem('showStockFootage') !== 'false',
-            useStockFootageOnly: localStorage.getItem('useStockFootageOnly') === 'true',
-            items: [newItem],
-            exportMethod: (localStorage.getItem('exportMethod') as 'live' | 'cpu') || 'cpu',
-            contentType: (localStorage.getItem('contentType') as 'standard' | 'long') || 'standard',
-            isExpanded: true
-          });
-        } else {
-          // Specific target group
-          const targetGrp = next.find(g => g.id === target);
-          if (targetGrp) {
-            targetSummaryDesc = `"${targetGrp.name}"`;
-          }
-          next = next.map(group => {
-            if (group.id !== target) return group;
-
-            const existingItems = group.items.filter(it => it.amazonUrl && it.amazonUrl.trim() !== '');
-            const alreadyHasUrl = existingItems.some(it => it.amazonUrl.trim().toLowerCase() === cleanUrl.toLowerCase());
-            if (alreadyHasUrl) return group;
-
-            const newItem: BatchItem = {
-              id: Math.random().toString(36).substring(7),
-              amazonUrl: cleanUrl,
-              affiliateLink: cleanAffiliate,
-              alibabaAffiliateLink: '',
-              status: 'idle',
-            };
-            return {
-              ...group,
-              items: [...existingItems, newItem]
-            };
-          });
-        }
+      let addedAny = false;
+      if (target === 'new') {
+        const newGroupName = `Group ${nextGroupNumber.current++}`;
+        targetSummaryDesc = `new group "${newGroupName}"`;
+        next.push(makeGroup(newGroupName, [makeItem(cleanUrl, cleanAffiliate)]));
+        addedAny = true;
+      } else if (target === 'all') {
+        targetSummaryDesc = next.length === 1 ? `"${next[0].name}"` : `all ${next.length} groups`;
+        next = next.map(g => { const r = addTo(g, cleanUrl, cleanAffiliate); if (r.added) addedAny = true; return r.group; });
+      } else {
+        next = next.map(g => {
+          if (g.id !== target) return g;
+          targetSummaryDesc = `"${g.name}"`;
+          const r = addTo(g, cleanUrl, cleanAffiliate);
+          if (r.added) addedAny = true;
+          return r.group;
+        });
       }
+      (addedAny ? added : duplicates).push(key);
+    }
 
-      groupsRef.current = next;
-      return next;
-    });
+    if (added.length > 0) {
+      // Merge into the LATEST state (a running batch may have updated item statuses since the
+      // snapshot): keep prev groups, append only the new items/groups. Idempotent by id, so
+      // StrictMode's double-invoked updater is harmless.
+      const snapshotIds = new Set(groupsRef.current.map(g => g.id));
+      const newGroups = next.filter(g => !snapshotIds.has(g.id));
+      const addedItemsByGroup = new Map<string, BatchItem[]>();
+      for (const g of next) {
+        if (!snapshotIds.has(g.id)) continue;
+        const before = new Set((groupsRef.current.find(x => x.id === g.id)?.items || []).map(it => it.id));
+        const fresh = g.items.filter(it => !before.has(it.id));
+        if (fresh.length) addedItemsByGroup.set(g.id, fresh);
+      }
+      setGroups(prev => {
+        const merged = prev.map(g => {
+          const fresh = addedItemsByGroup.get(g.id);
+          if (!fresh) return g;
+          const have = new Set(g.items.map(it => it.id));
+          const existing = g.items.filter(it => it.amazonUrl && it.amazonUrl.trim() !== '');
+          return { ...g, items: [...existing, ...fresh.filter(it => !have.has(it.id))] };
+        });
+        const prevIds = new Set(prev.map(g => g.id));
+        const out = [...merged, ...newGroups.filter(g => !prevIds.has(g.id))];
+        groupsRef.current = out;
+        return out;
+      });
+    }
 
-    showToast('success', `✓ Successfully queued ${itemsToIngest.length} product(s) into ${targetSummaryDesc}!`);
+    const result: DiscoveryIngestResult = {
+      requestIds: itemsToIngest.map(i => i.requestId || '').filter(Boolean),
+      added,
+      duplicates,
+      target: targetSummaryDesc,
+    };
+    try { window.dispatchEvent(new CustomEvent('batch_discovery_result', { detail: result })); } catch (_) {}
+
+    if (added.length > 0) {
+      showToast('success', `Added ${added.length} product(s) to ${targetSummaryDesc}${duplicates.length ? ` (${duplicates.length} already there)` : ''}.`);
+    } else {
+      showToast('info', `${duplicates.length} product(s) already in ${targetSummaryDesc}; nothing added.`);
+    }
   }, [discoveredBatchItems, onClearDiscoveredBatchItems]);
 
 

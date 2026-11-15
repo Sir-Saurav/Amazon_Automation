@@ -66,6 +66,19 @@ export interface AmazonDiscoveredProduct {
   viralHook: string;
   badge?: string;
   trendSource?: string;
+  laptopSpecs?: {
+    isLaptop: boolean;
+    brand?: string;
+    types: string[];
+    screenInches?: number;
+    cpuFamily?: string;
+    cpuLabel?: string;
+    ramGB?: number;
+    storageGB?: number;
+    gpuFamily?: string;
+    gpuLabel?: string;
+    os?: string;
+  };
 }
 
 export interface BatchGroupSummary {
@@ -74,6 +87,57 @@ export interface BatchGroupSummary {
   channelName: string;
   targetChannelId?: string;
   itemCount: number;
+  asins?: string[];
+}
+
+interface LaptopFilterState {
+  brands: string[];
+  types: string[];
+  screen: string;
+  cpu: string;
+  minRamGB: string;
+  minStorageGB: string;
+  gpu: string;
+  os: string;
+}
+
+const EMPTY_LAPTOP_FILTERS: LaptopFilterState = { brands: [], types: [], screen: '', cpu: '', minRamGB: '', minStorageGB: '', gpu: '', os: '' };
+
+const LAPTOP_BRAND_OPTIONS = [
+  { key: 'dell', label: 'Dell / Alienware' }, { key: 'hp', label: 'HP' }, { key: 'lenovo', label: 'Lenovo' },
+  { key: 'asus', label: 'ASUS / ROG' }, { key: 'acer', label: 'Acer' }, { key: 'apple', label: 'Apple MacBook' },
+  { key: 'msi', label: 'MSI' }, { key: 'microsoft', label: 'Surface' }, { key: 'samsung', label: 'Samsung' },
+  { key: 'razer', label: 'Razer' }, { key: 'gigabyte', label: 'Gigabyte' }, { key: 'lg', label: 'LG gram' },
+];
+const LAPTOP_TYPE_OPTIONS = [
+  { key: 'gaming', label: '🎮 Gaming' }, { key: '2in1', label: '🔄 2-in-1' }, { key: 'chromebook', label: '🌐 Chromebook' },
+  { key: 'ultrabook', label: '🪶 Thin & light' }, { key: 'business', label: '💼 Business' }, { key: 'student', label: '🎓 Student' },
+  { key: 'workstation', label: '🛠️ Workstation' }, { key: 'budget', label: '💲 Budget' },
+];
+
+function readLocal(key: string, fallback: string): string {
+  try { return localStorage.getItem(key) || fallback; } catch { return fallback; }
+}
+function writeLocal(key: string, value: string) {
+  try { localStorage.setItem(key, value); } catch { /* storage blocked */ }
+}
+
+function laptopFiltersPayload(f: LaptopFilterState) {
+  return {
+    brands: f.brands,
+    types: f.types,
+    screen: f.screen || undefined,
+    cpu: f.cpu || undefined,
+    minRamGB: f.minRamGB ? Number(f.minRamGB) : undefined,
+    minStorageGB: f.minStorageGB ? Number(f.minStorageGB) : undefined,
+    gpu: f.gpu || undefined,
+    os: f.os || undefined,
+  };
+}
+
+function formatStorage(gb?: number): string | null {
+  if (!gb) return null;
+  return gb >= 1024 ? `${+(gb / 1024).toFixed(1)}TB` : `${gb}GB`;
 }
 
 interface AmazonProductDiscoveryModalProps {
@@ -97,7 +161,10 @@ const TREND_SOURCES = [
 ];
 
 const QUICK_SEARCH_CHIPS = [
-  { label: '💻 Laptops', query: 'laptop' },
+  { label: '💻 Laptops', query: 'laptop', category: 'laptops' },
+  { label: '🎮 Gaming Laptops', query: '', category: 'laptops', laptopType: 'gaming' },
+  { label: '🍎 MacBooks', query: '', category: 'laptops', laptopBrand: 'apple' },
+  { label: '🌐 Chromebooks', query: '', category: 'laptops', laptopType: 'chromebook' },
   { label: '🎧 Earbuds', query: 'wireless earbuds' },
   { label: '⌚ Smart Watches', query: 'smart watch' },
   { label: '🔋 Power Banks', query: 'power bank' },
@@ -107,7 +174,7 @@ const QUICK_SEARCH_CHIPS = [
   { label: '🔊 Bluetooth Speakers', query: 'bluetooth speaker' },
   { label: '⌨️ Keyboards', query: 'mechanical keyboard' },
   { label: '📲 Tablets', query: 'tablet' },
-];
+] as Array<{ label: string; query: string; category?: string; laptopType?: string; laptopBrand?: string }>;
 
 export default function AmazonProductDiscoveryModal({
   isOpen,
@@ -129,7 +196,26 @@ export default function AmazonProductDiscoveryModal({
     setCommittedQuery(typeof q === 'string' ? q : searchQuery);
     setSearchNonce(n => n + 1);
   };
-  const [selectedCategory, setSelectedCategory] = useState('all');
+  // Remember the last category (laptops users land straight back on laptops).
+  const [selectedCategory, setSelectedCategoryState] = useState(() => readLocal('discovery_category', 'all'));
+  const setSelectedCategory = (c: string) => { setSelectedCategoryState(c); writeLocal('discovery_category', c); };
+  const [laptopFilters, setLaptopFilters] = useState<LaptopFilterState>(EMPTY_LAPTOP_FILTERS);
+  const [maxSalesRank, setMaxSalesRank] = useState<string>('');
+  const [specFilteredCount, setSpecFilteredCount] = useState(0);
+  const [specUnknownCount, setSpecUnknownCount] = useState(0);
+  const [autoPaging, setAutoPaging] = useState(false);
+  const [laptopPanelOpen, setLaptopPanelOpen] = useState(true);
+  const isLaptopMode = selectedCategory === 'laptops';
+  const laptopFilterKey = JSON.stringify(laptopFilters);
+  const toggleLaptopList = (field: 'brands' | 'types', key: string) => {
+    setLaptopFilters(prev => {
+      const list = prev[field].includes(key) ? prev[field].filter(k => k !== key) : [...prev[field], key];
+      return { ...prev, [field]: list };
+    });
+  };
+  const activeLaptopFilterCount = isLaptopMode
+    ? laptopFilters.brands.length + laptopFilters.types.length + [laptopFilters.screen, laptopFilters.cpu, laptopFilters.minRamGB, laptopFilters.minStorageGB, laptopFilters.gpu, laptopFilters.os].filter(Boolean).length
+    : 0;
   const [priceRange, setPriceRange] = useState<string>('all');
   const [customMinPrice, setCustomMinPrice] = useState<string>('');
   const [customMaxPrice, setCustomMaxPrice] = useState<string>('');
@@ -160,7 +246,16 @@ export default function AmazonProductDiscoveryModal({
   const [openGroupDropdownAsin, setOpenGroupDropdownAsin] = useState<string | null>(null);
   const [openBulkGroupDropdown, setOpenBulkGroupDropdown] = useState(false);
   const [queuedGroupsMap, setQueuedGroupsMap] = useState<Record<string, Set<string>>>({});
-  const [modalToast, setModalToast] = useState<{ message: string; type: 'success' | 'info' } | null>(null);
+  const [modalToast, setModalToast] = useState<{ message: string; type: 'success' | 'info' | 'error' } | null>(null);
+  // ASINs sent to the batch and waiting for BatchMode to confirm (requestId → ASINs).
+  const pendingAddsRef = React.useRef<Map<string, { asins: string[]; titles: Record<string, string>; timer: any }>>(new Map());
+  const [pendingAsins, setPendingAsins] = useState<Set<string>>(new Set());
+  // Everything already queued in any batch group (from BatchMode's live summaries).
+  const inBatchAsins = useMemo(() => {
+    const set = new Set<string>();
+    for (const g of availableGroups || []) for (const a of g.asins || []) set.add(String(a).toUpperCase());
+    return set;
+  }, [availableGroups]);
 
   // Credentials & verification state
   const [statusInfo, setStatusInfo] = useState<{
@@ -269,6 +364,20 @@ export default function AmazonProductDiscoveryModal({
 
     const { min: minPrice, max: maxPrice } = computedPrices;
     const parsedMinRating = minRating === '4.5' ? 4.5 : minRating === '4.0' ? 4.0 : undefined;
+    const requestBodyBase = {
+      query: committedQuery,
+      category: selectedCategory,
+      trendSource: activeTrendSource,
+      minPrice,
+      maxPrice,
+      minRating: parsedMinRating,
+      sortBy,
+      dealsOnly: dealsOnly || activeTrendSource === 'deals_discounts',
+      itemCount: 40,
+      laptop: selectedCategory === 'laptops' ? laptopFiltersPayload(JSON.parse(laptopFilterKey)) : undefined,
+      maxSalesRank: maxSalesRank ? Number(maxSalesRank) : undefined,
+    };
+    setAutoPaging(false);
 
     try {
       const res = await fetch('/api/amazon/discover', {
@@ -285,6 +394,8 @@ export default function AmazonProductDiscoveryModal({
           dealsOnly: dealsOnly || activeTrendSource === 'deals_discounts',
           itemCount: 40,
           page: 1,
+          laptop: selectedCategory === 'laptops' ? laptopFiltersPayload(JSON.parse(laptopFilterKey)) : undefined,
+          maxSalesRank: maxSalesRank ? Number(maxSalesRank) : undefined,
         }),
       });
 
@@ -301,6 +412,40 @@ export default function AmazonProductDiscoveryModal({
       if (typeof data.cooldownFilteredCount === 'number') {
         setCooldownFilteredCount(data.cooldownFilteredCount);
       }
+      setSpecFilteredCount(Number(data.specFilteredCount) || 0);
+      setSpecUnknownCount(Number(data.specUnknownCount) || 0);
+      // Show page 1 now; extra pages append underneath while the user browses.
+      setLoading(false);
+      // Laptops: Amazon serves 10 items per search, so pull two more pages automatically to show
+      // a wide spread of laptops (brands, types, chips) without making the user click Load More.
+      if ((data.categoryKey === 'laptops') && data.hasMore) {
+        setAutoPaging(true);
+        let page = 1;
+        let acc = received.length;
+        while (page < 3 && seq === requestSeqRef.current) {
+          page++;
+          try {
+            const more = await fetch('/api/amazon/discover', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ...requestBodyBase, page }),
+            }).then(r => r.json());
+            if (seq !== requestSeqRef.current || !more.success) break;
+            setProducts(prev => {
+              const have = new Set(prev.map(p => p.asin));
+              return [...prev, ...(more.products || []).filter((p: AmazonDiscoveredProduct) => !have.has(p.asin))];
+            });
+            setCurrentPage(page);
+            setHasMore(Boolean(more.hasMore));
+            setSpecFilteredCount(c => c + (Number(more.specFilteredCount) || 0));
+            setSpecUnknownCount(c => c + (Number(more.specUnknownCount) || 0));
+            acc += (more.products || []).length;
+            if (!more.hasMore) break;
+          } catch { break; }
+        }
+        if (seq === requestSeqRef.current) setAutoPaging(false);
+        void acc;
+      }
     } catch (err: any) {
       if (seq !== requestSeqRef.current) return;
       console.error('Amazon discovery error:', err);
@@ -316,11 +461,13 @@ export default function AmazonProductDiscoveryModal({
     minRating,
     sortBy,
     dealsOnly,
+    laptopFilterKey,
+    maxSalesRank,
   ]);
 
   // Load More Products (Page 2, 3...)
   const loadMoreProducts = async () => {
-    if (loadingMore || !hasMore) return;
+    if (loadingMore || autoPaging || !hasMore) return;
     setLoadingMore(true);
 
     const nextPage = currentPage + 1;
@@ -342,6 +489,8 @@ export default function AmazonProductDiscoveryModal({
           dealsOnly: dealsOnly || activeTrendSource === 'deals_discounts',
           itemCount: 40,
           page: nextPage,
+          laptop: selectedCategory === 'laptops' ? laptopFiltersPayload(laptopFilters) : undefined,
+          maxSalesRank: maxSalesRank ? Number(maxSalesRank) : undefined,
         }),
       });
 
@@ -370,7 +519,7 @@ export default function AmazonProductDiscoveryModal({
   // calls captured the previous render's filters and searched the wrong category/price).
   useEffect(() => {
     if (!isOpen) return;
-    const t = setTimeout(() => { executeDiscovery(true); }, priceRange === 'custom' ? 600 : 120);
+    const t = setTimeout(() => { executeDiscovery(true); }, priceRange === 'custom' || selectedCategory === 'laptops' ? 700 : 120);
     return () => clearTimeout(t);
   }, [isOpen, executeDiscovery, searchNonce]);
 
@@ -423,8 +572,80 @@ export default function AmazonProductDiscoveryModal({
     }
   }, [openGroupDropdownAsin, openBulkGroupDropdown]);
 
+  // Listen for BatchMode's confirmation: the toast and "queued" state reflect what really happened.
+  useEffect(() => {
+    const onResult = (e: Event) => {
+      const detail = (e as CustomEvent).detail as { requestIds: string[]; added: string[]; duplicates: string[]; target: string } | undefined;
+      if (!detail) return;
+      // Match by ASIN against pending adds (request ids are per-item; the batch reports ASINs).
+      const added = new Set((detail.added || []).map(a => a.toUpperCase()));
+      const dups = new Set((detail.duplicates || []).map(a => a.toUpperCase()));
+      const recordItems: Array<{ asin: string; title: string }> = [];
+      let matched = false;
+      const doneIds: string[] = [];
+      pendingAddsRef.current.forEach((pend, rid) => {
+        if (!pend.asins.some(a => added.has(a) || dups.has(a))) return;
+        matched = true;
+        clearTimeout(pend.timer);
+        doneIds.push(rid);
+        for (const a of pend.asins) if (added.has(a)) recordItems.push({ asin: a, title: pend.titles[a] || '' });
+      });
+      doneIds.forEach(id => pendingAddsRef.current.delete(id));
+      if (!matched) return;
+      setPendingAsins(prev => {
+        const next = new Set(prev);
+        added.forEach(a => next.delete(a));
+        dups.forEach(a => next.delete(a));
+        return next;
+      });
+      setQueuedAsins(prev => {
+        const next = new Set(prev);
+        added.forEach(a => next.add(a));
+        dups.forEach(a => next.add(a));
+        return next;
+      });
+      // Start the 15-day cooldown only for products that were really added.
+      if (recordItems.length > 0) {
+        fetch('/api/amazon/record-use', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items: recordItems, action: 'added_batch' }),
+        }).then(() => fetchCooldownStats()).catch(() => {});
+      }
+      if (added.size > 0) {
+        setModalToast({
+          message: `✓ Added ${added.size} product${added.size > 1 ? 's' : ''} to ${detail.target}${dups.size ? ` · ${dups.size} already there` : ''}`,
+          type: 'success',
+        });
+      } else {
+        setModalToast({ message: `Already in ${detail.target}: nothing duplicated`, type: 'info' });
+      }
+    };
+    window.addEventListener('batch_discovery_result', onResult);
+    return () => window.removeEventListener('batch_discovery_result', onResult);
+  }, [fetchCooldownStats]);
+
+  /** Send products to the batch; feedback arrives via 'batch_discovery_result'. */
+  const sendToBatch = (items: AmazonDiscoveredProduct[], targetGroupId: string) => {
+    const asins = items.map(p => p.asin.toUpperCase());
+    const rid = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const titles: Record<string, string> = {};
+    items.forEach(p => { titles[p.asin.toUpperCase()] = p.title; });
+    const timer = setTimeout(() => {
+      if (!pendingAddsRef.current.has(rid)) return;
+      pendingAddsRef.current.delete(rid);
+      setPendingAsins(prev => { const n = new Set(prev); asins.forEach(a => n.delete(a)); return n; });
+      setModalToast({ message: 'The batch did not confirm the add. Open the Batch tab and try again.', type: 'error' });
+    }, 6000);
+    pendingAddsRef.current.set(rid, { asins, titles, timer });
+    setPendingAsins(prev => { const n = new Set(prev); asins.forEach(a => n.add(a)); return n; });
+    if (items.length === 1) onAddToBatch(items[0], targetGroupId);
+    else onAddMultipleToBatch(items, targetGroupId);
+  };
+
   // Single add to specific group (or all groups / new group)
-  const handleAddToSpecificGroup = (product: AmazonDiscoveredProduct, targetGroupId: string, groupName: string) => {
+  const handleAddToSpecificGroup = (product: AmazonDiscoveredProduct, targetGroupId: string, _groupName: string) => {
+    if (pendingAsins.has(product.asin.toUpperCase())) return;
     setQueuedGroupsMap(prev => {
       const current = new Set(prev[product.asin] || []);
       if (targetGroupId === 'all') {
@@ -435,35 +656,13 @@ export default function AmazonProductDiscoveryModal({
       }
       return { ...prev, [product.asin]: current };
     });
-    setQueuedAsins((prev) => new Set(prev).add(product.asin));
-    onAddToBatch(product, targetGroupId);
     setOpenGroupDropdownAsin(null);
-
-    // Record in 15-day cooldown database so this product won't be repeated
-    fetch('/api/amazon/record-use', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        items: [{ asin: product.asin, title: product.title }],
-        action: 'added_batch'
-      })
-    }).then(() => fetchCooldownStats()).catch(() => {});
-
-    const label = targetGroupId === 'all'
-      ? `ALL ${availableGroups.length || 1} Channel Groups`
-      : targetGroupId === 'new'
-        ? 'New Group'
-        : `"${groupName}"`;
-
-    setModalToast({
-      message: `✓ Added "${product.shortTitle || product.title.slice(0, 26)}..." to ${label}!`,
-      type: 'success'
-    });
+    sendToBatch([product], targetGroupId);
   };
 
   // Bulk add to specific group (or all groups / new group)
-  const handleAddSelectedToSpecificGroup = (targetGroupId: string, groupName: string) => {
-    const selected = products.filter((p) => selectedAsins.has(p.asin));
+  const handleAddSelectedToSpecificGroup = (targetGroupId: string, _groupName: string) => {
+    const selected = products.filter((p) => selectedAsins.has(p.asin) && !pendingAsins.has(p.asin.toUpperCase()));
     if (selected.length === 0) return;
 
     setQueuedGroupsMap(prev => {
@@ -480,38 +679,9 @@ export default function AmazonProductDiscoveryModal({
       });
       return next;
     });
-
-    setQueuedAsins((prev) => {
-      const next = new Set(prev);
-      selected.forEach((p) => next.add(p.asin));
-      return next;
-    });
-
-    onAddMultipleToBatch(selected, targetGroupId);
-
-    // Record selected in 15-day cooldown database so they won't be repeated
-    fetch('/api/amazon/record-use', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        items: selected.map(p => ({ asin: p.asin, title: p.title })),
-        action: 'added_batch'
-      })
-    }).then(() => fetchCooldownStats()).catch(() => {});
-
+    sendToBatch(selected, targetGroupId);
     setSelectedAsins(new Set());
     setOpenBulkGroupDropdown(false);
-
-    const label = targetGroupId === 'all'
-      ? `ALL ${availableGroups.length || 1} Channel Groups`
-      : targetGroupId === 'new'
-        ? 'New Group'
-        : `"${groupName}"`;
-
-    setModalToast({
-      message: `✓ Added ${selected.length} products to ${label}!`,
-      type: 'success'
-    });
   };
 
   // Render Group Target Selector Popover Menu
@@ -525,7 +695,9 @@ export default function AmazonProductDiscoveryModal({
       : [{ id: 'default', name: 'Group 1', channelName: 'All Channels (13 Channels)', itemCount: 0 }];
 
     const queuedSet = product ? queuedGroupsMap[product.asin] : undefined;
-    const isQueuedAll = queuedSet?.has('all');
+    const productAsin = product?.asin.toUpperCase();
+    const inGroupLive = (gid: string) => Boolean(productAsin && (availableGroups || []).find(g => g.id === gid)?.asins?.includes(productAsin));
+    const isQueuedAll = Boolean(productAsin && (availableGroups || []).length > 0 && (availableGroups || []).every(g => g.asins?.includes(productAsin)));
 
     return (
       <div
@@ -587,7 +759,8 @@ export default function AmazonProductDiscoveryModal({
         {/* Scrollable list of specific groups */}
         <div className="max-h-52 overflow-y-auto space-y-1 p-1 pr-1.5">
           {groups.map((group) => {
-            const isInGroup = queuedSet?.has(group.id) || isQueuedAll;
+            const isInGroup = inGroupLive(group.id) || isQueuedAll;
+            void queuedSet;
             return (
               <button
                 key={group.id}
@@ -796,6 +969,8 @@ export default function AmazonProductDiscoveryModal({
           </div>
         </div>
 
+        {/* Filters scroll on their own so the product grid always keeps most of the height */}
+        <div className="min-h-0 shrink-0 overflow-y-auto max-h-[38vh]">
         {/* Search & Comprehensive Filters Bar */}
         <div className="p-4 sm:p-5 border-b border-zinc-800/80 bg-zinc-900/30 shrink-0 space-y-3.5">
           {/* Search Row */}
@@ -838,7 +1013,15 @@ export default function AmazonProductDiscoveryModal({
             {QUICK_SEARCH_CHIPS.map((chip, idx) => (
               <button
                 key={idx}
-                onClick={() => runSearch(chip.query)}
+                onClick={() => {
+                  if (chip.category) {
+                    setSelectedCategory(chip.category);
+                    setLaptopFilters({ ...EMPTY_LAPTOP_FILTERS, types: chip.laptopType ? [chip.laptopType] : [], brands: chip.laptopBrand ? [chip.laptopBrand] : [] });
+                    runSearch('');
+                  } else {
+                    runSearch(chip.query);
+                  }
+                }}
                 className="px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 text-zinc-300 hover:text-white transition-all whitespace-nowrap text-[11px] shrink-0 font-medium cursor-pointer"
               >
                 {chip.label}
@@ -847,7 +1030,7 @@ export default function AmazonProductDiscoveryModal({
           </div>
 
           {/* Controls Grid (Category, Price, Rating, Sort, Deals) */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 pt-2 border-t border-zinc-800/60 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-2 border-t border-zinc-800/60 text-xs">
             {/* Category Dropdown */}
             <div>
               <label className="text-[11px] font-semibold text-zinc-400 block mb-1">Category</label>
@@ -858,6 +1041,7 @@ export default function AmazonProductDiscoveryModal({
                 }}
                 className="w-full px-3 py-2 bg-zinc-900 border border-zinc-700/80 rounded-xl text-zinc-200 focus:ring-1 focus:ring-amber-500/40 focus:border-amber-500 outline-none"
               >
+                <option value="laptops">💻 Laptops (all brands &amp; types)</option>
                 <option value="all">🔥 All Categories</option>
                 <option value="smart_home">🏠 Smart Home &amp; Automation</option>
                 <option value="audio">🎧 Audio &amp; Wireless Headphones</option>
@@ -953,6 +1137,22 @@ export default function AmazonProductDiscoveryModal({
               </select>
             </div>
 
+            {/* Demand filter (Amazon best-seller rank across all departments) */}
+            <div>
+              <label className="text-[11px] font-semibold text-zinc-400 block mb-1" title="Amazon's overall best-seller rank (websiteSalesRank). Lower = more units sold.">Demand (Amazon sales rank)</label>
+              <select
+                value={maxSalesRank}
+                onChange={(e) => setMaxSalesRank(e.target.value)}
+                className="w-full px-3 py-2 bg-zinc-900 border border-zinc-700/80 rounded-xl text-zinc-200 focus:ring-1 focus:ring-amber-500/40 focus:border-amber-500 outline-none"
+              >
+                <option value="">Any demand</option>
+                <option value="1000">🏆 Top 1,000 sellers</option>
+                <option value="10000">🔥 Top 10,000</option>
+                <option value="50000">📈 Top 50,000</option>
+                <option value="250000">Has real sales (top 250k)</option>
+              </select>
+            </div>
+
             {/* Deals Only Toggle */}
             <div className="flex flex-col justify-end">
               <label
@@ -975,6 +1175,75 @@ export default function AmazonProductDiscoveryModal({
               </label>
             </div>
           </div>
+        </div>
+
+        {/* Laptop spec filters */}
+        {isLaptopMode && (
+          <div className="px-4 sm:px-5 py-3 border-b border-zinc-800/80 bg-indigo-950/20 shrink-0 space-y-2.5 text-xs" data-testid="laptop-filters">
+            <div className="flex items-center justify-between">
+              <button onClick={() => setLaptopPanelOpen(o => !o)} aria-expanded={laptopPanelOpen} className="text-[11px] font-bold text-indigo-300 flex items-center gap-1.5 cursor-pointer">
+                <SlidersHorizontal size={13} /> Laptop filters {activeLaptopFilterCount > 0 && <span className="px-1.5 py-0.5 rounded-full bg-indigo-500/20 border border-indigo-500/40">{activeLaptopFilterCount} active</span>}
+                <ChevronDown size={13} className={`transition-transform ${laptopPanelOpen ? 'rotate-180' : ''}`} />
+              </button>
+              {activeLaptopFilterCount > 0 && (
+                <button onClick={() => setLaptopFilters(EMPTY_LAPTOP_FILTERS)} className="text-[11px] text-zinc-400 hover:text-white cursor-pointer">Clear laptop filters</button>
+              )}
+            </div>
+            {laptopPanelOpen && (<>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] uppercase tracking-wider text-zinc-500 font-bold mr-1">Brand</span>
+              {LAPTOP_BRAND_OPTIONS.map(b => {
+                const on = laptopFilters.brands.includes(b.key);
+                return (
+                  <button key={b.key} onClick={() => toggleLaptopList('brands', b.key)} aria-pressed={on}
+                    className={`px-2 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition-all ${on ? 'bg-indigo-500/25 border-indigo-400 text-indigo-100' : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-600'}`}>
+                    {b.label}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] uppercase tracking-wider text-zinc-500 font-bold mr-1">Use case</span>
+              {LAPTOP_TYPE_OPTIONS.map(t => {
+                const on = laptopFilters.types.includes(t.key);
+                return (
+                  <button key={t.key} onClick={() => toggleLaptopList('types', t.key)} aria-pressed={on}
+                    className={`px-2 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition-all ${on ? 'bg-indigo-500/25 border-indigo-400 text-indigo-100' : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-600'}`}>
+                    {t.label}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+              {([
+                ['screen', 'Screen size', [['', 'Any size'], ['under13', 'Under 13"'], ['13to14', '13" – 14.9"'], ['15to16', '15" – 16.9"'], ['17plus', '17" and up']]],
+                ['cpu', 'Processor', [['', 'Any CPU'], ['intel_core_ultra', 'Intel Core Ultra'], ['intel_core', 'Intel Core i3–i9 / Core 3–9'], ['ryzen', 'AMD Ryzen'], ['apple_m', 'Apple M-series'], ['snapdragon', 'Snapdragon X'], ['entry', 'Celeron / N-series / MediaTek']]],
+                ['minRamGB', 'Memory (RAM)', [['', 'Any RAM'], ['8', '8GB+'], ['16', '16GB+'], ['32', '32GB+'], ['64', '64GB+']]],
+                ['minStorageGB', 'Storage', [['', 'Any storage'], ['256', '256GB+'], ['512', '512GB+'], ['1024', '1TB+'], ['2048', '2TB+']]],
+                ['gpu', 'Graphics', [['', 'Any GPU'], ['dedicated', 'Dedicated GPU'], ['rtx_50', 'RTX 50-series'], ['rtx_40', 'RTX 40-series'], ['rtx_30', 'RTX 30-series'], ['integrated', 'Integrated only']]],
+                ['os', 'Operating system', [['', 'Any OS'], ['windows', 'Windows'], ['macos', 'macOS'], ['chromeos', 'ChromeOS'], ['linux', 'Linux']]],
+              ] as Array<[keyof LaptopFilterState, string, string[][]]>).map(([field, label, opts]) => (
+                <div key={field}>
+                  <label className="text-[10px] font-semibold text-zinc-400 block mb-1">{label}</label>
+                  <select
+                    value={laptopFilters[field] as string}
+                    onChange={(e) => setLaptopFilters(prev => ({ ...prev, [field]: e.target.value }))}
+                    className="w-full px-2.5 py-1.5 bg-zinc-900 border border-zinc-700/80 rounded-lg text-zinc-200 text-[11px] outline-none focus:border-indigo-400"
+                  >
+                    {opts.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                  </select>
+                </div>
+              ))}
+            </div>
+            {specFilteredCount > 0 && (
+              <p className="text-[10px] text-zinc-500">
+                {specFilteredCount} laptop{specFilteredCount === 1 ? '' : 's'} hidden by these filters{specUnknownCount > 0 ? ` (${specUnknownCount} because the listing does not state that spec)` : ''}.
+              </p>
+            )}
+            </>)}
+          </div>
+        )}
+
         </div>
 
         {/* Action Header / Multi-Select Bar */}
@@ -1014,13 +1283,13 @@ export default function AmazonProductDiscoveryModal({
               </div>
             )}
             <span className="text-zinc-500 text-[11px]">
-              Found <strong>{products.length}</strong> trending products for <strong>{statusInfo?.associateTag || 'saurav80600-20'}</strong>
+              Found <strong data-testid="product-count">{products.length}</strong> {isLaptopMode ? 'laptops' : 'trending products'}{autoPaging ? ' (loading more…)' : ''} for <strong>{statusInfo?.associateTag || 'saurav80600-20'}</strong>
             </span>
           </div>
         </div>
 
         {/* Product Cards Grid (Scrollable) */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-5 bg-zinc-950/80">
+        <div className="flex-1 min-h-[220px] overflow-y-auto p-4 sm:p-5 bg-zinc-950/80">
           {loading ? (
             <div className="flex flex-col items-center justify-center py-24 text-center">
               <RefreshCw size={40} className="text-amber-400 animate-spin mb-4" />
@@ -1134,6 +1403,25 @@ export default function AmazonProductDiscoveryModal({
                             {product.title}
                           </h3>
 
+                          {/* Laptop spec chips (parsed from the listing; unknown specs are left out) */}
+                          {product.laptopSpecs?.isLaptop && (
+                            <div className="flex flex-wrap gap-1 mt-1.5">
+                              {[
+                                product.laptopSpecs.cpuLabel,
+                                product.laptopSpecs.ramGB ? `${product.laptopSpecs.ramGB}GB RAM` : null,
+                                formatStorage(product.laptopSpecs.storageGB),
+                                product.laptopSpecs.gpuLabel || (product.laptopSpecs.gpuFamily === 'integrated' ? 'Integrated GPU' : null),
+                                product.laptopSpecs.screenInches ? `${product.laptopSpecs.screenInches}"` : null,
+                                product.laptopSpecs.os === 'macos' ? 'macOS' : product.laptopSpecs.os === 'chromeos' ? 'ChromeOS' : product.laptopSpecs.os === 'windows' ? 'Windows' : null,
+                              ].filter(Boolean).map((chip, i) => (
+                                <span key={i} className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-zinc-300 font-mono">{chip}</span>
+                              ))}
+                              {product.laptopSpecs.types.map(t => (
+                                <span key={t} className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/30 text-indigo-200">{LAPTOP_TYPE_OPTIONS.find(o => o.key === t)?.label || t}</span>
+                              ))}
+                            </div>
+                          )}
+
                           {/* Price & Commission */}
                           <div className="flex items-baseline gap-2.5 mt-2">
                             <span className="text-lg font-extrabold text-white">{product.price}</span>
@@ -1222,52 +1510,42 @@ export default function AmazonProductDiscoveryModal({
                           </button>
 
                           {/* Smart Group Destination Split / Dropdown Button */}
+                          {(() => {
+                            const A = product.asin.toUpperCase();
+                            const pending = pendingAsins.has(A);
+                            const groupsWith = (availableGroups || []).filter(g => g.asins?.includes(A)).length;
+                            const inAll = (availableGroups || []).length > 0 && groupsWith === (availableGroups || []).length;
+                            const inSome = groupsWith > 0 || queuedAsins.has(A) || inBatchAsins.has(A);
+                            return (
                           <div className="relative group-target-dropdown-container">
-                            <div className={`flex items-stretch rounded-xl overflow-hidden border transition-all shadow-sm ${
-                              queuedGroupsMap[product.asin]?.has('all')
-                                ? 'border-emerald-500/50 shadow-emerald-500/10'
-                                : queuedGroupsMap[product.asin] && queuedGroupsMap[product.asin].size > 0
-                                  ? 'border-emerald-500/40'
-                                  : 'border-zinc-700 hover:border-zinc-600'
-                            }`}>
+                            <div className={`flex items-stretch rounded-xl overflow-hidden border transition-all shadow-sm ${inSome ? 'border-emerald-500/50 shadow-emerald-500/10' : 'border-zinc-700 hover:border-zinc-600'}`}>
                               <button
+                                data-testid={`add-${product.asin}`}
+                                disabled={pending}
                                 onClick={() => {
-                                  // If already queued in all, open menu to inspect/add to other
-                                  if (queuedGroupsMap[product.asin]?.has('all')) {
+                                  if (pending) return;
+                                  if (inAll) {
+                                    // Already everywhere: never duplicate; open the menu to show where it is.
                                     setOpenGroupDropdownAsin(openGroupDropdownAsin === product.asin ? null : product.asin);
-                                  } else if (queuedGroupsMap[product.asin] && queuedGroupsMap[product.asin].size > 0) {
-                                    setOpenGroupDropdownAsin(openGroupDropdownAsin === product.asin ? null : product.asin);
+                                    setModalToast({ message: 'Already queued in every group: no duplicate added', type: 'info' });
                                   } else {
-                                    // 1-click quick add to ALL groups (the primary 9-channel workflow)
+                                    // 1-click add to ALL groups (groups that already have it are skipped)
                                     handleAddToSpecificGroup(product, 'all', 'ALL Groups');
                                   }
                                 }}
-                                className={`flex-1 px-2.5 py-2 font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                                  queuedGroupsMap[product.asin]?.has('all')
-                                    ? 'bg-emerald-950/70 text-emerald-300 hover:bg-emerald-900/60'
-                                    : queuedGroupsMap[product.asin] && queuedGroupsMap[product.asin].size > 0
-                                      ? 'bg-emerald-950/60 text-emerald-300 hover:bg-emerald-900/50'
-                                      : 'bg-zinc-800 hover:bg-zinc-700 text-white'
+                                className={`flex-1 px-2.5 py-2 font-bold text-xs flex items-center justify-center gap-1.5 transition-all cursor-pointer disabled:cursor-wait ${
+                                  pending ? 'bg-zinc-800 text-zinc-300' : inSome ? 'bg-emerald-950/70 text-emerald-300 hover:bg-emerald-900/60' : 'bg-zinc-800 hover:bg-zinc-700 text-white'
                                 }`}
-                                title="Click to queue into All Groups, or click arrow to choose a specific group"
+                                title={inAll ? 'Already in every batch group' : 'Add to all batch groups (or use the arrow to pick one group)'}
                               >
-                                {queuedGroupsMap[product.asin]?.has('all') ? (
-                                  <>
-                                    <Check size={13} className="text-emerald-400" />
-                                    <span className="truncate">All Groups</span>
-                                  </>
-                                ) : queuedGroupsMap[product.asin] && queuedGroupsMap[product.asin].size > 0 ? (
-                                  <>
-                                    <CheckCheck size={13} className="text-emerald-400" />
-                                    <span className="truncate">
-                                      {queuedGroupsMap[product.asin].size} Group{queuedGroupsMap[product.asin].size > 1 ? 's' : ''}
-                                    </span>
-                                  </>
+                                {pending ? (
+                                  <><RefreshCw size={13} className="animate-spin" /><span className="truncate">Adding…</span></>
+                                ) : inAll ? (
+                                  <><Check size={13} className="text-emerald-400" /><span className="truncate">In batch</span></>
+                                ) : inSome ? (
+                                  <><CheckCheck size={13} className="text-emerald-400" /><span className="truncate">In {groupsWith || 1} group{groupsWith > 1 ? 's' : ''} · add all</span></>
                                 ) : (
-                                  <>
-                                    <Layers size={13} />
-                                    <span className="truncate">Queue in Batch</span>
-                                  </>
+                                  <><Plus size={13} /><span className="truncate">Add to Batch</span></>
                                 )}
                               </button>
 
@@ -1278,7 +1556,7 @@ export default function AmazonProductDiscoveryModal({
                                   setOpenGroupDropdownAsin(openGroupDropdownAsin === product.asin ? null : product.asin);
                                 }}
                                 className={`px-2 flex items-center justify-center border-l transition-colors cursor-pointer ${
-                                  queuedGroupsMap[product.asin] && queuedGroupsMap[product.asin].size > 0
+                                  inSome
                                     ? 'bg-emerald-900/80 border-emerald-500/30 text-emerald-200 hover:bg-emerald-800'
                                     : 'bg-zinc-750 hover:bg-zinc-700 border-zinc-700 text-zinc-300 hover:text-white'
                                 }`}
@@ -1291,6 +1569,8 @@ export default function AmazonProductDiscoveryModal({
                             {/* Dropdown Popover Menu */}
                             {openGroupDropdownAsin === product.asin && renderGroupTargetMenu(product, false, 'up')}
                           </div>
+                            );
+                          })()}
                         </div>
                       </div>
                     </div>
@@ -1459,7 +1739,9 @@ export default function AmazonProductDiscoveryModal({
             initial={{ opacity: 0, y: 30, scale: 0.95 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 20, scale: 0.95 }}
-            className="fixed bottom-16 right-8 z-70 px-4 py-3 bg-zinc-900/95 border border-emerald-500/50 text-white rounded-2xl shadow-2xl backdrop-blur-xl flex items-center gap-3"
+            role="status"
+            data-testid="discovery-toast"
+            className={`fixed bottom-16 right-8 z-[70] px-4 py-3 bg-zinc-900/95 border text-white rounded-2xl shadow-2xl backdrop-blur-xl flex items-center gap-3 ${modalToast.type === 'error' ? 'border-red-500/60' : modalToast.type === 'info' ? 'border-amber-500/50' : 'border-emerald-500/50'}`}
             style={{ boxShadow: '0 15px 35px -5px rgba(0, 0, 0, 0.8), 0 0 15px rgba(16, 185, 129, 0.2)' }}
           >
             <div className="p-1.5 bg-emerald-500/20 text-emerald-400 rounded-lg">

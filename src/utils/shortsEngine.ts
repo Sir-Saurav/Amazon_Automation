@@ -15,6 +15,7 @@ import { runClaimGates } from './scriptEngine/claimGates';
 import { factLines } from './scriptEngine/factSheet';
 import type { BuyerMap } from './scriptEngine/buyerMap';
 import { generateText, type AIProvider } from './aiUtils';
+import { findVagueAudience } from './audienceSpecificity';
 
 export const DISCLOSURE_LINE =
   'The link below is an affiliate link, so I may earn a small commission at no extra cost to you.';
@@ -55,10 +56,10 @@ ${factLines(sheet, 6000)}
 ${personas ? `\nPERSONAS:\n${personas}\n` : ''}
 STRUCTURE, in this exact order:
 1. hook: the chosen hook, verbatim.
-2. persona_line: ONE sentence, "If you're [who] and [pain], listen up." (a real persona above).
+2. persona_line: ONE sentence, "If you're [who] and [pain], listen up." (a real persona above). [who] is a specific person doing a specific task (e.g. "a commuter who needs the battery to last a full day plus the train home"), never a bare group like "a student" or "a professional".
 3. facts: the 3 STRONGEST facts as problem -> payoff lines. Numbers as digits with unit exactly as in the fact.
 4. limit: ONE honest limit or not-for line, ONLY if a fact confirms it (kind absence/warning/review). Never invent a weakness.
-5. verdict: "Buy it if... skip it if..." — one sentence using the personas.
+5. verdict: "Buy it if... skip it if..." — one sentence naming specific people and the fact that decides it (never "students and professionals").
 6. cta: "${DISCLOSURE_LINE}" followed by exactly ONE sentence telling viewers the link is on screen and in the description.
 
 RULES:
@@ -111,6 +112,14 @@ export function parseShortsOutput(raw: string): { beats: ShortsBeats; sentences:
     verdict: fix(parsed?.verdict?.sentence),
     cta: fix(parsed?.cta?.sentence),
   };
+  // "If you're a student, listen up" sells nothing: a vague persona line is dropped (hook flows into facts).
+  if (beats.persona_line && findVagueAudience(beats.persona_line).length > 0) {
+    console.warn(`[Shorts] dropped vague persona line: "${beats.persona_line}"`);
+    beats.persona_line = '';
+  }
+  if (beats.verdict && findVagueAudience(beats.verdict).length > 0) {
+    console.warn(`[Shorts] verdict names generic groups: "${beats.verdict}"`);
+  }
   const sentences: ShortsWriterSentence[] = [];
   if (beats.hook) sentences.push(beat('hook', beats.hook, []));
   if (beats.persona_line) sentences.push(beat('persona_line', beats.persona_line, []));

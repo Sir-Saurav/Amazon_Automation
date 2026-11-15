@@ -14,6 +14,7 @@
 import { generateText, type AIProvider } from './aiUtils';
 import type { ChannelPersona } from './channelPersonas';
 import { buildSpokenName, cleanRawScrapeText, normalizeSpecValue } from './dynamicScriptEngine';
+import { AUDIENCE_RULES, personaAnchorBlock, findVagueAudience, dropVagueAudienceSentences } from './audienceSpecificity';
 
 /** Build the writer's input from scraped data, with a clean spoken name ("the Samsung S90H"). */
 export function buildLeanProductData(src: {
@@ -99,7 +100,7 @@ Write the full script for a review of ${d.spokenName}. It will be read aloud by 
 
 LENGTH: about ${targetWords} words (between ${Math.round(targetWords * 0.95)} and ${Math.round(targetWords * 1.05)}). This is important — the video must run the full length, so write every section fully.
 
-AUDIENCE: everyday people of any age — a teenager, a parent, a grandparent. Use simple, warm, conversational words.
+LANGUAGE LEVEL: simple, warm, conversational words that a teenager, a parent or a grandparent can all follow. (This is about wording only; the "Who It's For" people must be specific, see below.)
 For EVERY technical term or spec, follow this pattern:
   1) say what it is in plain words,
   2) say what that actually means for the viewer,
@@ -108,10 +109,10 @@ Never leave a spec unexplained. Talk about the viewer's real problems and how th
 
 STRUCTURE — write these sections in this exact order. Put each section title alone on its own line inside double square brackets, like [[Hook]], then the spoken text below it:
 [[Hook]] 2-3 short sentences that open with a relatable everyday problem this product solves and make people want to keep watching. Mention ${d.spokenName} in the first 20 words.
-[[Who It's For]] 2-4 kinds of people who will love this, each with a quick reason.
+[[Who It's For]] 3-4 specific people, one or two sentences each: who they are, the exact task or moment they use it for, and the listed spec (with its number) that makes it fit. Follow the WHO IT'S FOR rules below.
 [[Key Features]] the ${featureCount} most useful features from the data, each explained with the 3-step pattern above. Use natural transitions between them.
 [[Honest Drawbacks]] 2-3 honest limitations, explained fairly, plus who should skip it. Base them on the data: either a limit the listing states, or a trade-off that follows directly from a listed spec (for example "integrated graphics, so it is not made for heavy gaming"). Do not claim the product lacks a part or feature unless the listing says so. Then one sentence that moves on to the verdict.
-[[Verdict]] a clear wrap-up: "buy it if…" and "skip it if…", and how it fits into everyday life.
+[[Verdict]] a clear wrap-up: "buy it if you're…" and "skip it if you're…" naming specific people and the spec that decides it (never "students and professionals"), and how it fits into everyday life.
 [[Closing]] exactly these two sentences and nothing else:
 ${EXACT_DISCLOSURE}
 ${DEFAULT_CTA}
@@ -120,6 +121,9 @@ FACT RULES:
 - Use only facts from the product data below. Do not invent numbers, features, prices, ratings, awards or comparisons with other brands.
 - Never say a price or a dollar amount.
 - Write numbers as digits with units (for example 16GB, 4.8GHz, 17.3 inch); they are converted to speech later.
+
+${AUDIENCE_RULES}
+${personaAnchorBlock(d.title, d.bullets || [], d.specs || [])}
 
 STYLE RULES:
 - Short, clear sentences. Vary the rhythm. Speak directly to the viewer ("you").
@@ -155,12 +159,39 @@ export function parseSections(raw: string): LeanScriptSection[] {
   return out;
 }
 
+// AGENTS.md banned words: the prompt asks the model to avoid them, but free-tier models still slip
+// ("a great product", "a perfect fit"), so swap them deterministically for plain neutral words.
+const BANNED_SWAPS: Array<[RegExp, string]> = [
+  [/\bgame[- ]?changers?\b/gi, 'big upgrade'],
+  [/\bpowerhouses?\b/gi, 'strong performer'],
+  [/\bperfect(ly)?\b/gi, 'ideal$1'],
+  [/\bgreat\b/gi, 'good'],
+  [/\bsolid\b/gi, 'sturdy'],
+  [/\breliabl(e|y)\b/gi, 'dependabl$1'],
+  [/\bimmersive\b/gi, 'absorbing'],
+  [/\bimpressive(ly)?\b/gi, 'notable$1'],
+  [/\bseamless(ly)?\b/gi, 'smooth$1'],
+  [/\bunparalleled\b/gi, 'rare'],
+  [/\brevolutionary\b/gi, 'new'],
+];
+export function scrubBannedWords(text: string): string {
+  let out = text;
+  for (const [re, rep] of BANNED_SWAPS) {
+    out = out.replace(re, (m, g1) => {
+      const r = rep.replace('$1', g1 || '');
+      return m[0] === m[0].toUpperCase() ? r[0].toUpperCase() + r.slice(1) : r;
+    });
+  }
+  return out.replace(/\ban (good|sturdy|dependabl|smooth|new|big|strong|rare|notabl)/gi, (m, w) => `${m[0] === 'A' ? 'A' : 'a'} ${w}`)
+    .replace(/\ba (ideal|absorbing)/gi, (m, w) => `${m[0] === 'A' ? 'An' : 'an'} ${w}`);
+}
+
 /** Make sure the script ends with the verbatim disclosure followed by exactly one CTA sentence. */
 function ensureClosing(sections: LeanScriptSection[]): LeanScriptSection[] {
   const isClosing = (s: LeanScriptSection) => /closing|cta|call to action|outro/i.test(s.section);
   const body = sections.filter((s) => !isClosing(s)).map((s) => ({
     ...s,
-    text: s.text
+    text: scrubBannedWords(s.text)
       .split(/(?<=[.!?])\s+/)
       .filter((x) => !/affiliate link|small commission/i.test(x))
       .join(' ')
@@ -205,9 +236,75 @@ export async function writeLeanScript(
     console.log(`[LeanScript] draft ${attempt}: ${words} words, ${sections.length} sections${complete ? '' : ' (missing drawbacks/verdict)'}`);
     if (complete && words >= targetWords * 0.8) break;
   }
-  const sections = ensureClosing(best || []);
+  const sections = await enforceSpecificAudience(provider, ensureClosing(best || []), data);
   const script = joinSections(sections);
   return { script, sections, wordCount: countWords(script) };
+}
+
+const AUDIENCE_SECTIONS = /who.?it.?s.?for|who should|audience|verdict|drawback|limit|skip/i;
+
+function audienceIssues(sections: LeanScriptSection[]) {
+  return sections
+    .filter((s) => AUDIENCE_SECTIONS.test(s.section))
+    .flatMap((s) => findVagueAudience(s.text).map((i) => ({ section: s.section, ...i })));
+}
+
+/**
+ * Code gate: "for students, workers, etc." never ships. One targeted rewrite of only the
+ * offending sections (with the vague lines quoted back); if that still comes back vague, the
+ * vague sentences are dropped so the rest of the section stands.
+ */
+export async function enforceSpecificAudience(
+  provider: AIProvider,
+  sections: LeanScriptSection[],
+  data: LeanProductData,
+  allowAiRewrite = true,
+): Promise<LeanScriptSection[]> {
+  const issues = audienceIssues(sections);
+  if (issues.length === 0) return sections;
+  console.warn(`[LeanScript] ${issues.length} vague audience line(s): ${issues.map((i) => `"${i.sentence.slice(0, 60)}"`).join('; ')}`);
+  let current = sections;
+  if (allowAiRewrite) {
+    const names = Array.from(new Set(issues.map((i) => i.section)));
+    const marked = current.filter((s) => names.includes(s.section)).map((s) => `[[${s.section}]]\n${s.text}`).join('\n\n');
+    const prompt = `Rewrite these sections of a spoken YouTube review of ${data.spokenName}. Keep their length, meaning, order and section title lines. Fix ONLY the audience lines quoted below: each must name a specific person, their exact task or moment, and the listed spec (with its number) that makes the product fit or rules it out.
+
+VAGUE LINES TO FIX:
+${issues.map((i) => `- "${i.sentence}" (${i.reason})`).join('\n')}
+
+${AUDIENCE_RULES}
+${personaAnchorBlock(data.title, data.bullets || [], data.specs || [])}
+
+Use only facts from the product data. No markdown. Write numbers as digits with units.
+
+PRODUCT DATA:
+${evidenceBlock(data)}
+
+SECTIONS:
+${marked}
+
+Return only the rewritten sections, each starting with its [[Section]] title line.`;
+    try {
+      const raw = await generateText(provider, prompt);
+      const rewritten = parseSections(raw);
+      const byName = new Map(rewritten.map((s) => [s.section.toLowerCase(), s.text]));
+      const merged = current.map((s) => {
+        const t = byName.get(s.section.toLowerCase());
+        // Accept a rewrite only if it is not much shorter and is cleaner than before.
+        if (!t || countWords(t) < countWords(s.text) * 0.7) return s;
+        if (findVagueAudience(t).length >= findVagueAudience(s.text).length) return s;
+        return { ...s, text: t };
+      });
+      current = merged;
+    } catch (e) {
+      console.warn('[LeanScript] audience rewrite failed:', (e as Error)?.message || e);
+    }
+  }
+  // Salvage: drop any vague audience sentence that is still there.
+  const out = current.map((s) => (AUDIENCE_SECTIONS.test(s.section) ? { ...s, text: dropVagueAudienceSentences(s.text) } : s)).filter((s) => s.text.trim());
+  const left = audienceIssues(out).length;
+  console.log(`[LeanScript] audience specificity: ${issues.length} vague → ${left} after fix`);
+  return out;
 }
 
 /**
@@ -226,7 +323,7 @@ export async function resizeLeanScript(
   const prompt = `Here is a spoken YouTube review script for ${data.spokenName}. It is ${now} words and must become about ${targetWords} words (${longer ? 'add' : 'remove'} about ${Math.abs(targetWords - now)} words).
 
 ${longer
-    ? 'Make it longer by adding more plain-language explanation and real-life examples to the Key Features, Who It\'s For and Honest Drawbacks sections. Use only facts from the product data. Do not repeat points.'
+    ? 'Make it longer by adding more plain-language explanation and real-life examples to the Key Features, Who It\'s For and Honest Drawbacks sections. In Who It\'s For, every person must stay specific: who they are, their exact task, and the listed spec that makes it fit (never "students, professionals, etc."). Use only facts from the product data. Do not repeat points.'
     : 'Make it shorter by tightening wordy sentences and removing the weakest repeated points. Keep every section, keep the drawbacks and the verdict.'}
 Keep the same section order and the [[Section]] title lines. Keep the [[Closing]] section exactly as it is. Simple words for any age group. No markdown.
 
@@ -238,7 +335,7 @@ ${marked}
 
 Return the full revised script, starting with [[Hook]].`;
   const raw = await generateText(provider, prompt);
-  const sections = ensureClosing(parseSections(raw));
+  const sections = await enforceSpecificAudience(provider, ensureClosing(parseSections(raw)), data, false);
   const script = joinSections(sections);
   const result = { script, sections, wordCount: countWords(script) };
   // A broken rewrite (dropped sections / far off) is worse than the original.

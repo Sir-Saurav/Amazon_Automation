@@ -2520,8 +2520,22 @@ async function startServer() {
   app.post('/api/amazon/discover', async (req, res) => {
     reloadEnv();
     try {
-      const { query, category, trendSource, minPrice, maxPrice, minRating, sortBy, itemCount, page, dealsOnly } = req.body;
+      const { query, category, trendSource, minPrice, maxPrice, minRating, sortBy, itemCount, page, dealsOnly, laptop, maxSalesRank } = req.body;
+      // Laptop spec filters: keep only known keys with sane values.
+      const strList = (v: any) => Array.isArray(v) ? v.map((x: any) => String(x).trim()).filter(Boolean).slice(0, 20) : undefined;
+      const laptopFilters = laptop && typeof laptop === 'object' ? {
+        brands: strList(laptop.brands),
+        types: strList(laptop.types) as any,
+        screen: ['under13', '13to14', '15to16', '17plus'].includes(laptop.screen) ? laptop.screen : undefined,
+        cpu: ['intel_core_ultra', 'intel_core', 'ryzen', 'apple_m', 'snapdragon', 'entry'].includes(laptop.cpu) ? laptop.cpu : undefined,
+        minRamGB: Number(laptop.minRamGB) > 0 ? Number(laptop.minRamGB) : undefined,
+        minStorageGB: Number(laptop.minStorageGB) > 0 ? Number(laptop.minStorageGB) : undefined,
+        gpu: ['dedicated', 'rtx_50', 'rtx_40', 'rtx_30', 'integrated'].includes(laptop.gpu) ? laptop.gpu : undefined,
+        os: ['windows', 'macos', 'chromeos', 'linux'].includes(laptop.os) ? laptop.os : undefined,
+      } : undefined;
       const result = await searchAmazonProducts({
+        laptop: laptopFilters,
+        maxSalesRank: Number(maxSalesRank) > 0 ? Number(maxSalesRank) : undefined,
         query: query ? String(query).trim() : undefined,
         category: category ? String(category).trim() : undefined,
         trendSource: trendSource ? String(trendSource).trim() as any : undefined,

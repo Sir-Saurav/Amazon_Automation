@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import dotenv from 'dotenv';
 import { cleanAmazonImageUrl } from './imageUtils';
+import { parseLaptopSpecs, matchesLaptopFilters, laptopSearchTerms, hasLaptopFilters, type LaptopSpecs, type LaptopFilters } from './laptopSpecs';
 
 export interface AmazonDiscoveredProduct {
   asin: string;
@@ -37,6 +38,8 @@ export interface AmazonDiscoveredProduct {
   badge?: string;
   trendSource?: string;
   firstDiscoveredAt?: string;
+  /** Parsed from title + bullets for laptops (brand, CPU, RAM, storage, GPU, screen, OS, type). */
+  laptopSpecs?: LaptopSpecs;
 }
 
 export interface AmazonDiscoveryFilters {
@@ -51,6 +54,10 @@ export interface AmazonDiscoveryFilters {
   page?: number;
   dealsOnly?: boolean;
   forceFresh?: boolean;
+  /** Laptop-only spec filters (brand, type, CPU, RAM, storage, GPU, screen, OS). */
+  laptop?: LaptopFilters;
+  /** Only products whose Amazon best-seller rank (websiteSalesRank) is at or below this. */
+  maxSalesRank?: number;
 }
 
 export interface AmazonCredentialsConfig {
@@ -428,9 +435,29 @@ export interface CategoryDefinition {
   seeds?: string[];
   searchIndex: string;
   estimatedCommissionRate: number;
+  /** Amazon browse node that restricts every search to the category (e.g. 565108 = Laptops). */
+  browseNodeId?: string;
+  /** How many searches each page runs (default 4). */
+  seedsPerPage?: number;
+  /** Brand-diversity cap per page (default 3). */
+  maxPerBrand?: number;
 }
 
 export const CATEGORY_DEFINITIONS: Record<string, CategoryDefinition> = {
+  // Laptops first: highest-priority category. Every search is pinned to Amazon's Laptops browse
+  // node (565108, verified live 2026-11-15) so brand-only queries ("Dell") return laptops, not
+  // chargers or sleeves. Seeds come from laptopSearchTerms() (brands x types x chips).
+  laptops: {
+    label: '💻 Laptops',
+    icon: '💻',
+    defaultKeywords: ['laptop', 'gaming laptop', 'macbook air', 'chromebook'],
+    seeds: [], // dynamic: laptopSearchTerms(filters.laptop)
+    searchIndex: 'Computers',
+    browseNodeId: '565108',
+    seedsPerPage: 10,
+    maxPerBrand: 12,
+    estimatedCommissionRate: 0.025,
+  },
   all: {
     label: '🔥 All Trending Tech',
     icon: '🔥',
@@ -815,9 +842,10 @@ const TREND_SEED_OVERRIDES: Partial<Record<NonNullable<AmazonDiscoveryFilters['t
   tiktok_viral: ['cool gadgets', 'tech gadgets', 'desk gadgets', 'car gadgets', 'kitchen gadgets', 'travel gadgets', 'smart gadgets', 'gaming accessories', 'phone accessories', 'home gadgets'],
 };
 
-const ACCESSORY_NOISE = /\b(case|sleeve|cover|skin|protector|decal|sticker|replacement|bag|backpack|band|strap|holder|organizer|cleaning kit)\b/i;
+const ACCESSORY_NOISE = /\b(case|sleeve|cover|skin|protector|decal|sticker|replacement|bag|backpack|(?<!dual |tri |dual-|tri-)band(?!width)|strap|holder|organizer|cleaning kit)\b/i;
 
-function seedsFor(categoryKey: string, trendSource: string): string[] {
+function seedsFor(categoryKey: string, trendSource: string, laptop?: LaptopFilters): string[] {
+  if (categoryKey === 'laptops') return laptopSearchTerms(laptop);
   const override = (TREND_SEED_OVERRIDES as any)[trendSource] as string[] | undefined;
   if (override && (categoryKey === 'all' || !categoryKey)) return override;
   const def = CATEGORY_DEFINITIONS[categoryKey] || CATEGORY_DEFINITIONS.all;
@@ -959,15 +987,32 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
   cooldownFilteredCount: number;
   hasMore: boolean;
   searchedTerms: string[];
+  categoryKey: string;
+  specFilteredCount: number;
+  specUnknownCount: number;
+  notLaptopCount: number;
 }> {
   const creds = getAmazonCredentials();
   const token = await getAmazonAccessToken();
 
-  const categoryKey = filters.category && CATEGORY_DEFINITIONS[filters.category] ? filters.category : 'all';
+  let categoryKey = filters.category && CATEGORY_DEFINITIONS[filters.category] ? filters.category : 'all';
+  let query = (filters.query || '').trim();
+  // A plain "laptop(s)" / "gaming laptop" / "notebook" search runs the full laptop sweep
+  // (60+ searches, pinned to the Laptops node) instead of 2 pages of one keyword.
+  if (/^(?:best\s+)?(?:laptops?|notebooks?|notebook computers?|laptop computers?)$/i.test(query)) {
+    categoryKey = 'laptops';
+    query = '';
+  } else if (/^gaming\s+laptops?$/i.test(query)) {
+    categoryKey = 'laptops';
+    query = '';
+    filters = { ...filters, laptop: { ...(filters.laptop || {}), types: Array.from(new Set([...(filters.laptop?.types || []), 'gaming' as const])) } };
+  }
   const catDef = CATEGORY_DEFINITIONS[categoryKey];
+  const isLaptops = categoryKey === 'laptops';
+  const laptopFilters = isLaptops ? filters.laptop : undefined;
+  const seedsPerPage = catDef.seedsPerPage || SEEDS_PER_PAGE;
   const trendSource = filters.trendSource || 'all';
   const todayKey = getTodayKey();
-  const query = (filters.query || '').trim();
   const page = Math.max(1, Math.floor(filters.page || 1));
 
   // Trend presets translate into real API filters, not keyword decoration.
@@ -986,18 +1031,18 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
   if (query) {
     for (const p of [page * 2 - 1, page * 2]) if (p <= MAX_AMAZON_PAGE) jobs.push({ kw: query, itemPage: p });
   } else {
-    const seeds = seedsFor(categoryKey, trendSource);
-    const start = (page - 1) * SEEDS_PER_PAGE;
-    for (let i = 0; i < SEEDS_PER_PAGE; i++) {
+    const seeds = seedsFor(categoryKey, trendSource, laptopFilters);
+    const start = (page - 1) * seedsPerPage;
+    for (let i = 0; i < seedsPerPage; i++) {
       const idx = start + i;
       const itemPage = Math.floor(idx / seeds.length) + 1;
       if (itemPage > MAX_AMAZON_PAGE) break;
       jobs.push({ kw: seeds[idx % seeds.length], itemPage });
     }
   }
-  const hasMore = query ? page * 2 < MAX_AMAZON_PAGE : jobs.length === SEEDS_PER_PAGE;
+  const hasMore = query ? page * 2 < MAX_AMAZON_PAGE : jobs.length === seedsPerPage;
 
-  const cacheKey = JSON.stringify([todayKey, categoryKey, trendSource, query, minPrice, maxPrice, filters.minRating, filters.sortBy, minSavingPercent, page]);
+  const cacheKey = JSON.stringify([todayKey, categoryKey, trendSource, query, minPrice, maxPrice, filters.minRating, filters.sortBy, minSavingPercent, page, laptopFilters || null, filters.maxSalesRank || 0]);
   if (!filters.forceFresh) {
     const cached = searchCache.get(cacheKey);
     if (cached && Date.now() - cached.cachedAt < CACHE_TTL_MS) return cached.data as any;
@@ -1010,6 +1055,7 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
       partnerTag: creds.associateTag,
       partnerType: 'Associates',
       searchIndex: catDef.searchIndex || 'All',
+      ...(catDef.browseNodeId ? { browseNodeId: catDef.browseNodeId } : {}),
       itemCount: 10,
       itemPage,
       sortBy: apiSort,
@@ -1058,21 +1104,49 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
 
   // Deduplicate, normalize, and drop accessory noise (a "laptop" search returning laptop sleeves).
   const seen = new Set<string>();
+  let notLaptopCount = 0;
   let products: AmazonDiscoveredProduct[] = [];
   for (const { item, kw } of rawItems) {
     if (!item.asin || seen.has(item.asin)) continue;
     seen.add(item.asin);
     const p = normalizeAmazonItem(item, categoryKey, creds.associateTag, trendSource);
-    if (!query && !ACCESSORY_NOISE.test(kw) && ACCESSORY_NOISE.test(p.title.split(/[,(|-]/)[0])) continue;
+    if (isLaptops || /\b(laptop|notebook|chromebook|macbook)\b/i.test(p.title)) {
+      p.laptopSpecs = parseLaptopSpecs(p.title, p.features, p.brand);
+    }
+    if (isLaptops) {
+      // Laptop classifier instead of the generic accessory regex (which dropped real laptops whose
+      // titles say "Dual Band WiFi" or "Backlit Keyboard").
+      if (!p.laptopSpecs?.isLaptop) { notLaptopCount++; continue; }
+    } else if (!query && !ACCESSORY_NOISE.test(kw) && ACCESSORY_NOISE.test(p.title.split(/[,(|]/)[0])) continue;
     products.push(p);
   }
 
   products = products.filter(p => !isJunkOrSpamProduct(p.title, p.brand));
 
+  // Laptop spec filters: every active filter must match; a spec the listing does not state fails.
+  let specFilteredCount = 0;
+  let specUnknownCount = 0;
+  if (isLaptops && hasLaptopFilters(laptopFilters)) {
+    products = products.filter(p => {
+      const r = matchesLaptopFilters(p.laptopSpecs!, laptopFilters);
+      if (!r.ok) { specFilteredCount++; if (r.unknown) specUnknownCount++; }
+      return r.ok;
+    });
+  }
+  if (typeof filters.maxSalesRank === 'number' && filters.maxSalesRank > 0) {
+    products = products.filter(p => typeof p.websiteSalesRank === 'number' && p.websiteSalesRank <= filters.maxSalesRank!);
+  }
+
   // Same product sold under several listings (colours/bundles): keep the best-ranked one.
   {
     const byKey = new Map<string, AmazonDiscoveredProduct>();
-    const keyOf = (p: AmazonDiscoveredProduct) => `${(p.brand || '').toLowerCase()}|${p.shortTitle.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 32)}`;
+    // Laptops: different CPU/RAM/storage configs are different products, and generic titles
+    // ("HP 15.6 inch Laptop") would otherwise collapse unrelated machines into one.
+    const keyOf = (p: AmazonDiscoveredProduct) => {
+      const base = `${(p.brand || '').toLowerCase()}|${p.shortTitle.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, 32)}`;
+      const ls = p.laptopSpecs;
+      return ls ? `${base}|${(ls.cpuLabel || '').toLowerCase()}|${ls.ramGB || ''}|${ls.storageGB || ''}|${ls.gpuLabel || ''}|${ls.screenInches || ''}` : base;
+    };
     for (const p of products) {
       const k = keyOf(p);
       const prev = byKey.get(k);
@@ -1092,7 +1166,8 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
   if (typeof maxPrice === 'number' && maxPrice > 0) products = products.filter(p => p.numericPrice > 0 && p.numericPrice <= maxPrice!);
   if (minSavingPercent) products = products.filter(p => (p.discountPercent || 0) >= minSavingPercent! || Boolean(p.dealBadge));
 
-  if (!query) products = enforceBrandDiversity(products, 3);
+  // Brand cap keeps one seller from flooding a page; skipped when the user picked brands.
+  if (!query && !(laptopFilters?.brands && laptopFilters.brands.length)) products = enforceBrandDiversity(products, catDef.maxPerBrand || 3);
 
   const rankOf = (p: AmazonDiscoveredProduct) => p.websiteSalesRank || (p.salesRank ? p.salesRank.rank * 50 : 1e9);
   switch (filters.sortBy) {
@@ -1121,6 +1196,10 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
     cooldownFilteredCount,
     hasMore,
     searchedTerms: jobs.map(j => j.kw),
+    categoryKey,
+    specFilteredCount,
+    specUnknownCount,
+    notLaptopCount,
   };
   searchCache.set(cacheKey, { data: result as any, cachedAt: Date.now() });
   return result;
