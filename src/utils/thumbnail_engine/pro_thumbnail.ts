@@ -36,6 +36,9 @@ export interface ProThumbnailResult {
   meta: {
     imageUsed: string;
     cutout: boolean;
+    studioPlate?: boolean;
+    whiteShare?: number;
+    droppedSpecks?: number;
     lines: [string, string];
     palette: string;
     mirrored: boolean;
@@ -193,8 +196,26 @@ function analyzeImage(img: HTMLImageElement, src: string, index: number): ImageS
   return { img, src, whiteBorder, fill, score };
 }
 
-/** Flood-fill the white background from the edges into transparency; returns a tight crop. */
-function cutoutWhiteBackground(img: HTMLImageElement): HTMLCanvasElement {
+export interface CutoutResult {
+  canvas: HTMLCanvasElement;
+  /** Share of the product's own pixels that are near-white (white/silver gadgets). */
+  whiteShare: number;
+  /** Small disconnected pieces that had to be dropped (signals a fragile cut-out). */
+  droppedSpecks: number;
+  /** The original photo (white background kept) cropped around the product with padding. */
+  plate: HTMLCanvasElement;
+}
+
+/**
+ * Removes the pure-white studio background without eating white or silver product parts.
+ *  - Only near-pure white (>= 248 per channel, low saturation) can be background.
+ *  - The fill cannot cross edges: a pixel next to a noticeable brightness step is a wall,
+ *    so outlines and soft shadows around white plastic stop it.
+ *  - Disconnected tiny pieces (JPEG specks) are dropped; the product keeps its main body
+ *    plus any sizeable parts (e.g. a mouse beside a laptop).
+ *  - The edge gets a 1-px soft alpha so there is no hard white halo.
+ */
+function cutoutWhiteBackground(img: HTMLImageElement): CutoutResult {
   const maxSide = 1400;
   const k = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
   const w = Math.round(img.naturalWidth * k), h = Math.round(img.naturalHeight * k);
@@ -204,39 +225,93 @@ function cutoutWhiteBackground(img: HTMLImageElement): HTMLCanvasElement {
   x.drawImage(img, 0, 0, w, h);
   const id = x.getImageData(0, 0, w, h);
   const d = id.data;
-  const bg = new Uint8Array(w * h);
-  const near = (p: number) => { const i = p * 4; return d[i] > 232 && d[i + 1] > 232 && d[i + 2] > 232; };
+  const N = w * h;
+
+  const lum = new Float32Array(N);
+  for (let p = 0; p < N; p++) { const i = p * 4; lum[p] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2]; }
+  const isBgColor = (p: number) => {
+    const i = p * 4;
+    const mx = Math.max(d[i], d[i + 1], d[i + 2]), mn = Math.min(d[i], d[i + 1], d[i + 2]);
+    return mn >= 248 && mx - mn <= 6;
+  };
+  // Edge wall: brightness step to any 4-neighbour larger than ~4 levels (white plastic always has
+  // some shading or an outline against a 255 backdrop; the backdrop itself is flat).
+  const isWall = (p: number) => {
+    const xx = p % w, yy = (p / w) | 0, v = lum[p];
+    if (xx > 0 && Math.abs(v - lum[p - 1]) > 4.5) return true;
+    if (xx < w - 1 && Math.abs(v - lum[p + 1]) > 4.5) return true;
+    if (yy > 0 && Math.abs(v - lum[p - w]) > 4.5) return true;
+    if (yy < h - 1 && Math.abs(v - lum[p + w]) > 4.5) return true;
+    return false;
+  };
+
+  // 1. Flood the background from the image border
+  const bg = new Uint8Array(N);
   const stack: number[] = [];
   for (let xx = 0; xx < w; xx++) { stack.push(xx, (h - 1) * w + xx); }
   for (let yy = 0; yy < h; yy++) { stack.push(yy * w, yy * w + w - 1); }
   while (stack.length) {
     const p = stack.pop()!;
-    if (bg[p] || !near(p)) continue;
+    if (bg[p] || !isBgColor(p)) continue;
     bg[p] = 1;
+    if (isWall(p)) continue; // background pixel at an edge: keep it, but don't spread past it
     const xx = p % w, yy = (p / w) | 0;
     if (xx > 0) stack.push(p - 1);
     if (xx < w - 1) stack.push(p + 1);
     if (yy > 0) stack.push(p - w);
     if (yy < h - 1) stack.push(p + w);
   }
-  let minX = w, minY = h, maxX = 0, maxY = 0;
+
+  // 2. Connected foreground components: keep the main body and sizeable parts, drop specks
+  const comp = new Int32Array(N).fill(-1);
+  const sizes: number[] = [];
+  for (let p = 0; p < N; p++) {
+    if (bg[p] || comp[p] !== -1) continue;
+    const label = sizes.length;
+    let size = 0;
+    const st = [p];
+    comp[p] = label;
+    while (st.length) {
+      const q = st.pop()!;
+      size++;
+      const qx = q % w, qy = (q / w) | 0;
+      const nb = [qx > 0 ? q - 1 : -1, qx < w - 1 ? q + 1 : -1, qy > 0 ? q - w : -1, qy < h - 1 ? q + w : -1];
+      for (const r of nb) if (r >= 0 && !bg[r] && comp[r] === -1) { comp[r] = label; st.push(r); }
+    }
+    sizes.push(size);
+  }
+  const biggest = sizes.length ? Math.max(...sizes) : 0;
+  const minKeep = Math.max(60, biggest * 0.004);
+  let droppedSpecks = 0;
+  const keepLabel = sizes.map(sz => { const keep = sz >= minKeep; if (!keep) droppedSpecks++; return keep; });
+
+  // 3. Alpha: background 0, product 255, 1-px soft rim graded by how white the rim pixel is
+  let minX = w, minY = h, maxX = 0, maxY = 0, fg = 0, fgWhite = 0;
   for (let yy = 0; yy < h; yy++) for (let xx = 0; xx < w; xx++) {
     const p = yy * w + xx, i = p * 4;
-    if (bg[p]) { d[i + 3] = 0; continue; }
-    // soften the 1-px rim next to the background (anti-aliased white halo)
+    if (bg[p] || !keepLabel[comp[p]]) { d[i + 3] = 0; continue; }
+    fg++;
+    if (lum[p] > 232) fgWhite++;
     const touches = (xx > 0 && bg[p - 1]) || (xx < w - 1 && bg[p + 1]) || (yy > 0 && bg[p - w]) || (yy < h - 1 && bg[p + w]);
-    if (touches) {
-      const lum = (d[i] + d[i + 1] + d[i + 2]) / 3;
-      d[i + 3] = lum > 215 ? Math.round(255 * (1 - (lum - 215) / 40)) : 255;
-    }
+    if (touches && lum[p] > 238) d[i + 3] = Math.round(255 * Math.max(0.35, (255 - lum[p]) / 17));
     if (xx < minX) minX = xx; if (yy < minY) minY = yy; if (xx > maxX) maxX = xx; if (yy > maxY) maxY = yy;
   }
+  // studio-plate crop from the untouched photo (before alpha is written)
+  const plate = document.createElement('canvas');
+  {
+    const pad = Math.round(Math.max(maxX - minX, maxY - minY) * 0.08);
+    const px0 = Math.max(0, minX - pad), py0 = Math.max(0, minY - pad);
+    const px1 = Math.min(w - 1, maxX + pad), py1 = Math.min(h - 1, maxY + pad);
+    plate.width = Math.max(1, px1 - px0 + 1); plate.height = Math.max(1, py1 - py0 + 1);
+    plate.getContext('2d')!.drawImage(img, px0 / k, py0 / k, plate.width / k, plate.height / k, 0, 0, plate.width, plate.height);
+  }
   x.putImageData(id, 0, 0);
-  if (maxX <= minX || maxY <= minY) return c;
+  const whiteShare = fg ? fgWhite / fg : 0;
+  if (maxX <= minX || maxY <= minY) return { canvas: c, whiteShare, droppedSpecks, plate };
   const out = document.createElement('canvas');
   out.width = maxX - minX + 1; out.height = maxY - minY + 1;
   out.getContext('2d')!.drawImage(c, minX, minY, out.width, out.height, 0, 0, out.width, out.height);
-  return out;
+  return { canvas: out, whiteShare, droppedSpecks, plate };
 }
 
 async function ensureFonts(): Promise<void> {
@@ -288,8 +363,13 @@ export async function generateProThumbnail(input: ProThumbnailInput): Promise<Pr
   // Amazon's main image must be product-only on white, so it wins whenever it really is.
   const main = candidates.find(c => c.src === srcs[0]);
   const best = main && main.whiteBorder > 0.82 && main.img.naturalWidth >= 400 ? main : candidates[0];
-  const canCut = best.whiteBorder > 0.82;
-  const subject: CanvasImageSource & { width: number; height: number } = canCut ? cutoutWhiteBackground(best.img) : best.img as any;
+  const canCutBg = best.whiteBorder > 0.82;
+  const cut = canCutBg ? cutoutWhiteBackground(best.img) : null;
+  // Mostly white/silver products are fragile to cut out: present them on a soft studio plate
+  // (the original white-background photo) instead of risking holes.
+  const studioPlate = Boolean(cut && cut.whiteShare > 0.45);
+  const canCut = Boolean(cut) && !studioPlate;
+  const subject: CanvasImageSource & { width: number; height: number } = canCut ? cut!.canvas : studioPlate ? cut!.plate : best.img as any;
   const sW = (subject as any).naturalWidth || subject.width, sH = (subject as any).naturalHeight || subject.height;
 
   const canvas = document.createElement('canvas');
@@ -436,6 +516,6 @@ export async function generateProThumbnail(input: ProThumbnailInput): Promise<Pr
   return {
     blob,
     dataUrl: canvas.toDataURL('image/jpeg', 0.85),
-    meta: { imageUsed: best.src, cutout: canCut, lines: [l1, l2], palette: palette.name, mirrored, mobileTextPx: Math.round(px1 * 168 / W) },
+    meta: { imageUsed: best.src, cutout: canCut, studioPlate, whiteShare: cut ? Math.round(cut.whiteShare * 100) / 100 : undefined, droppedSpecks: cut?.droppedSpecks, lines: [l1, l2], palette: palette.name, mirrored, mobileTextPx: Math.round(px1 * 168 / W) },
   };
 }

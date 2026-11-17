@@ -20,6 +20,8 @@ export interface YouTubeChannelConfig {
   pendingThumbnails?: number;
   pendingUploads?: number;
   uploadResumeAt?: number;
+  wrongChannelLogin?: boolean;
+  loginChannelTitle?: string;
 }
 
 export interface YouTubeUploadParams {

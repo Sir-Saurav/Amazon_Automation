@@ -150,6 +150,9 @@ export interface YouTubeChannelRecord {
   quotaExceededDate?: string;
   /** YouTube's per-channel upload limit (uploadLimitExceeded): no upload attempts before this time (ms). */
   uploadBlockedUntil?: number;
+  /** YouTube channel the saved main login actually belongs to (verified with channels.list mine=true). */
+  tokensChannelId?: string;
+  tokensChannelTitle?: string;
   lastUploadBlockAt?: number;
   uploadBlockCount?: number;
   statusMessage?: string;
@@ -438,7 +441,10 @@ async function processPendingComments(): Promise<void> {
 // for it while blocked, keep the rendered video on disk, and upload it automatically afterwards.
 const PENDING_UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'pending_uploads');
 const PENDING_UPLOADS_FILE = path.join(PENDING_UPLOADS_DIR, 'queue.json');
-const SAFE_DAILY_UPLOADS = Math.max(1, Number(process.env.YOUTUBE_SAFE_DAILY_UPLOADS) || 10);
+// Optional self-imposed cap per channel per rolling 24h. OFF by default (0): YouTube decides.
+const SAFE_DAILY_UPLOADS = Math.max(0, Number(process.env.YOUTUBE_SAFE_DAILY_UPLOADS) || 0);
+// After YouTube refuses, retry ONE saved video after 2h, then 3h, 4h, at most 6h (not day-long pauses).
+const UPLOAD_RETRY_HOURS = [2, 3, 4, 6];
 interface PendingUpload {
   id: string;
   channelId: string;
@@ -466,13 +472,16 @@ function uploadsInLast24h(channel: YouTubeChannelRecord): number {
 /** Why this channel must not upload right now (or null if it may). */
 function uploadHoldReason(channel: YouTubeChannelRecord): { until: number; reason: string } | null {
   const now = Date.now();
+  if (channel.tokensChannelId && channel.channelId && channel.tokensChannelId !== channel.channelId) {
+    return { until: now + 365 * 24 * 3600_000, reason: `login belongs to "${channel.tokensChannelTitle || channel.tokensChannelId}": Re-auth and choose ${channel.name}` };
+  }
   if (channel.uploadBlockedUntil && channel.uploadBlockedUntil > now) {
     return { until: channel.uploadBlockedUntil, reason: 'YouTube upload limit' };
   }
   const recent = loadUploadHistory()
     .filter(h => (h.channelId === channel.id || h.channelId === channel.channelId) && now - Date.parse(h.uploadedAt) < 24 * 3600_000)
     .map(h => Date.parse(h.uploadedAt)).sort((a, b) => a - b);
-  if (recent.length >= SAFE_DAILY_UPLOADS) {
+  if (SAFE_DAILY_UPLOADS > 0 && recent.length >= SAFE_DAILY_UPLOADS) {
     return { until: recent[recent.length - SAFE_DAILY_UPLOADS] + 24 * 3600_000 + 60_000, reason: `safety cap of ${SAFE_DAILY_UPLOADS} uploads per 24h` };
   }
   return null;
@@ -482,17 +491,38 @@ function markUploadBlocked(channelId: string): number {
   const ch = channels.find(c => c.id === channelId);
   if (!ch) return Date.now() + 24 * 3600_000;
   const now = Date.now();
-  const repeat = ch.lastUploadBlockAt && now - ch.lastUploadBlockAt < 4 * 24 * 3600_000;
+  const repeat = ch.lastUploadBlockAt && now - ch.lastUploadBlockAt < 24 * 3600_000;
   ch.uploadBlockCount = repeat ? (ch.uploadBlockCount || 0) + 1 : 1;
-  const hours = [24, 36, 48, 72][Math.min(ch.uploadBlockCount - 1, 3)];
+  const hours = UPLOAD_RETRY_HOURS[Math.min(ch.uploadBlockCount - 1, UPLOAD_RETRY_HOURS.length - 1)];
   ch.lastUploadBlockAt = now;
   ch.uploadBlockedUntil = now + hours * 3600_000;
   ch.quotaExceededDate = getTodayString();
-  ch.statusMessage = `YouTube upload limit: paused ${hours}h`;
+  ch.statusMessage = `YouTube upload limit: retrying in ${hours}h`;
   saveYouTubeChannels(channels);
-  console.warn(`[YouTube API] ⏸ "${ch.name}" hit YouTube's per-channel upload limit (${ch.uploadBlockCount}x recently). No uploads to it for ${hours}h, until ${new Date(ch.uploadBlockedUntil).toLocaleString()}. Videos wait in the upload queue.`);
+  console.warn(`[YouTube API] ⏸ YouTube refused uploads to "${ch.name}" (its per-channel upload limit). Saved videos wait; one retry at ${new Date(ch.uploadBlockedUntil).toLocaleString()} (${hours}h), and the rest follow as soon as YouTube accepts.`);
   return ch.uploadBlockedUntil;
 }
+/**
+ * Which YouTube channel does this record's saved login really upload to? Cached on the record.
+ * (A Re-auth that picked the wrong brand account once sent every upload to another channel.)
+ */
+async function verifyLoginChannel(channel: YouTubeChannelRecord): Promise<void> {
+  if (channel.tokensChannelId || !channel.tokens) return;
+  try {
+    const r = await google.youtube({ version: 'v3', auth: getOAuth2Client(channel) }).channels.list({ part: ['snippet'], mine: true });
+    const it = r.data.items?.[0];
+    if (!it?.id) return;
+    const all = loadYouTubeChannels();
+    const cur = all.find(c => c.id === channel.id);
+    if (cur) { cur.tokensChannelId = it.id; cur.tokensChannelTitle = it.snippet?.title || ''; saveYouTubeChannels(all); }
+    channel.tokensChannelId = it.id;
+    channel.tokensChannelTitle = it.snippet?.title || '';
+    if (channel.channelId && it.id !== channel.channelId) {
+      console.error(`[YouTube API] ✗ "${channel.name}" is logged in as "${it.snippet?.title}" (${it.id}), not ${channel.name}. Uploads to it are stopped until you Re-auth and choose ${channel.name}.`);
+    }
+  } catch (_) { /* quota/network: cannot verify now; try again next upload */ }
+}
+
 function queuePendingUpload(channelId: string, fields: Record<string, any>, video: { path: string; originalname?: string; mimetype?: string }, thumb?: { path: string } | null): PendingUpload | null {
   try {
     fs.mkdirSync(PENDING_UPLOADS_DIR, { recursive: true });
@@ -4395,7 +4425,7 @@ async function startServer() {
       const hold = uploadHoldReason(c);
       const isQuotaExceeded = Boolean(hold);
       if (hold && isConnected) {
-        statusMessage = `Uploads paused (${hold.reason}) until ${new Date(hold.until).toLocaleString()}`;
+        statusMessage = /^login belongs/.test(hold.reason) ? `Uploads stopped: ${hold.reason}` : `Uploads paused (${hold.reason}) until ${new Date(hold.until).toLocaleString()}`;
       }
 
       return {
@@ -4416,9 +4446,11 @@ async function startServer() {
         backupClientOf: c.backupClientOf,
         isBackupProvider: getBackupProviderChannel(channels)?.id === c.id,
         cloudProject: (c.clientId || '').split('-')[0] || undefined,
+        wrongChannelLogin: Boolean(c.tokensChannelId && c.channelId && c.tokensChannelId !== c.channelId),
+        loginChannelTitle: c.tokensChannelTitle,
         pendingThumbnails: loadPendingThumbnails().filter(p => p.channelId === c.id).length,
         pendingUploads: loadPendingUploads().filter(p => p.channelId === c.id).length,
-        uploadResumeAt: hold?.until,
+        uploadResumeAt: hold && !/^login belongs/.test(hold.reason) ? hold.until : undefined,
       };
     }));
 
@@ -4439,7 +4471,7 @@ async function startServer() {
     const oauth2 = getOAuth2Client(channel);
     const authUrl = oauth2.generateAuthUrl({
       access_type: 'offline',
-      prompt: 'consent',
+      prompt: 'consent select_account',
       scope: [
         'https://www.googleapis.com/auth/youtube.upload',
         'https://www.googleapis.com/auth/youtube.readonly',
@@ -4541,13 +4573,36 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
       const channels = loadYouTubeChannels();
       const channel = channels.find((c) => c.id === stateChannelId || c.channelId === stateChannelId || c.name.toLowerCase() === stateChannelId.toLowerCase()) || channels[0];
 
-      const oauth2 = getOAuth2Client(channel);
+      const oauth2 = getOAuth2Client({ ...channel, tokens: undefined } as any);
       const { tokens } = await oauth2.getToken(code);
+      oauth2.setCredentials(tokens);
 
       if (channel) {
+        // Verify WHICH channel was chosen on Google's account screen before saving (brand accounts).
+        let gotId = '', gotTitle = '';
+        try {
+          const me = await google.youtube({ version: 'v3', auth: oauth2 }).channels.list({ part: ['snippet'], mine: true });
+          gotId = me.data.items?.[0]?.id || '';
+          gotTitle = me.data.items?.[0]?.snippet?.title || '';
+        } catch (e: any) {
+          console.warn(`[YouTube API] Could not verify which channel was chosen for "${channel.name}": ${e?.response?.data?.error?.message || e.message}`);
+        }
+        if (channel.channelId && gotId && gotId !== channel.channelId) {
+          console.error(`[YouTube API] ✗ Re-auth for "${channel.name}" chose "${gotTitle}" instead. NOT saved.`);
+          return res.status(400).send(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Wrong channel selected</title>
+<style>body{font-family:'Segoe UI',sans-serif;background:#09090b;color:#fafafa;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center}
+.card{background:#18181b;border:1px solid #27272a;border-radius:16px;padding:36px;max-width:520px}.i{width:52px;height:52px;border-radius:50%;background:#e11d48;display:flex;align-items:center;justify-content:center;margin:0 auto 18px;font-size:26px}
+p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class="card"><div class="i">!</div><h2>Wrong channel selected</h2>
+<p>You chose <b>${gotTitle || gotId}</b>, but this login is for <b>${channel.name}</b>. Nothing was saved, so uploads cannot go to the wrong channel.</p>
+<p>Close this window, click Re-auth on ${channel.name} again, and pick <b>${channel.name}</b> on Google's channel list.</p></div></body></html>`);
+        }
         channel.tokens = tokens;
+        if (gotId) { channel.tokensChannelId = gotId; channel.tokensChannelTitle = gotTitle; if (!channel.channelId) channel.channelId = gotId; }
+        delete channel.uploadBlockedUntil; channel.uploadBlockCount = 0; delete (channel as any).statusMessage;
         saveYouTubeChannels(channels);
-        console.log(`[YouTube API] ✓ OAuth token saved successfully for channel "${channel.name}" (${channel.channelId})`);
+        console.log(`[YouTube API] ✓ OAuth token saved for "${channel.name}" (verified channel: ${gotTitle || 'unverified'})`);
+        // Upload anything that was waiting for this channel.
+        processPendingUploads().catch(() => {});
       }
 
       return res.send(`<!DOCTYPE html>
@@ -4947,10 +5002,11 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
         }
       }
 
-      // YouTube per-channel upload limit / safety cap: don't call YouTube, keep the video for later.
+      await verifyLoginChannel(channel);
+      // Wrong-channel login, YouTube per-channel upload limit, or optional cap: don't call YouTube, keep the video.
       const hold = uploadHoldReason(channel);
       if (hold) {
-        const when = new Date(hold.until).toLocaleString();
+        const when = /^login belongs/.test(hold.reason) ? 'you Re-auth it' : new Date(hold.until).toLocaleString();
         const fromQueue = Boolean(req.body._queueId);
         const queued = fromQueue ? null : queuePendingUpload(channel.id, req.body, uploadedVideoFile, uploadedThumbnailFile);
         cleanupTempFiles();
@@ -5090,6 +5146,19 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
 
       const videoId = uploadResponse.data.id;
       const videoUrl = `https://youtu.be/${videoId}`;
+
+      // YouTube accepted an upload: clear any upload-limit pause so saved videos flow again.
+      if (channel.uploadBlockedUntil || channel.uploadBlockCount) {
+        try {
+          const all = loadYouTubeChannels();
+          const cur = all.find(c => c.id === channel.id);
+          if (cur) {
+            delete cur.uploadBlockedUntil; cur.uploadBlockCount = 0; delete cur.quotaExceededDate; delete (cur as any).statusMessage;
+            saveYouTubeChannels(all);
+            console.log(`[YouTube API] ▶ "${channel.name}" is accepting uploads again; saved videos will follow every 5 minutes.`);
+          }
+        } catch (_) {}
+      }
       console.log(`[YouTube API] ✓ Video Upload SUCCESS: "${title}" → ${videoUrl} (Channel: ${channel.name})`);
 
       // Set custom thumbnail (prepared to 1280x720 JPEG < 2 MB). Quota errors are queued, not retried.
@@ -5523,6 +5592,8 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
   if (process.env.DISABLE_BACKGROUND_JOBS !== 'true') {
     setTimeout(drainYouTubeQueues, 30_000);
     setInterval(drainYouTubeQueues, 15 * 60_000);
+    // Saved videos: one per channel every 5 minutes while a channel accepts uploads.
+    setInterval(() => { processPendingUploads().catch(() => {}); }, 5 * 60_000);
   }
 
   const server = app.listen(PORT, host, () => {

@@ -2385,9 +2385,15 @@ export default function BatchMode({
                   </div>
                 </div>
 
-                {(ch.uploadResumeAt || (ch.pendingUploads || 0) > 0) && (
+                {ch.wrongChannelLogin && (
+                  <button onClick={() => connectChannel(ch.id)} className="w-full text-left text-[10px] leading-snug text-rose-100 bg-rose-600/20 border border-rose-500/60 rounded-lg px-2 py-1 hover:bg-rose-600/30">
+                    ✗ Logged in as <b>{ch.loginChannelTitle || 'another channel'}</b>. Uploads stopped. Click to Re-auth and choose <b>{ch.name}</b>.
+                  </button>
+                )}
+
+                {!ch.wrongChannelLogin && (ch.uploadResumeAt || (ch.pendingUploads || 0) > 0) && (
                   <div className="text-[10px] leading-snug text-sky-200 bg-sky-500/10 border border-sky-500/30 rounded-lg px-2 py-1" title="YouTube limits uploads per channel. Saved videos upload automatically, one every 15 minutes, once the pause ends.">
-                    {ch.uploadResumeAt ? <>⏸ Uploads paused until {new Date(ch.uploadResumeAt).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}</> : <>⏳ Uploading saved videos</>}
+                    {ch.uploadResumeAt ? <>⏸ YouTube limit, next try {new Date(ch.uploadResumeAt).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}</> : <>⏳ Uploading saved videos</>}
                     {(ch.pendingUploads || 0) > 0 && <span className="block text-sky-300/80">{ch.pendingUploads} video(s) saved, will upload automatically</span>}
                   </div>
                 )}
