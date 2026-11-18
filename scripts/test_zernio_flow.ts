@@ -190,7 +190,18 @@ const server = http.createServer((req, res) => {
     check('4 designs of one product scheduled within ~3 h (60 min apart)', spanH <= 3.2 && ft.slice(1).every((t, i) => t - ft[i] >= 60 * 60_000 - 1000), `span=${spanH.toFixed(2)}h ${ft.map((t) => new Date(t).toISOString().slice(11, 16)).join(' ')}`);
     const other = S.enqueue({ ...base, packId: 'other', boardKey: 'cozy' });
     const ot = new Date(S.loadQueue().find((i) => i.id === other.id)!.scheduledAt).getTime();
-    check('a different product fills the gaps (20 min after a neighbour)', ft.every((t) => Math.abs(t - ot) >= 20 * 60_000 - 1000) && ot < ft[3], new Date(ot).toISOString());
+    const gapMs = S.effectiveGapMinutes(S.loadSettings()) * 60_000;
+    check(`a different product keeps the even spacing (≥ ${gapMs / 60_000} min from every pin, no long hole)`, ft.every((t) => Math.abs(t - ot) >= gapMs - 1000) && ot <= ft[3] + gapMs + 5 * 60_000, new Date(ot).toISOString());
+
+    // 10c. Times typed as "6:00 am" / erased are repaired, never stored broken ("Invalid time value")
+    S.saveSettings({ activeStart: '6:00 am', activeEnd: '10:30 pm' });
+    const tw = S.loadSettings();
+    check('"6:00 am"–"10:30 pm" saved as 06:00–22:30', tw.activeStart === '06:00' && tw.activeEnd === '22:30', `${tw.activeStart}-${tw.activeEnd}`);
+    S.saveSettings({ activeStart: '', activeEnd: '' });
+    const te = S.loadSettings();
+    let threw = '';
+    try { S.findSlot([], { packId: 'z', boardKey: 'cozy' }).toISOString(); } catch (e: any) { threw = e.message; }
+    check('erased times fall back to a valid window and slots still work', /^\d\d:\d\d$/.test(te.activeStart) && /^\d\d:\d\d$/.test(te.activeEnd) && !threw, `${te.activeStart}-${te.activeEnd} ${threw}`);
     S.saveSettings({ minGapMinutes: 80, activeStart: '07:00', activeEnd: '23:30' });
 
     // 11. Account in Zernio cooldown (rateLimitedUntil) → no hand-off at all

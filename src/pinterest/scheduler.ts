@@ -113,9 +113,55 @@ export const DEFAULT_SETTINGS: PinSettings = {
   musicBed: true,
 };
 
+/**
+ * Read a clock time typed any common way: "06:00", "6:00", "6", "6am", "6:00 am", "10:30 PM", "22:30".
+ * Returns minutes after midnight, or null when it isn't a time.
+ */
+export function parseClock(v: unknown): number | null {
+  const m = String(v ?? '').trim().toLowerCase().replace(/(\d)\.(\d{2})/, '$1:$2').replace(/\./g, '').match(/^(\d{1,2})(?:[:h](\d{2}))?\s*(am|pm|a|p)?$/);
+  if (!m) return null;
+  let h = Number(m[1]);
+  const min = Number(m[2] || 0);
+  if (min > 59) return null;
+  if (m[3]) {
+    if (h < 1 || h > 12) return null;
+    if (m[3][0] === 'p' && h !== 12) h += 12;
+    if (m[3][0] === 'a' && h === 12) h = 0;
+  }
+  if (h > 23) return null;
+  return h * 60 + min;
+}
+export const fmtClock = (min: number) => `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`;
+
+/** Posting window in minutes after midnight (always valid: falls back to the defaults). */
+export function activeWindow(s: Pick<PinSettings, 'activeStart' | 'activeEnd'>): { start: number; end: number } {
+  const st = parseClock(s.activeStart), en = parseClock(s.activeEnd);
+  if (st !== null && en !== null && en - st >= 4 * 60) return { start: st, end: en };
+  return { start: parseClock(DEFAULT_SETTINGS.activeStart)!, end: parseClock(DEFAULT_SETTINGS.activeEnd)! };
+}
+
+/**
+ * Spacing that spreads the day's pins evenly over the posting window (e.g. 24 pins over 06:00–22:30
+ * → one every 40 min), never closer than the chosen minimum gap. Even spacing reaches people all day
+ * instead of a morning clump, and stays far inside Zernio's per-hour limit.
+ */
+export function effectiveGapMinutes(s: PinSettings, now = new Date()): number {
+  const w = activeWindow(s);
+  const spread = Math.floor((w.end - w.start) / Math.max(1, capForToday(s, now)) / 5) * 5;
+  return Math.max(s.minGapMinutes, Math.min(60, spread));
+}
+
+function normalizeSettings(m: PinSettings): PinSettings {
+  const w = activeWindow(m);
+  m.activeStart = fmtClock(w.start);
+  m.activeEnd = fmtClock(w.end);
+  if (m.dailyCap !== 'auto') m.dailyCap = Math.max(1, Math.min(ZERNIO_SAFE_DAILY, Number(m.dailyCap) || ZERNIO_SAFE_DAILY));
+  return m;
+}
+
 export function loadSettings(): PinSettings {
   const s = readJson<Partial<PinSettings>>(SETTINGS_FILE, {});
-  const m: PinSettings = { ...DEFAULT_SETTINGS, ...s, autopilot: { ...DEFAULT_SETTINGS.autopilot, ...(s.autopilot || {}) } };
+  const m: PinSettings = normalizeSettings({ ...DEFAULT_SETTINGS, ...s, autopilot: { ...DEFAULT_SETTINGS.autopilot, ...(s.autopilot || {}) } });
   // Hard safety clamps, whatever is typed into settings:
   //  - ≥ 10 min between pins (Pinterest flags bursts; Zernio velocity cap is 25/h),
   //  - ≤ 24 pins/day (Zernio's Pinterest cap is 25/day per account; 1 spare for a retry),
@@ -130,9 +176,10 @@ export function loadSettings(): PinSettings {
 /** Zernio caps Pinterest at 25 posts/day per account; we never plan more than this in any rolling 24 h. */
 export const ZERNIO_SAFE_DAILY = 24;
 export function saveSettings(patch: Partial<PinSettings>): PinSettings {
-  const next = { ...loadSettings(), ...patch };
+  // Normalise before writing: a half-typed or empty time is replaced by a valid one, never stored as-is.
+  const next = normalizeSettings({ ...loadSettings(), ...patch });
   writeJson(SETTINGS_FILE, next);
-  return next;
+  return loadSettings();
 }
 
 export function loadQueue(): QueueItem[] { return readJson<QueueItem[]>(QUEUE_FILE, []); }
@@ -205,13 +252,13 @@ export function findSlot(q: QueueItem[], opts: { packId: string; boardKey: strin
 
 function scanSlot(q: QueueItem[], opts: { packId: string; boardKey: string }, s: PinSettings, notBeforeMs: number): Date {
   const STEP = 5 * 60_000;
-  const gap = s.minGapMinutes * 60_000;
-  const packGap = s.samePackGapMinutes * 60_000;
-  const [sh, sm] = s.activeStart.split(':').map(Number);
-  const [eh, em] = s.activeEnd.split(':').map(Number);
-  const startMin = sh * 60 + sm, endMin = eh * 60 + em;
+  const gap = effectiveGapMinutes(s) * 60_000;
+  const packGap = Math.max(gap, s.samePackGapMinutes * 60_000);
+  const { start: startMin, end: endMin } = activeWindow(s);
+  const sh = Math.floor(startMin / 60), sm = startMin % 60;
   const active = q.filter((i) => !INACTIVE.includes(i.status) && i.kind !== 'save');
-  const times = active.map((i) => ({ t: new Date(i.scheduledAt).getTime(), i }));
+  const times = active.map((i) => ({ t: new Date(i.scheduledAt).getTime(), i })).filter((x) => Number.isFinite(x.t));
+  const within = (a: number, b: number) => times.filter((x) => x.t >= a && x.t < b).length;
   let t = Math.ceil(Math.max(Date.now() + 3 * 60_000, notBeforeMs) / STEP) * STEP;
   const nextDayStart = (ms: number) => {
     const p = tzParts(new Date(ms + 24 * 3600_000), s.timezone);
@@ -222,9 +269,13 @@ function scanSlot(q: QueueItem[], opts: { packId: string; boardKey: string }, s:
     const mod = p.h * 60 + p.min;
     if (mod < startMin) { t = zonedToUtc(p.y, p.m, p.d, sh, sm, s.timezone).getTime(); continue; }
     if (mod > endMin) { t = nextDayStart(t); continue; }
+    // Rolling limits, exactly as checked before hand-off (so a planned pin is never bounced later):
+    // ≤ cap in the 24 h before AND after this time, ≤ MAX_PER_HOUR in the hour before AND after.
+    const cap = Math.min(ZERNIO_SAFE_DAILY, capForToday(s, new Date(t)));
+    if (within(t - 24 * HOUR + 1, t + 1) >= cap || within(t, t + 24 * HOUR) >= cap) { t += 15 * 60_000; continue; }
+    if (within(t - HOUR + 1, t + 1) >= MAX_PER_HOUR || within(t, t + HOUR) >= MAX_PER_HOUR) { t += STEP; continue; }
     const dayKey = localDayKey(new Date(t), s.timezone);
-    const sameDay = times.filter((x) => localDayKey(new Date(x.t), s.timezone) === dayKey);
-    if (sameDay.length >= capForToday(s, new Date(t)) || sameDay.filter((x) => x.i.boardKey === opts.boardKey).length >= 4) { t = nextDayStart(t); continue; }
+    if (times.filter((x) => x.i.boardKey === opts.boardKey && localDayKey(new Date(x.t), s.timezone) === dayKey).length >= 6) { t = nextDayStart(t); continue; }
     const clash = times.find((x) => Math.abs(x.t - t) < gap);
     if (clash) { t = Math.ceil((clash.t + gap) / STEP) * STEP; continue; }
     const packClash = times.find((x) => x.i.packId === opts.packId && Math.abs(x.t - t) < packGap);
@@ -421,9 +472,10 @@ function postedCount(q: QueueItem[], fromMs: number, toMs: number, excludeId?: s
 /** Would sending this pin at its slot break a cap? */
 function capProblem(item: QueueItem, atMs: number): string | null {
   const q = loadQueue();
-  const before = postedCount(q, atMs - 24 * HOUR, atMs + 1, item.id);
+  const cap = Math.min(ZERNIO_SAFE_DAILY, capForToday(loadSettings(), new Date(atMs)));
+  const before = postedCount(q, atMs - 24 * HOUR + 1, atMs + 1, item.id);
   const after = postedCount(q, atMs, atMs + 24 * HOUR, item.id);
-  if (before >= ZERNIO_SAFE_DAILY || after >= ZERNIO_SAFE_DAILY) return `would exceed ${ZERNIO_SAFE_DAILY} pins in 24 h`;
+  if (before >= cap || after >= cap) return `would exceed ${cap} pins in 24 h`;
   if (postedCount(q, atMs - HOUR + 1, atMs + 1, item.id) >= MAX_PER_HOUR) return `would put more than ${MAX_PER_HOUR} pins in one hour`;
   return null;
 }

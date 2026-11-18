@@ -19,7 +19,7 @@ interface Status {
   guard: { paused: boolean; pausedUntil: string | null; pauseKind: string | null; pauseReason: string | null; failuresLastHour: number; sentLast24h: number; plannedNext24h: number; safeDailyCap: number; zernioDailyCap: number; account: { ok: boolean; canPost: boolean; needsReconnect: boolean; cooldownUntil?: string; issues: string[]; checkedAt: string } | null };
   publisher: 'zernio' | 'pinterest'; ready: boolean; zernio: { hasKey: boolean; accountId?: string; username?: string; displayName?: string };
   connected: boolean; sandbox: boolean; user: any; hasAppCreds: boolean; appId: string; redirectUri: string; scopes: string[];
-  settings: any; capToday: number; queue: { scheduled: number; published: number; failed: number }; musicFiles: string[]; musicDir: string;
+  settings: any; capToday: number; gapMinutes?: number; queue: { scheduled: number; published: number; failed: number }; musicFiles: string[]; musicDir: string;
   themes: { key: string; label: string; daysToPeak: number; urgency: number; keywords: string[]; searches: string[] }[];
   videoTemplates: Record<string, { label: string; blurb: string }>; imageTemplates: Record<string, { label: string }>;
   voices: { id: string; label: string; default?: boolean }[];
@@ -450,7 +450,7 @@ function QueueTab({ status, queue, refresh, setError, setNotice }: { status: Sta
       <div className={`${card} p-5 flex flex-wrap items-center gap-4`}>
         <div className="flex-1 min-w-[240px]">
           <div className="text-sm font-medium">Auto-publish</div>
-          <div className="text-xs text-zinc-400">When on, every scheduled pin goes out at its time. Today's cap: {status.capToday} new pins, {status.settings.minGapMinutes}+ min apart, times in {status.settings.timezone}.</div>
+          <div className="text-xs text-zinc-400">When on, every scheduled pin goes out at its time. Today's cap: {status.capToday} new pins, one every {status.gapMinutes ?? status.settings.minGapMinutes} min ({status.settings.activeStart}–{status.settings.activeEnd}), times in {status.settings.timezone}.</div>
           {!status.ready && <div className="text-xs text-amber-300 mt-1">Connect Zernio (or the Pinterest API) first, in the Connect &amp; brand tab.</div>}
           {status.publisher === 'zernio' && <div className="text-xs text-zinc-500 mt-1">With Zernio, pins are handed over up to {status.settings.handoffHours} h before their slot and Zernio posts them on time, even if this PC is off then.</div>}
         </div>
@@ -510,8 +510,8 @@ function PaceCard({ status, refresh, setError, setNotice }: { status: Status; re
       <label className="flex items-center gap-2 text-zinc-300">Same product
         <select className={sel} value={s.samePackGapMinutes} onChange={(e) => save({ samePackGapMinutes: Number(e.target.value) })}>{[20, 30, 60, 120, 240].map((m) => <option key={m} value={m}>{m < 60 ? `${m} min` : `${m / 60} h`}</option>)}</select></label>
       <label className="flex items-center gap-2 text-zinc-300">Hours (ET)
-        <input className={`${sel} w-20`} value={s.activeStart} onChange={(e) => save({ activeStart: e.target.value })} />–<input className={`${sel} w-20`} value={s.activeEnd} onChange={(e) => save({ activeEnd: e.target.value })} /></label>
-      <span className="text-zinc-500 text-xs">Today: up to {status.capToday} pins</span>
+        <input type="time" step={300} className={`${sel} w-28`} key={`s${s.activeStart}`} defaultValue={s.activeStart} onBlur={(e) => e.target.value && e.target.value !== s.activeStart && save({ activeStart: e.target.value })} />–<input type="time" step={300} className={`${sel} w-28`} key={`e${s.activeEnd}`} defaultValue={s.activeEnd} onBlur={(e) => e.target.value && e.target.value !== s.activeEnd && save({ activeEnd: e.target.value })} /></label>
+      <span className="text-zinc-500 text-xs">Up to {status.capToday} pins/day · one every {status.gapMinutes ?? s.minGapMinutes} min</span>
       <button className={`${btnGhost} !py-1 text-xs ml-auto`} onClick={compact}><RefreshCw size={12} /> Re-pack schedule now</button>
     </div>
   );

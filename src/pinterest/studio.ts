@@ -401,7 +401,7 @@ export function registerPinterestRoutes(app: Express, port: number) {
       tokenExpiresAt: auth.expiresAt || null,
       hasAppCreds: !!(creds.appId && creds.appSecret), appId: creds.appId ? `${creds.appId.slice(0, 4)}…` : '',
       redirectUri: P.redirectUri(port), scopes: P.SCOPES,
-      settings, capToday: S.capForToday(settings),
+      settings, capToday: S.capForToday(settings), gapMinutes: S.effectiveGapMinutes(settings),
       queue: { scheduled: q.filter((i) => i.status === 'scheduled').length, published: q.filter((i) => i.status === 'published').length, failed: q.filter((i) => i.status === 'failed').length },
       musicFiles: music, musicDir: MUSIC_DIR,
       themes: activeThemes().slice(0, 5).map((t) => ({ key: t.key, label: t.label, daysToPeak: t.daysToPeak, urgency: t.urgency, keywords: t.keywords, searches: t.searches })),
