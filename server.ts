@@ -2730,7 +2730,7 @@ async function startServer() {
   app.post('/api/amazon/discover', async (req, res) => {
     reloadEnv();
     try {
-      const { query, category, trendSource, minPrice, maxPrice, minRating, sortBy, itemCount, page, dealsOnly, laptop, maxSalesRank } = req.body;
+      const { query, category, trendSource, minPrice, maxPrice, minRating, sortBy, itemCount, page, dealsOnly, laptop, maxSalesRank, subtypes } = req.body;
       // Laptop spec filters: keep only known keys with sane values.
       const strList = (v: any) => Array.isArray(v) ? v.map((x: any) => String(x).trim()).filter(Boolean).slice(0, 20) : undefined;
       const laptopFilters = laptop && typeof laptop === 'object' ? {
@@ -2746,6 +2746,7 @@ async function startServer() {
       const result = await searchAmazonProducts({
         laptop: laptopFilters,
         maxSalesRank: Number(maxSalesRank) > 0 ? Number(maxSalesRank) : undefined,
+        subtypes: Array.isArray(subtypes) ? subtypes.map((x: any) => String(x)).slice(0, 12) : undefined,
         query: query ? String(query).trim() : undefined,
         category: category ? String(category).trim() : undefined,
         trendSource: trendSource ? String(trendSource).trim() as any : undefined,

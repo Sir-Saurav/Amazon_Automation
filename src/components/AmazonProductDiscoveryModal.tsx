@@ -36,6 +36,7 @@ import {
   Percent
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
+import { COMPUTER_CATEGORIES, COMPUTER_MENU, getComputerCategory } from '../utils/computerCategories';
 
 export interface AmazonDiscoveredProduct {
   asin: string;
@@ -66,6 +67,14 @@ export interface AmazonDiscoveredProduct {
   viralHook: string;
   badge?: string;
   trendSource?: string;
+  opportunity?: {
+    score: number;
+    tier: 'film_first' | 'strong' | 'maybe' | 'skip';
+    tierLabel: string;
+    estCommission: number;
+    reasons: string[];
+    parts: Record<string, number>;
+  };
   laptopSpecs?: {
     isLaptop: boolean;
     brand?: string;
@@ -198,7 +207,16 @@ export default function AmazonProductDiscoveryModal({
   };
   // Remember the last category (laptops users land straight back on laptops).
   const [selectedCategory, setSelectedCategoryState] = useState(() => readLocal('discovery_category', 'all'));
-  const setSelectedCategory = (c: string) => { setSelectedCategoryState(c); writeLocal('discovery_category', c); };
+  const setSelectedCategory = (c: string) => {
+    setSelectedCategoryState(c);
+    writeLocal('discovery_category', c);
+    setSubtypes([]);
+  };
+  // Computers-department type chips (e.g. Monitors: Gaming / 4K / Ultrawide) for the current category.
+  const [subtypes, setSubtypes] = useState<string[]>([]);
+  const subtypeKey = subtypes.join(',');
+  const toggleSubtype = (k: string) => setSubtypes(prev => prev.includes(k) ? prev.filter(x => x !== k) : [...prev, k]);
+  const [deepScanning, setDeepScanning] = useState(false);
   const [laptopFilters, setLaptopFilters] = useState<LaptopFilterState>(EMPTY_LAPTOP_FILTERS);
   const [maxSalesRank, setMaxSalesRank] = useState<string>('');
   const [specFilteredCount, setSpecFilteredCount] = useState(0);
@@ -206,6 +224,8 @@ export default function AmazonProductDiscoveryModal({
   const [autoPaging, setAutoPaging] = useState(false);
   const [laptopPanelOpen, setLaptopPanelOpen] = useState(true);
   const isLaptopMode = selectedCategory === 'laptops';
+  const computerCategory = getComputerCategory(selectedCategory);
+  const isComputersDept = isLaptopMode || Boolean(computerCategory);
   const laptopFilterKey = JSON.stringify(laptopFilters);
   const toggleLaptopList = (field: 'brands' | 'types', key: string) => {
     setLaptopFilters(prev => {
@@ -220,12 +240,15 @@ export default function AmazonProductDiscoveryModal({
   const [customMinPrice, setCustomMinPrice] = useState<string>('');
   const [customMaxPrice, setCustomMaxPrice] = useState<string>('');
   const [minRating, setMinRating] = useState<string>('any');
-  const [sortBy, setSortBy] = useState<string>('ViralScore');
+  const [sortBy, setSortBy] = useState<string>('Opportunity');
   const [dealsOnly, setDealsOnly] = useState(false);
 
   // Pagination & Loading state
   const [currentPage, setCurrentPage] = useState(1);
   const [hasMore, setHasMore] = useState(true);
+  const currentPageRef = React.useRef(1);
+  const hasMoreRef = React.useRef(true);
+  useEffect(() => { currentPageRef.current = currentPage; hasMoreRef.current = hasMore; }, [currentPage, hasMore]);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -376,6 +399,7 @@ export default function AmazonProductDiscoveryModal({
       itemCount: 40,
       laptop: selectedCategory === 'laptops' ? laptopFiltersPayload(JSON.parse(laptopFilterKey)) : undefined,
       maxSalesRank: maxSalesRank ? Number(maxSalesRank) : undefined,
+      subtypes: subtypeKey ? subtypeKey.split(',') : undefined,
     };
     setAutoPaging(false);
 
@@ -396,6 +420,7 @@ export default function AmazonProductDiscoveryModal({
           page: 1,
           laptop: selectedCategory === 'laptops' ? laptopFiltersPayload(JSON.parse(laptopFilterKey)) : undefined,
           maxSalesRank: maxSalesRank ? Number(maxSalesRank) : undefined,
+          subtypes: subtypeKey ? subtypeKey.split(',') : undefined,
         }),
       });
 
@@ -418,7 +443,7 @@ export default function AmazonProductDiscoveryModal({
       setLoading(false);
       // Laptops: Amazon serves 10 items per search, so pull two more pages automatically to show
       // a wide spread of laptops (brands, types, chips) without making the user click Load More.
-      if ((data.categoryKey === 'laptops') && data.hasMore) {
+      if ((data.categoryKey === 'laptops' || getComputerCategory(data.categoryKey)) && data.hasMore) {
         setAutoPaging(true);
         let page = 1;
         let acc = received.length;
@@ -436,7 +461,9 @@ export default function AmazonProductDiscoveryModal({
               return [...prev, ...(more.products || []).filter((p: AmazonDiscoveredProduct) => !have.has(p.asin))];
             });
             setCurrentPage(page);
+            currentPageRef.current = page;
             setHasMore(Boolean(more.hasMore));
+            hasMoreRef.current = Boolean(more.hasMore);
             setSpecFilteredCount(c => c + (Number(more.specFilteredCount) || 0));
             setSpecUnknownCount(c => c + (Number(more.specUnknownCount) || 0));
             acc += (more.products || []).length;
@@ -463,6 +490,7 @@ export default function AmazonProductDiscoveryModal({
     dealsOnly,
     laptopFilterKey,
     maxSalesRank,
+    subtypeKey,
   ]);
 
   // Load More Products (Page 2, 3...)
@@ -470,7 +498,7 @@ export default function AmazonProductDiscoveryModal({
     if (loadingMore || autoPaging || !hasMore) return;
     setLoadingMore(true);
 
-    const nextPage = currentPage + 1;
+    const nextPage = currentPageRef.current + 1;
     const { min: minPrice, max: maxPrice } = computedPrices;
     const parsedMinRating = minRating === '4.5' ? 4.5 : minRating === '4.0' ? 4.0 : undefined;
 
@@ -491,6 +519,7 @@ export default function AmazonProductDiscoveryModal({
           page: nextPage,
           laptop: selectedCategory === 'laptops' ? laptopFiltersPayload(laptopFilters) : undefined,
           maxSalesRank: maxSalesRank ? Number(maxSalesRank) : undefined,
+          subtypes: subtypes.length ? subtypes : undefined,
         }),
       });
 
@@ -502,7 +531,9 @@ export default function AmazonProductDiscoveryModal({
           return [...prev, ...newItems];
         });
         setCurrentPage(nextPage);
+        currentPageRef.current = nextPage;
         setHasMore(typeof data.hasMore === 'boolean' ? data.hasMore : data.products.length >= 5);
+        hasMoreRef.current = typeof data.hasMore === 'boolean' ? data.hasMore : data.products.length >= 5;
       } else {
         setHasMore(false);
       }
@@ -519,7 +550,7 @@ export default function AmazonProductDiscoveryModal({
   // calls captured the previous render's filters and searched the wrong category/price).
   useEffect(() => {
     if (!isOpen) return;
-    const t = setTimeout(() => { executeDiscovery(true); }, priceRange === 'custom' || selectedCategory === 'laptops' ? 700 : 120);
+    const t = setTimeout(() => { executeDiscovery(true); }, priceRange === 'custom' || isComputersDept ? 700 : 120);
     return () => clearTimeout(t);
   }, [isOpen, executeDiscovery, searchNonce]);
 
@@ -541,6 +572,31 @@ export default function AmazonProductDiscoveryModal({
   };
 
   // Select all / deselect all
+  // Deep scan: walk 5 more pages (≈50 more searches) so a category is covered as fully as possible.
+  const deepScan = async () => {
+    if (deepScanning || loadingMore || autoPaging || !hasMore) return;
+    setDeepScanning(true);
+    try {
+      for (let i = 0; i < 5; i++) {
+        const before = currentPageRef.current;
+        await loadMoreProducts();
+        if (currentPageRef.current === before || !hasMoreRef.current) break;
+      }
+    } finally {
+      setDeepScanning(false);
+    }
+  };
+
+  // Plan ahead: select the N best products to film (highest opportunity, not already queued).
+  const selectTopToFilm = (n: number) => {
+    const ranked = [...products]
+      .filter(p => !inBatchAsins.has(p.asin.toUpperCase()) && !queuedAsins.has(p.asin.toUpperCase()))
+      .sort((a, b) => (b.opportunity?.score || 0) - (a.opportunity?.score || 0))
+      .slice(0, n);
+    setSelectedAsins(new Set(ranked.map(p => p.asin)));
+    setModalToast({ message: `Selected the top ${ranked.length} products to film by opportunity score. Use "Add Selected" to queue them.`, type: 'info' });
+  };
+
   const toggleSelectAll = () => {
     if (selectedAsins.size === products.length) {
       setSelectedAsins(new Set());
@@ -1041,7 +1097,20 @@ export default function AmazonProductDiscoveryModal({
                 }}
                 className="w-full px-3 py-2 bg-zinc-900 border border-zinc-700/80 rounded-xl text-zinc-200 focus:ring-1 focus:ring-amber-500/40 focus:border-amber-500 outline-none"
               >
-                <option value="laptops">💻 Laptops (all brands &amp; types)</option>
+                <optgroup label="Computers: Shop by Store">
+                  {COMPUTER_MENU.shopByStore.map(k => {
+                    const c = getComputerCategory(k);
+                    return <option key={`s-${k}`} value={k}>{k === 'laptops' ? '💻 Laptops (all brands & types)' : `${c?.icon} ${c?.label}`}</option>;
+                  })}
+                  <option value="laptop_accessories">🎒 Laptop Accessories</option>
+                </optgroup>
+                <optgroup label="Computers: Related">
+                  {COMPUTER_MENU.related.map(k => {
+                    const c = getComputerCategory(k);
+                    return <option key={`r-${k}`} value={k}>{`${c?.icon} ${c?.label}`}</option>;
+                  })}
+                </optgroup>
+                <optgroup label="Other departments">
                 <option value="all">🔥 All Categories</option>
                 <option value="smart_home">🏠 Smart Home &amp; Automation</option>
                 <option value="audio">🎧 Audio &amp; Wireless Headphones</option>
@@ -1057,6 +1126,7 @@ export default function AmazonProductDiscoveryModal({
                 <option value="tablets_ereaders">📲 Tablets &amp; E-Readers</option>
                 <option value="car_tech">🚗 Car Electronics</option>
                 <option value="personal_care_tech">🪥 Personal Care Tech</option>
+                </optgroup>
               </select>
             </div>
 
@@ -1127,7 +1197,8 @@ export default function AmazonProductDiscoveryModal({
                 }}
                 className="w-full px-3 py-2 bg-zinc-900 border border-zinc-700/80 rounded-xl text-zinc-200 focus:ring-1 focus:ring-amber-500/40 focus:border-amber-500 outline-none"
               >
-                <option value="ViralScore">🔥 Demand Score (recommended)</option>
+                <option value="Opportunity">🎬 Best to film: sales opportunity (recommended)</option>
+                <option value="ViralScore">🔥 Demand score</option>
                 <option value="Featured">🏆 Best Sellers (sales rank)</option>
                 <option value="Commission">💰 Highest Commission x Demand</option>
                 <option value="AvgCustomerReviews">⭐ Highest Rated (Amazon order)</option>
@@ -1175,6 +1246,59 @@ export default function AmazonProductDiscoveryModal({
               </label>
             </div>
           </div>
+        </div>
+
+        {/* Amazon Computers department: same menu as amazon.com (Shop by Store / Best Sellers / Related) */}
+        <div className="px-4 sm:px-5 py-2.5 border-b border-zinc-800/80 bg-zinc-950 shrink-0 space-y-1.5 text-xs" data-testid="computers-dept">
+          {([
+            ['Shop by Store', COMPUTER_MENU.shopByStore, 'store'],
+            ['Best Sellers', COMPUTER_MENU.bestSellers, 'best'],
+            ['Related', COMPUTER_MENU.related, 'store'],
+          ] as Array<[string, string[], 'store' | 'best']>).map(([title, keys, mode]) => (
+            <div key={title} className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+              <span className={`text-[10px] uppercase tracking-wider font-bold shrink-0 w-24 ${mode === 'best' ? 'text-amber-400' : 'text-zinc-500'}`}>{title}</span>
+              {keys.map(k => {
+                const c = getComputerCategory(k);
+                const label = k === 'laptops' ? 'Laptops' : c?.label || k;
+                const icon = k === 'laptops' ? '💻' : c?.icon;
+                const active = selectedCategory === k && (mode === 'best' ? activeTrendSource === 'amazon_movers' : activeTrendSource !== 'amazon_movers');
+                return (
+                  <button
+                    key={`${title}-${k}`}
+                    data-testid={`dept-${mode}-${k}`}
+                    onClick={() => {
+                      setSearchQuery('');
+                      setCommittedQuery('');
+                      setSelectedCategory(k);
+                      if (mode === 'best') { setActiveTrendSource('amazon_movers'); setSortBy('Featured'); }
+                      else { setActiveTrendSource('all'); setSortBy('Opportunity'); }
+                    }}
+                    className={`px-2 py-1 rounded-lg border text-[11px] font-medium whitespace-nowrap shrink-0 cursor-pointer transition-all ${
+                      active ? (mode === 'best' ? 'bg-amber-500/20 border-amber-400 text-amber-100' : 'bg-indigo-500/25 border-indigo-400 text-indigo-100') : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-600'
+                    }`}
+                  >
+                    {icon} {label}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
+          {computerCategory && computerCategory.subtypes.length > 0 && (
+            <div className="flex items-center gap-1.5 flex-wrap pt-1 border-t border-zinc-800/60" data-testid="type-filters">
+              <span className="text-[10px] uppercase tracking-wider font-bold shrink-0 w-24 text-indigo-300">{computerCategory.label} type</span>
+              {computerCategory.subtypes.map(st => {
+                const on = subtypes.includes(st.key);
+                return (
+                  <button key={st.key} onClick={() => toggleSubtype(st.key)} aria-pressed={on}
+                    className={`px-2 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition-all ${on ? 'bg-indigo-500/25 border-indigo-400 text-indigo-100' : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:border-zinc-600'}`}>
+                    {st.label}
+                  </button>
+                );
+              })}
+              {subtypes.length > 0 && <button onClick={() => setSubtypes([])} className="text-[11px] text-zinc-400 hover:text-white cursor-pointer ml-1">Clear</button>}
+              {specFilteredCount > 0 && subtypes.length > 0 && <span className="text-[10px] text-zinc-500 ml-1">{specFilteredCount} off-type listings hidden</span>}
+            </div>
+          )}
         </div>
 
         {/* Laptop spec filters */}
@@ -1260,6 +1384,16 @@ export default function AmazonProductDiscoveryModal({
               )}
               <span>Select All ({products.length})</span>
             </button>
+            {products.length > 0 && (
+              <button
+                data-testid="select-top-film"
+                onClick={() => selectTopToFilm(10)}
+                className="flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20 font-semibold cursor-pointer"
+                title="Select the 10 products with the highest sales opportunity that are not in the batch yet"
+              >
+                🎬 Pick top 10 to film
+              </button>
+            )}
             {selectedAsins.size > 0 && (
               <span className="font-semibold text-amber-400 bg-amber-400/10 px-2 py-0.5 rounded-full border border-amber-400/20">
                 {selectedAsins.size} Selected
@@ -1365,6 +1499,20 @@ export default function AmazonProductDiscoveryModal({
                               {product.badge}
                             </span>
                           )}
+                          {product.opportunity && (
+                            <span
+                              data-testid="opportunity-badge"
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full border backdrop-blur-md ${
+                                product.opportunity.tier === 'film_first' ? 'bg-emerald-500/25 text-emerald-200 border-emerald-400/60'
+                                  : product.opportunity.tier === 'strong' ? 'bg-sky-500/20 text-sky-200 border-sky-400/50'
+                                  : product.opportunity.tier === 'maybe' ? 'bg-zinc-800/80 text-zinc-300 border-zinc-600'
+                                  : 'bg-zinc-900/80 text-zinc-500 border-zinc-700'
+                              }`}
+                              title={`Sales opportunity ${product.opportunity.score}/99. Demand ${product.opportunity.parts.demand}, category rank ${product.opportunity.parts.leadership}, payout ${product.opportunity.parts.earnings}, price fit ${product.opportunity.parts.priceFit}, deal ${product.opportunity.parts.urgency}, brand trust ${product.opportunity.parts.trust}, listing detail ${product.opportunity.parts.readiness}`}
+                            >
+                              {product.opportunity.tierLabel} · {product.opportunity.score}
+                            </span>
+                          )}
                           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 backdrop-blur-md" title="Computed from Amazon's real best-seller ranks">
                             📈 Demand {product.viralScore}/99
                           </span>
@@ -1443,9 +1591,15 @@ export default function AmazonProductDiscoveryModal({
                           {/* AI Viral Hook Box */}
                           <div className="mt-2.5 p-2 rounded-xl bg-zinc-950/70 border border-zinc-800 text-[11px] text-zinc-300">
                             <div className="text-[10px] font-bold text-amber-400 flex items-center gap-1 mb-0.5">
-                              <TrendingUp size={11} /> Why it sells:
+                              <TrendingUp size={11} /> {product.opportunity ? 'Why film it (and what to watch for):' : 'Why it sells:'}
                             </div>
-                            <p className="line-clamp-2 text-zinc-300">{product.viralHook}</p>
+                            {product.opportunity && product.opportunity.reasons.length > 0 ? (
+                              <ul className="space-y-0.5 text-zinc-300">
+                                {product.opportunity.reasons.slice(0, 4).map((r, i) => <li key={i} className="line-clamp-1">• {r}</li>)}
+                              </ul>
+                            ) : (
+                              <p className="line-clamp-2 text-zinc-300">{product.viralHook}</p>
+                            )}
                             {product.salesRank && (
                               <p className="text-[10px] text-zinc-500 mt-0.5">#{product.salesRank.rank.toLocaleString()} in {product.salesRank.category}</p>
                             )}
@@ -1593,6 +1747,17 @@ export default function AmazonProductDiscoveryModal({
                     )}
                     <span>{loadingMore ? 'Loading More Products...' : 'Load More Trending Products'}</span>
                   </button>
+                  {isComputersDept && (
+                    <button
+                      onClick={deepScan}
+                      disabled={deepScanning || loadingMore || autoPaging}
+                      className="mt-2 px-5 py-2 bg-indigo-950/60 hover:bg-indigo-900/60 border border-indigo-500/40 text-indigo-200 rounded-xl text-xs font-bold transition-all flex items-center gap-2 mx-auto cursor-pointer disabled:opacity-50"
+                      title="Load 5 more pages (about 50 more Amazon searches) to cover this category as fully as possible"
+                    >
+                      <RefreshCw size={13} className={deepScanning ? 'animate-spin' : ''} />
+                      <span>{deepScanning ? 'Deep scanning… (5 pages)' : 'Deep scan: +5 pages'}</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
