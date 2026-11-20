@@ -1,14 +1,19 @@
 /**
  * Video Opportunity Score (2026-11-20): "which product should we film next to make the most sales?"
  *
- * Built only from signals Amazon really returns (no invented ratings or unit sales):
- *   Demand      38%  overall best-seller rank (websiteSalesRank) — lower = more units sold now
- *   Leadership  12%  rank inside its own category (#3 in Monitors sells itself in a hook)
- *   Earnings    20%  estimated commission per sale (price × category rate)
- *   Price fit   10%  inside the category's review-video sweet spot (people research before buying)
- *   Urgency      8%  live deal / % off — gives the video a reason to buy today
- *   Trust        7%  recognised brand — converts better than unknown sellers
- *   Readiness    5%  enough bullets and images to make a grounded script and a full video
+ * Built only from real signals (no invented ratings or unit sales):
+ *   YT demand   30%  YouTube search autocomplete for the brand + model (youtubeDemand.ts): do people SEARCH it?
+ *   Demand      26%  overall best-seller rank (websiteSalesRank) — lower = more units sold now
+ *   Leadership   8%  rank inside its own category (#3 in Monitors sells itself in a hook)
+ *   Earnings    15%  estimated commission per sale (price × category rate)
+ *   Price fit    8%  inside the category's review-video sweet spot (people research before buying)
+ *   Urgency      5%  live deal / % off — gives the video a reason to buy today
+ *   Trust        5%  recognised brand — converts better than unknown sellers
+ *   Readiness    3%  enough bullets and images to make a grounded script and a full video
+ *
+ * When YouTube demand is not known yet (check pending or failed) the other seven are re-normalised to
+ * 100%, so the score stays comparable. Zero YouTube demand → tier "skip" with
+ * `skip: 'no YouTube search demand'`: Amazon sales alone got 0–10 views per video.
  *
  * The result is a 1-99 score, a tier and plain-English reasons, so the batch can be planned ahead.
  */
@@ -26,6 +31,10 @@ export interface OpportunityInput {
   featureCount: number;
   imageCount: number;
   sweetSpot?: [number, number];
+  /** 0–100 from youtubeDemand.ts; undefined/null = not checked yet. */
+  youtubeDemand?: number | null;
+  /** Plain-English demand line, e.g. 'Searched a lot on YouTube ("jbl charge 6")'. */
+  youtubeDemandLabel?: string;
 }
 
 export interface VideoOpportunity {
@@ -34,8 +43,12 @@ export interface VideoOpportunity {
   tierLabel: string;
   estCommission: number;               // $ per sale (0 when price unknown)
   reasons: string[];                   // why it is (or isn't) worth a video
-  parts: Record<'demand' | 'leadership' | 'earnings' | 'priceFit' | 'urgency' | 'trust' | 'readiness', number>;
+  parts: Record<'demand' | 'leadership' | 'earnings' | 'priceFit' | 'urgency' | 'trust' | 'readiness', number> & { youtubeDemand: number | null };
+  /** Set when the product should not get a video at all, e.g. 'no YouTube search demand'. */
+  skip?: string;
 }
+
+const WEIGHTS = { youtubeDemand: 0.30, demand: 0.26, leadership: 0.08, earnings: 0.15, priceFit: 0.08, urgency: 0.05, trust: 0.05, readiness: 0.03 };
 
 const clamp = (v: number, lo = 0, hi = 100) => Math.max(lo, Math.min(hi, v));
 
@@ -100,17 +113,33 @@ export function computeVideoOpportunity(i: OpportunityInput): VideoOpportunity {
   const readiness = clamp((Math.min(i.featureCount, 5) / 5) * 60 + (Math.min(i.imageCount, 5) / 5) * 40);
   if (i.featureCount < 3) reasons.push('Thin listing: few facts for the script');
 
-  const parts = { demand, leadership, earnings, priceFit, urgency, trust, readiness };
-  const raw = demand * 0.38 + leadership * 0.12 + earnings * 0.20 + priceFit * 0.10 + urgency * 0.08 + trust * 0.07 + readiness * 0.05;
+  const base = { demand, leadership, earnings, priceFit, urgency, trust, readiness };
+  const ytKnown = typeof i.youtubeDemand === 'number' && isFinite(i.youtubeDemand);
+  const yt = ytKnown ? clamp(i.youtubeDemand as number) : null;
+  let raw = 0, weightSum = 0;
+  for (const k of Object.keys(base) as Array<keyof typeof base>) { raw += base[k] * WEIGHTS[k]; weightSum += WEIGHTS[k]; }
+  if (yt !== null) { raw += yt * WEIGHTS.youtubeDemand; weightSum += WEIGHTS.youtubeDemand; }
+  raw /= weightSum;
+  let skip: string | undefined;
+  if (yt === 0) {
+    skip = 'no YouTube search demand';
+    raw = Math.min(raw, 40);
+    reasons.unshift(i.youtubeDemandLabel || 'Nobody searches YouTube for this name: videos get 0–10 views');
+  } else if (yt !== null) {
+    if (yt >= 70) reasons.unshift(i.youtubeDemandLabel || 'Searched a lot on YouTube');
+    else if (yt < 40) reasons.unshift(i.youtubeDemandLabel || 'Few YouTube searches: expect low views');
+    else reasons.push(i.youtubeDemandLabel || 'Some YouTube searches');
+  }
+  const parts = { ...base, youtubeDemand: yt };
   const score = Math.max(1, Math.min(99, Math.round(raw)));
-  let tier: VideoOpportunity['tier'] = score >= 75 ? 'film_first' : score >= 62 ? 'strong' : score >= 48 ? 'maybe' : 'skip';
+  let tier: VideoOpportunity['tier'] = skip ? 'skip' : score >= 75 ? 'film_first' : score >= 62 ? 'strong' : score >= 48 ? 'maybe' : 'skip';
   // A video costs the same to make whatever the price, so "film first" needs a payout worth it:
   // under ~$3 per sale a hot seller is still only a "strong pick" (good for Shorts / bundles).
   if (tier === 'film_first' && estCommission > 0 && estCommission < 3) {
     tier = 'strong';
     reasons.unshift('Hot seller but small payout: better as a Short or in a roundup');
   }
-  const tierLabel = tier === 'film_first' ? '🎬 Film first' : tier === 'strong' ? '✅ Strong pick' : tier === 'maybe' ? '🟡 Maybe' : '⏸ Low priority';
-  for (const k of Object.keys(parts) as Array<keyof typeof parts>) parts[k] = Math.round(parts[k]);
-  return { score, tier, tierLabel, estCommission, reasons: reasons.slice(0, 5), parts };
+  const tierLabel = skip ? '🚫 No YouTube searches' : tier === 'film_first' ? '🎬 Film first' : tier === 'strong' ? '✅ Strong pick' : tier === 'maybe' ? '🟡 Maybe' : '⏸ Low priority';
+  for (const k of Object.keys(base) as Array<keyof typeof base>) parts[k] = Math.round(parts[k]);
+  return { score, tier, tierLabel, estCommission, reasons: reasons.slice(0, 5), parts, ...(skip ? { skip } : {}) };
 }

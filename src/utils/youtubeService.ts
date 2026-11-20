@@ -10,6 +10,8 @@ export interface YouTubeChannelConfig {
   isConnected?: boolean;
   hasOAuthConfig?: boolean;
   isQuotaExceeded?: boolean;
+  /** Focus plan: paused channels get no uploads. */
+  paused?: boolean;
   status?: 'connected' | 'expired' | 'unauthorized' | 'no_credentials';
   statusMessage?: string;
   /** Channel can set thumbnails/comments through another channel's Cloud project when its own quota runs out. */
@@ -36,6 +38,14 @@ export interface YouTubeUploadParams {
   privacyStatus?: 'public' | 'unlisted' | 'private';
   allowDuplicate?: boolean;
   onProgress?: (progress: number) => void;
+  /** 'long' or 'short': each has its own daily cap and publish slots on the server. */
+  videoKind?: 'long' | 'short';
+  /** Amazon ASIN: the same product never goes to two channels within the repeat window. */
+  asin?: string;
+  /** YouTube category id (28 Science & Technology, 26 Howto & Style). */
+  categoryId?: string;
+  /** Niche playlist on the channel (created on first use). */
+  playlistTitle?: string;
 }
 
 export interface YouTubeUploadResult {
@@ -48,6 +58,10 @@ export interface YouTubeUploadResult {
   queued?: boolean;
   resumeAt?: number;
   channelName?: string;
+  /** Scheduled public time (ISO) when the server uploaded it private + publishAt. */
+  publishAt?: string;
+  /** Not uploaded on purpose: paused channel, or product already on another channel. */
+  skipped?: boolean;
   gadgetLensSync?: {
     success: boolean;
     message: string;
@@ -112,7 +126,7 @@ export async function saveChannelCredentials(channelId: string, payload: { clien
  * Upload a generated video blob directly to YouTube.
  */
 export async function uploadVideoToYouTube(params: YouTubeUploadParams, retriesLeft = 0): Promise<YouTubeUploadResult> {
-  const { channelIdOrAlias, videoBlob, thumbnailBlob, title, description, amazonUrl, pinnedComment, tags = [], privacyStatus = 'public', allowDuplicate, onProgress } = params;
+  const { channelIdOrAlias, videoBlob, thumbnailBlob, title, description, amazonUrl, pinnedComment, tags = [], privacyStatus = 'public', allowDuplicate, onProgress, videoKind, asin, categoryId, playlistTitle } = params;
 
   const doUpload = (): Promise<YouTubeUploadResult> => {
     return new Promise((resolve) => {
@@ -145,6 +159,10 @@ export async function uploadVideoToYouTube(params: YouTubeUploadParams, retriesL
       }
       formData.append('tags', JSON.stringify(tags));
       formData.append('privacyStatus', privacyStatus);
+      if (videoKind) formData.append('videoKind', videoKind);
+      if (asin) formData.append('asin', asin);
+      if (categoryId) formData.append('categoryId', categoryId);
+      if (playlistTitle) formData.append('playlistTitle', playlistTitle);
 
       // Set generous 30-minute timeout for large video uploads
       xhr.timeout = 30 * 60 * 1000;
@@ -167,6 +185,7 @@ export async function uploadVideoToYouTube(params: YouTubeUploadParams, retriesL
               videoUrl: json.videoUrl || `https://youtu.be/${json.videoId}`,
               channelName: json.channelName,
               gadgetLensSync: json.gadgetLensSync,
+              publishAt: json.publishAt,
             });
           } else {
             resolve({
@@ -175,6 +194,7 @@ export async function uploadVideoToYouTube(params: YouTubeUploadParams, retriesL
               isQuotaExceeded: isQuota,
               queued: Boolean(json.queued),
               resumeAt: json.resumeAt,
+              skipped: Boolean(json.paused || json.productRepeat),
               channelName: json.channelName,
             });
           }

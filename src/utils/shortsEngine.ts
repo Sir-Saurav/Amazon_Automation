@@ -233,6 +233,8 @@ export interface ShortsPlan {
   seoTitle: string;
   seoDescription: string;
   pinnedComment: string;
+  /** 6-10 search tags for the Short (product name, type, "shorts"). */
+  seoTags?: string[];
 }
 
 export interface ShortsPlanParams {
@@ -251,6 +253,8 @@ export interface ShortsPlanParams {
   reviewSnippets?: string[];
   /** The long-form script (already gate-passed) — preferred source of truth. */
   mainScript?: string;
+  /** Searchable product name for the title ("JBL Charge 6"); falls back to the title's first part. */
+  displayName?: string;
 }
 
 /** Split a cleaned sentence list into word-count-safe prose lines. */
@@ -392,9 +396,37 @@ function buildShotList(parts: Array<{ sentence: string; role: ShortsShot['role']
   return shots;
 }
 
+/** Shorts title: "{Name}: {payoff} #shorts", never a sentence fragment like "128 GB storage.". */
+export function buildShortsTitle(name: string, hook: string): string {
+  const n = String(name || '').replace(/\s+/g, ' ').trim() || 'This Gadget';
+  const suffix = ' #shorts';
+  const room = 90 - n.length - 2 - suffix.length;
+  let payoff = String(hook || '').replace(/\s+/g, ' ').replace(/[.!]+$/, '').trim();
+  // Drop the product name from the hook (it is already first) and any leading filler.
+  payoff = payoff.replace(/^(so|and|but|okay|ok),?\s+/i, '');
+  // The hook already names the product: use the hook itself as the title.
+  if (payoff.toLowerCase().includes(n.toLowerCase()) && payoff.split(' ').length >= 4) {
+    let whole = payoff.length > 90 - suffix.length ? payoff.slice(0, 90 - suffix.length) : payoff;
+    if (whole.length < payoff.length) whole = whole.slice(0, whole.lastIndexOf(' ')).replace(/[\s,;:-]+$/, '');
+    return `${whole.charAt(0).toUpperCase()}${whole.slice(1)}${suffix}`;
+  }
+  const words = payoff.split(' ').filter(Boolean);
+  // A payoff of fewer than 4 words ("128 GB storage") is a fragment: use a buyer question instead.
+  if (words.length < 4) payoff = 'Worth Buying? Quick Verdict';
+  if (payoff.length > room) {
+    let cut = payoff.slice(0, room);
+    cut = cut.slice(0, Math.max(cut.lastIndexOf(' '), 10)).replace(/[\s,;:-]+$/, '');
+    payoff = cut;
+  }
+  payoff = payoff.charAt(0).toUpperCase() + payoff.slice(1);
+  return `${n}: ${payoff}${suffix}`;
+}
+
 function buildSeoMetadata(params: ShortsPlanParams, hook: string, verdict: string, affiliateLink: string) {
   const cleanTitle = String(params.title || '').replace(/\s+/g, ' ').trim();
-  const seoTitle = (hook || cleanTitle).slice(0, 95);
+  const name = (params.displayName || cleanTitle.split(/[,|(\-–]/)[0]).trim().split(/\s+/).slice(0, 6).join(' ');
+  const seoTitle = buildShortsTitle(name, hook);
+  const seoTags = Array.from(new Set(['shorts', name.toLowerCase(), `${name.toLowerCase()} review`, (params.category && params.category !== 'tech') ? params.category.toLowerCase() : '', 'amazon finds'].filter(Boolean))).slice(0, 10);
   const lead = splitSentencesForPlan(params.mainScript || '').slice(0, 2).join(' ');
   const seoDescription = [
     lead || verdict,
@@ -402,7 +434,9 @@ function buildSeoMetadata(params: ShortsPlanParams, hook: string, verdict: strin
     '🛒 Direct Buy Link (Amazon):',
     affiliateLink || '(link in the pinned comment)',
     '',
-    DISCLOSURE_LINE,
+    'As an Amazon Associate I earn from qualifying purchases. ' + DISCLOSURE_LINE,
+    '',
+    `#shorts #${name.replace(/[^A-Za-z0-9]/g, '')} #ad`,
   ].join('\n');
   const pinnedComment = [
     '🛒 Direct Buy Link (Amazon):',
@@ -410,7 +444,7 @@ function buildSeoMetadata(params: ShortsPlanParams, hook: string, verdict: strin
     '',
     DISCLOSURE_LINE,
   ].join('\n');
-  return { seoTitle, seoDescription, pinnedComment };
+  return { seoTitle, seoDescription, pinnedComment, seoTags };
 }
 
 /**
@@ -441,7 +475,7 @@ export async function generateShortsPlan(
   ];
 
   const affiliateLink = buildAffiliateLink(params);
-  const { seoTitle, seoDescription, pinnedComment } = buildSeoMetadata(params, script.hook, script.verdict, affiliateLink);
+  const { seoTitle, seoDescription, pinnedComment, seoTags } = buildSeoMetadata(params, script.hook, script.verdict, affiliateLink);
 
   return {
     shotList: buildShotList(parts),
@@ -452,6 +486,7 @@ export async function generateShortsPlan(
     seoTitle,
     seoDescription,
     pinnedComment,
+    seoTags,
   };
 }
 

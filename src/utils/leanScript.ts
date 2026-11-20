@@ -63,9 +63,11 @@ export const EXACT_DISCLOSURE = 'The link below is an affiliate link, so I may e
 const DEFAULT_CTA = "Tap the link in the description to check today's price and availability.";
 
 /** Duration targets in seconds for each content type. Standard = the "4 minute" video. */
-export const DURATION_TARGETS: Record<'standard' | 'long', { min: number; max: number; label: string }> = {
-  standard: { min: 225, max: 245, label: '3:45–4:05' },
+export const DURATION_TARGETS: Record<'standard' | 'long' | 'guide', { min: number; max: number; label: string }> = {
+  standard: { min: 210, max: 240, label: '3:30–4:00' },
   long: { min: 375, max: 420, label: '6:15–7:00' },
+  // Top-5 buying guides / comparisons (focus plan): 6–8 minutes.
+  guide: { min: 360, max: 470, label: '6:00–7:50' },
 };
 
 /** Spoken pace of the house voice after speech prep (measured 2026-11-12: 698 words → 261 s ≈ 2.67 w/s at 1.05x). */
@@ -75,7 +77,7 @@ export function countWords(text: string): number {
   return String(text || '').split(/\s+/).filter(Boolean).length;
 }
 
-function evidenceBlock(d: LeanProductData): string {
+export function evidenceBlock(d: LeanProductData): string {
   const lines: string[] = [];
   lines.push(`PRODUCT TITLE: ${d.title}`);
   const bullets = (d.bullets || []).map((b) => b.trim()).filter(Boolean).slice(0, 12);
@@ -108,10 +110,14 @@ For EVERY technical term or spec, follow this pattern:
 Never leave a spec unexplained. Talk about the viewer's real problems and how this product solves them.
 
 STRUCTURE — write these sections in this exact order. Put each section title alone on its own line inside double square brackets, like [[Hook]], then the spoken text below it:
-[[Hook]] 2-3 short sentences that open with a relatable everyday problem this product solves and make people want to keep watching. Mention ${d.spokenName} in the first 20 words.
+[[Hook]] exactly 3 short sentences, about 35 words in total. This decides whether people keep watching, so make every word count:
+  1) the buyer's real problem plus ONE concrete number from the data (for example "Most laptops at this size die by lunch; this one lists 19 hours.");
+  2) name ${d.spokenName} and promise the payoff: by the end they will know exactly who should buy it and who should skip it;
+  3) an open loop: tease the one drawback that matters most, which you reveal in Honest Drawbacks (for example "and there is one catch most buyers miss, I'll get to it").
+  Never open with "hey guys", "welcome back", "in this video" or the channel name.
 [[Who It's For]] 3-4 specific people, one or two sentences each: who they are, the exact task or moment they use it for, and the listed spec (with its number) that makes it fit. Follow the WHO IT'S FOR rules below.
 [[Key Features]] the ${featureCount} most useful features from the data, each explained with the 3-step pattern above. Use natural transitions between them.
-[[Honest Drawbacks]] 2-3 honest limitations, explained fairly, plus who should skip it. Base them on the data: either a limit the listing states, or a trade-off that follows directly from a listed spec (for example "integrated graphics, so it is not made for heavy gaming"). Do not claim the product lacks a part or feature unless the listing says so. Then one sentence that moves on to the verdict.
+[[Honest Drawbacks]] open by paying off the hook's teased catch ("Now, that catch I mentioned..."). Then 2-3 honest limitations, explained fairly, plus who should skip it. Base them on the data: either a limit the listing states, or a trade-off that follows directly from a listed spec (for example "integrated graphics, so it is not made for heavy gaming"). Do not claim the product lacks a part or feature unless the listing says so. Then one sentence that moves on to the verdict.
 [[Verdict]] a clear wrap-up: "buy it if you're…" and "skip it if you're…" naming specific people and the spec that decides it (never "students and professionals"), and how it fits into everyday life.
 [[Closing]] exactly these two sentences and nothing else:
 ${EXACT_DISCLOSURE}
@@ -187,7 +193,7 @@ export function scrubBannedWords(text: string): string {
 }
 
 /** Make sure the script ends with the verbatim disclosure followed by exactly one CTA sentence. */
-function ensureClosing(sections: LeanScriptSection[]): LeanScriptSection[] {
+export function ensureClosing(sections: LeanScriptSection[], cta: string = DEFAULT_CTA): LeanScriptSection[] {
   const isClosing = (s: LeanScriptSection) => /closing|cta|call to action|outro/i.test(s.section);
   const body = sections.filter((s) => !isClosing(s)).map((s) => ({
     ...s,
@@ -197,10 +203,10 @@ function ensureClosing(sections: LeanScriptSection[]): LeanScriptSection[] {
       .join(' ')
       .trim(),
   })).filter((s) => s.text);
-  return [...body, { section: 'Closing', text: `${EXACT_DISCLOSURE} ${DEFAULT_CTA}` }];
+  return [...body, { section: 'Closing', text: `${EXACT_DISCLOSURE} ${cta}` }];
 }
 
-function joinSections(sections: LeanScriptSection[]): string {
+export function joinSections(sections: LeanScriptSection[]): string {
   return sections.map((s) => s.text.trim()).filter(Boolean).join('\n\n');
 }
 
@@ -316,6 +322,7 @@ export async function resizeLeanScript(
   current: LeanScriptResult,
   data: LeanProductData,
   targetWords: number,
+  cta: string = DEFAULT_CTA,
 ): Promise<LeanScriptResult> {
   const now = current.wordCount;
   const longer = targetWords > now;
@@ -335,7 +342,7 @@ ${marked}
 
 Return the full revised script, starting with [[Hook]].`;
   const raw = await generateText(provider, prompt);
-  const sections = await enforceSpecificAudience(provider, ensureClosing(parseSections(raw)), data, false);
+  const sections = await enforceSpecificAudience(provider, ensureClosing(parseSections(raw), cta), data, false);
   const script = joinSections(sections);
   const result = { script, sections, wordCount: countWords(script) };
   // A broken rewrite (dropped sections / far off) is worse than the original.

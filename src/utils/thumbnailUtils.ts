@@ -13,6 +13,10 @@ export interface ThumbnailData {
   imageCandidates?: string[];
   specs?: string[];
   bullets?: string[];
+  /** Overrides the two text lines (buying guides: ["TOP 5 UNDER $500", "WHICH ONE?"]). */
+  lines?: [string, string];
+  /** Buying guides: runner-up product photos drawn behind the hero. */
+  extraImageSrcs?: string[];
 }
 
 /**
@@ -28,6 +32,8 @@ export async function generateThumbnailBlob(data: ThumbnailData): Promise<Blob> 
       specs: data.specs,
       bullets: data.bullets,
       channelName: data.channelName,
+      lines: data.lines,
+      extraImageSrcs: data.extraImageSrcs,
     });
     console.log(`[Thumbnail] Pro thumbnail for ${data.channelName || 'default'}: "${res.meta.lines.join(' / ')}" (${res.meta.palette}, cutout=${res.meta.cutout}, ${(res.blob.size / 1024).toFixed(0)}KB)`);
     return res.blob;

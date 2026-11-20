@@ -67,8 +67,12 @@ async function synthesize(text: string, voice: string, rate: string | undefined,
 export async function generateFittedScriptAndAudio(opts: {
   provider: AIProvider;
   data: LeanProductData;
-  contentType: 'standard' | 'long';
+  contentType: 'standard' | 'long' | 'guide';
   voice: string;
+  /** Custom first draft (buying guides): replaces the single-product writer. */
+  writer?: (targetWords: number) => Promise<LeanScriptResult>;
+  /** Closing call to action kept through resizes (guides: "links to all picks..."). */
+  cta?: string;
   personaRate?: string;
   persona?: ChannelPersona;
   onPhase?: (phase: string) => void;
@@ -83,7 +87,8 @@ export async function generateFittedScriptAndAudio(opts: {
   const phase = (p: string) => { console.log(`[DurationFitter] ${p}`); opts.onPhase?.(p); };
 
   phase(`Writing script (target ${target.label})...`);
-  let script = await writeLeanScript(opts.provider, opts.data, Math.round(aim * DEFAULT_WORDS_PER_SECOND), opts.persona);
+  const firstWords = Math.round(aim * DEFAULT_WORDS_PER_SECOND);
+  let script = opts.writer ? await opts.writer(firstWords) : await writeLeanScript(opts.provider, opts.data, firstWords, opts.persona);
 
   const baseMult = parsePct(opts.personaRate);
   let mult = baseMult;
@@ -122,7 +127,7 @@ export async function generateFittedScriptAndAudio(opts: {
     const wantWords = Math.round(aim * measuredWps);
     phase(`Adjusting script length (${script.wordCount} → ~${wantWords} words)...`);
     try {
-      script = await resizeLeanScript(opts.provider, script, opts.data, wantWords);
+      script = await resizeLeanScript(opts.provider, script, opts.data, wantWords, opts.cta);
     } catch (err) {
       console.warn('[DurationFitter] resize failed, using speed adjustment instead:', err);
     }

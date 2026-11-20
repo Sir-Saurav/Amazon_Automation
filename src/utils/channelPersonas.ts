@@ -1,7 +1,7 @@
 /**
  * channelPersonas.ts — GadgetLens Multi-Channel Persona System
  *
- * Defines the 11 channel personas, script addenda, voice mappings,
+ * Defines the channel personas (5 focus channels with niches; the rest are paused), script addenda, voice mappings,
  * and automated category/data routing rules.
  */
 
@@ -23,45 +23,170 @@ export interface ChannelPersona {
   requiresAudioCategory?: boolean;     // Only accepts headphones, earbuds, speakers, audio gear
   requiresTestingData?: boolean;       // Only generated if hands-on / durability testing data exists
   isShortsSource?: boolean;            // Best source for clippable segments / Shorts
+
+  // Focus plan (niche channels):
+  niche?: {
+    label: string;
+    /** Product-type keywords (whole words, plural allowed) matched against the product title. */
+    keywords: string[];
+    /** Phrases that mean the product is NOT this niche when they name the product type. */
+    excludeKeywords?: string[];
+    /** Only take these keywords when the price is known and at most maxPrice. */
+    maxPriceFor?: { keywords: string[]; maxPrice: number };
+    /** Skip these keywords when the price is known and below minPrice. */
+    minPriceFor?: { keywords: string[]; minPrice: number };
+  };
+  /** Niche playlists; the first whose `match` hits the title is used, `match: []` is the catch-all. */
+  playlists?: { title: string; match: string[] }[];
+  /** Thumbnail colour scheme index reserved for this channel. */
+  thumbScheme?: number;
 }
 
 export const CHANNEL_PERSONAS: Record<string, ChannelPersona> = {
   'gadget-verse': {
     id: 'gadget-verse',
     name: 'Gadget Verse',
-    tagline: 'The Flagship / Full Verdict',
-    audience: 'Viewers who want the complete picture before buying — your most thorough, default channel.',
-    angle: 'The full 6-7 minute deep dive. Every angle covered: what it is, how it performed, who it\'s for, full spec breakdown. This is the "if you only watch one video about this product" channel.',
-    voiceDescription: 'Confident, warm, thorough — like a knowledgeable friend who did the homework so you don\'t have to. Never rushed.',
+    tagline: 'Laptops & PCs: Which One Should You Buy?',
+    audience: 'People choosing a laptop, desktop or gaming PC for work, study or play, who want a clear answer on which model fits their needs and budget.',
+    angle: 'Laptop and PC buying advice. Translate every spec (processor, RAM, storage, screen, battery, ports) into what it means for a real day of work, study or gaming, then say plainly who should buy it and who should skip it.',
+    voiceDescription: 'Calm, clear and confident, like a friend who knows computers explaining them over coffee. Plain words, no hype.',
     recommendedVoice: 'en-US-AndrewMultilingualNeural',
-    targetWordCount: { min: 800, max: 950 },
     scriptAddendum: `
-CHANNEL PERSONA MANDATE — GADGET VERSE (The Flagship Deep-Dive):
-- Voice: Confident, warm, thorough — like a knowledgeable friend who did the homework so you don't have to. Never rushed.
-- Structure: Use the full deep-dive review structure, covering every angle thoroughly. No shortcuts.
-- Include a complete, rigorous spec breakdown section — this channel is the one place specs get fully explained, not just mentioned.
-- Close with a genuine comparative note: explain specifically how this stacks up against 1-2 alternatives in the same price range, by name.`,
-    titleGuidance: 'Authoritative, comprehensive review title signaling complete coverage (e.g. "[Product] In-Depth Review: Every Detail Tested & Explained").',
-    verdictGuidance: 'Thorough, balanced final verdict weighing full performance against 1-2 named market competitors in the same price tier.',
+CHANNEL: GADGET VERSE (laptops and PCs buying advice)
+- Explain each spec as: what it is, what it means in daily use, one real moment (a long work day, a class, a game session).
+- Always say who it is for and who should skip it, using only facts from the product data.
+- Never claim we tested, measured, benchmarked or used the product. Say "according to the listing" or "the specs say" when citing a number.`,
+    titleGuidance: 'Keyword first, then one concrete payoff from the specs. Example: "[Brand Model] Review: 16GB RAM and 12-Hour Battery for Students". Never say tested, hands-on or benchmark.',
+    verdictGuidance: 'One clear buy-if and skip-if line tied to a real use (students, office work, gaming, video editing).',
+    niche: {
+      label: 'Laptops & PCs',
+      keywords: ['laptop', 'notebook', 'macbook', 'ultrabook', 'gaming pc', 'desktop', 'desktop computer', 'mini pc', 'all-in-one pc', 'all-in-one computer', 'all-in-one desktop', 'all in one pc', 'workstation', 'tower', 'computer', '2-in-1'],
+      minPriceFor: { keywords: ['laptop', 'notebook', 'ultrabook', '2-in-1', 'computer'], minPrice: 500 },
+    },
+    playlists: [
+      { title: 'Gaming Laptops & PCs', match: ['gaming', 'rtx', 'geforce', 'radeon', 'rog', 'nitro', 'legion', 'alienware', 'omen', 'predator', 'msi'] },
+      { title: 'Business & Work Laptops', match: ['business', 'thinkpad', 'latitude', 'elitebook', 'probook', 'pro 16', 'surface', 'workstation'] },
+      { title: 'MacBook & Apple', match: ['macbook', 'apple', 'imac', 'mac mini'] },
+      { title: 'Mini PCs & Desktops', match: ['mini pc', 'desktop', 'tower', 'all-in-one pc', 'all-in-one computer'] },
+      { title: 'Laptop Reviews', match: [] },
+    ],
+    thumbScheme: 0,
   },
 
   'tech-space': {
     id: 'tech-space',
     name: 'Tech Space',
-    tagline: 'Where This Fits in the Bigger Picture',
-    audience: 'Viewers who care not just about the product, but about what it signals — where tech is heading, how this generation compares to last year\'s.',
-    angle: 'Every review opens by placing the product in context: what came before it, what trend it represents, why it exists now. Less "should you buy this," more "here\'s what this tells us about where this category is going."',
-    voiceDescription: 'Analytical, slightly journalistic — informed and a little opinionated about industry direction, not just the single product.',
+    tagline: 'Screens, Sound & Smart Home',
+    audience: 'People upgrading their desk or living room: monitors, TVs, projectors, soundbars, speakers and smart-home devices.',
+    angle: 'Home and desk setup advice. Explain what size, refresh rate, resolution, sound output or smart features actually change in a room, and who each product suits.',
+    voiceDescription: 'Relaxed, smooth and friendly, like a neighbour helping you set up your living room. Plain words, short sentences.',
     recommendedVoice: 'en-US-BrianMultilingualNeural',
-    targetWordCount: { min: 750, max: 900 },
     scriptAddendum: `
-CHANNEL PERSONA MANDATE — TECH SPACE (Bigger Picture & Industry Direction):
-- Voice: Analytical, slightly journalistic — informed and opinionated about where this category is heading.
-- Hook Requirement: Hook MUST reference context or industry trend, not just the product itself: "Every brand is chasing X right now — here's whether this one actually delivers it."
-- Add a dedicated 15-20 second "context" section immediately after the hook: discuss what generation or category shift this product represents and why it exists now.
-- Verdict Requirement: Verdict section should explicitly reference 1 prior-generation or competing design approach by name for contrast.`,
-    titleGuidance: 'Trend and industry context title (e.g. "Is [Product] The Future of [Category]? What It Really Tells Us").',
-    verdictGuidance: 'Analytical conclusion on whether this product successfully pushes the category forward compared to prior generations.',
+CHANNEL: TECH SPACE (monitors, TVs, audio and smart home)
+- Picture the product in a real room or desk: how big it looks, what it sounds like at a party, what it does at 7 a.m.
+- Every number gets a plain meaning (144Hz = smoother motion in fast games; 300W = fills a living room).
+- Never claim we tested, measured or listened to it. Cite the listing for every number.`,
+    titleGuidance: 'Keyword first, then the room or desk payoff. Example: "[Brand Model] Review: 27-Inch 180Hz Monitor for Gamers on a Budget". Never say tested or hands-on.',
+    verdictGuidance: 'Buy-if and skip-if tied to room size, desk setup or how the viewer watches and listens.',
+    niche: {
+      label: 'Screens, Sound & Smart Home',
+      keywords: ['monitor', 'gaming monitor', 'tv', 'television', 'projector', 'soundbar', 'sound bar', 'speaker', 'bookshelf speaker', 'bluetooth speaker', 'home theater', 'subwoofer', 'smart display', 'echo show', 'echo dot', 'alexa', 'streaming device', 'fire tv', 'roku', 'security camera', 'doorbell', 'video doorbell', 'baby monitor', 'smart plug', 'smart home', 'router', 'mesh wifi', 'air purifier'],
+      excludeKeywords: ['portable monitor'],
+    },
+    playlists: [
+      { title: 'Monitors & TVs', match: ['monitor', 'tv', 'television', 'projector'] },
+      { title: 'Speakers & Soundbars', match: ['speaker', 'soundbar', 'sound bar', 'subwoofer', 'home theater'] },
+      { title: 'Smart Home Gadgets', match: ['echo', 'alexa', 'smart', 'doorbell', 'camera', 'router', 'wifi', 'baby monitor'] },
+      { title: 'Home & Desk Setup', match: [] },
+    ],
+    thumbScheme: 1,
+  },
+
+  'gadget-labs': {
+    id: 'gadget-labs',
+    name: 'Gadget Labs',
+    tagline: 'Everyday Mobile Gear: Earbuds, Watches, Tablets & Power',
+    audience: 'People on the move who want earbuds, headphones, smartwatches, tablets, power banks and chargers that last their whole day.',
+    angle: 'Mobile gear for real days: commute, gym, travel, school. Focus on battery life, comfort, water resistance, charging speed and what fits in a pocket or bag.',
+    voiceDescription: 'Bright, warm and upbeat, like a friend recommending what she actually carries every day. Plain words, quick rhythm.',
+    recommendedVoice: 'en-US-EmmaMultilingualNeural',
+    scriptAddendum: `
+CHANNEL: GADGET LABS (earbuds, headphones, watches, tablets, power banks, chargers)
+- Frame every fact around a day on the move: the commute, the gym, a flight, a long school day.
+- Battery hours become real moments ("about three days of commuting"); weights and sizes become pocket or bag comparisons.
+- Never claim we tested, wore, dropped or charged it. Use only the listing and the reviews in the data.`,
+    titleGuidance: 'Keyword first, then the everyday payoff. Example: "[Brand Model] Review: 50-Hour Battery Earbuds for Commuters". Never say tested, stress test or durability test.',
+    verdictGuidance: 'Buy-if and skip-if tied to a lifestyle (commuter, gym, traveller, student).',
+    niche: {
+      label: 'Mobile Gear',
+      keywords: ['earbuds', 'earbud', 'earphones', 'headphones', 'headphone', 'headset', 'airpods', 'smartwatch', 'smart watch', 'fitness tracker', 'apple watch', 'galaxy watch', 'tablet', 'ipad', 'galaxy tab', 'e-reader', 'kindle', 'power bank', 'portable charger', 'magsafe', 'battery pack', 'power station', 'charger', 'charging station', 'phone case', 'screen protector', 'phone'],
+    },
+    playlists: [
+      { title: 'Earbuds & Headphones', match: ['earbud', 'earphone', 'headphone', 'headset', 'airpods'] },
+      { title: 'Smartwatches & Fitness', match: ['watch', 'smartwatch', 'fitness', 'tracker'] },
+      { title: 'Power Banks & Chargers', match: ['power bank', 'charger', 'magsafe', 'battery', 'power station', 'mah'] },
+      { title: 'Tablets & Mobile', match: ['tablet', 'ipad', 'galaxy tab', 'kindle', 'phone'] },
+      { title: 'Everyday Tech', match: [] },
+    ],
+    thumbScheme: 2,
+  },
+
+  'tech-authority': {
+    id: 'tech-authority',
+    name: 'Tech Authority',
+    tagline: 'Creator Gear: Cameras, Mics, Webcams & Drones',
+    audience: 'YouTubers, streamers, podcasters, remote workers and hobbyists choosing cameras, microphones, webcams, drones, lights and storage.',
+    angle: 'Creator gear explained for people who make things: what each spec changes in the final video, stream or recording, and which creator it suits.',
+    voiceDescription: 'Crisp, steady and knowledgeable, like a studio tech explaining gear to a new creator. Plain words, never jargon without a meaning.',
+    recommendedVoice: 'en-US-ChristopherNeural',
+    scriptAddendum: `
+CHANNEL: TECH AUTHORITY (creator gear)
+- Tie every spec to the result a creator gets: sharper video calls, cleaner voice, steadier footage, faster file transfers.
+- Name the creator it suits (streamer, podcaster, vlogger, remote worker) using only facts in the data.
+- Never claim we recorded, flew, filmed or benchmarked anything. Cite the listing for every number.`,
+    titleGuidance: 'Keyword first, then the creator payoff. Example: "[Brand Model] Review: 4K Webcam That Tracks You for Streamers". Never say tested, benchmark or lab.',
+    verdictGuidance: 'Buy-if and skip-if tied to the kind of creator and their setup.',
+    niche: {
+      label: 'Creator Gear',
+      keywords: ['webcam', 'microphone', 'mic', 'lavalier', 'wireless mic', 'camera', 'action camera', 'instax', 'instant camera', 'mirrorless', 'dash cam', 'drone', 'gimbal', 'stabilizer', 'ring light', 'light panel', 'tripod', 'stream deck', 'capture card', 'audio interface', 'recorder', 'microsd', 'microsdxc', 'microsdhc', 'sdxc', 'sd card', 'memory card', 'external ssd', 'portable ssd', 'hard drive', 'flash drive'],
+    },
+    playlists: [
+      { title: 'Webcams & Streaming Gear', match: ['webcam', 'stream', 'capture', 'ring light', 'light'] },
+      { title: 'Microphones & Audio Recording', match: ['mic', 'microphone', 'lavalier', 'recorder', 'audio interface'] },
+      { title: 'Cameras & Drones', match: ['camera', 'drone', 'gimbal', 'instax', 'dash cam', 'tripod'] },
+      { title: 'Storage for Creators', match: ['sd card', 'microsd', 'microsdxc', 'sdxc', 'memory card', 'ssd', 'drive'] },
+      { title: 'Creator Gear Reviews', match: [] },
+    ],
+    thumbScheme: 3,
+  },
+
+  'gadget-scope': {
+    id: 'gadget-scope',
+    name: 'Gadget Scope',
+    tagline: 'Best Budget Picks for Students & Home Office',
+    audience: 'Students, parents and home-office workers on a budget choosing laptops under $500, Chromebooks, printers, portable monitors and desk gear.',
+    angle: 'Budget value advice. Every video answers: is this enough for school or home office, what do you give up at this price, and what is the smartest cheap pick.',
+    voiceDescription: 'Kind, practical and honest, like a teacher helping a family pick a first laptop. Plain words, money-conscious.',
+    recommendedVoice: 'en-US-AvaMultilingualNeural',
+    scriptAddendum: `
+CHANNEL: GADGET SCOPE (budget picks for students and home office)
+- Always connect the price to what the buyer gets and what they give up (for example 4GB RAM means fewer browser tabs at once).
+- Use school and home-office moments: homework, online classes, spreadsheets, printing a boarding pass.
+- Never claim we tested or used it. Use only the listing and the reviews in the data.`,
+    titleGuidance: 'Keyword first, then the budget payoff. Example: "[Brand Model] Review: Is a $299 Laptop Enough for School?". Never say tested or hands-on.',
+    verdictGuidance: 'Buy-if and skip-if tied to budget and the kind of student or home worker.',
+    niche: {
+      label: 'Budget & Home Office',
+      keywords: ['chromebook', 'laptop', 'notebook', 'printer', 'scanner', 'label maker', 'portable monitor', 'laptop stand', 'docking station', 'usb hub', 'keyboard', 'mouse', 'desk', 'shredder', 'calculator'],
+      maxPriceFor: { keywords: ['laptop', 'notebook'], maxPrice: 500 },
+    },
+    playlists: [
+      { title: 'Best Budget Laptops', match: ['laptop', 'notebook', 'chromebook'] },
+      { title: 'Printers & Home Office', match: ['printer', 'scanner', 'label', 'shredder', 'desk', 'keyboard', 'mouse', 'hub', 'dock'] },
+      { title: 'Portable Monitors', match: ['portable monitor'] },
+      { title: 'Budget Tech Picks', match: [] },
+    ],
+    thumbScheme: 4,
   },
 
   'gadget-bits': {
@@ -170,25 +295,6 @@ CHANNEL PERSONA MANDATE — TECH STATES (Data-Driven Competitive Analysis):
     verdictGuidance: 'Rank-based conclusion defining its exact standing ("best in price tier for X, but Y beats it for Z").',
   },
 
-  'gadget-labs': {
-    id: 'gadget-labs',
-    name: 'Gadget Labs',
-    tagline: 'Hands-On Testing & Durability',
-    audience: 'Viewers who want proof, not claims — durability, stress-testing, build-quality focused.',
-    angle: 'Every review centers on what was physically tested and observed, not on spec sheets. Teardown/build-quality framing.',
-    voiceDescription: 'Methodical, matter-of-fact, "here\'s what I actually did and what happened" — evidence-first.',
-    recommendedVoice: 'en-US-AndrewMultilingualNeural',
-    targetWordCount: { min: 700, max: 850 },
-    scriptAddendum: `
-CHANNEL PERSONA MANDATE — GADGET LABS (Hands-On Stress Test & Durability):
-- Voice: Methodical, matter-of-fact, evidence-first ("here is what we physically tested and what happened").
-- Hook Requirement: Hook must reference a specific physical test or real-world stress test observed (e.g., water resistance test, drop resilience, hinge endurance, thermal heat test).
-- Result-Based Phrasing: Every pro and con must be phrased as an observed physical result, never as a regurgitated manufacturer marketing claim ("held up after heavy handling," "started showing warmth at 45 minutes," not "is rated for").
-- Note: Do not fabricate tests; ground all claims in the provided product durability and build attributes.`,
-    titleGuidance: 'Stress-test and durability title (e.g. "[Product] Durability & Stress Test: Can It Actually Survive Real Use?").',
-    verdictGuidance: 'Evidence-first verdict summarizing physical build resilience, wear resistance, and long-term durability.',
-  },
-
   'review-states': {
     id: 'review-states',
     name: 'Review States',
@@ -250,51 +356,6 @@ CHANNEL PERSONA MANDATE — TECH VERDICT (Definitive Buyer Verdict & Final Score
     verdictGuidance: 'Direct, unambiguous final ruling summarizing the exact buyer types who should buy vs pass.',
   },
 
-  'tech-authority': {
-    id: 'tech-authority',
-    name: 'Tech Authority',
-    tagline: 'The Authoritative Standard & Expert Benchmark',
-    audience: 'Serious tech buyers, prosumers, and discerning shoppers who demand rigorous technical evaluation, gold-standard benchmarks, and deep engineering scrutiny before buying.',
-    angle: 'Deep engineering & gold-standard authority channel. Evaluates build architecture, component specifications, hardware efficiency, and whether the device meets professional-grade standards.',
-    voiceDescription: 'Authoritative, articulate, commanding, and objective — speaks with the weight of a seasoned industry tech veteran.',
-    recommendedVoice: 'en-US-BrianMultilingualNeural',
-    targetWordCount: { min: 750, max: 900 },
-    scriptAddendum: `
-CHANNEL PERSONA MANDATE — TECH AUTHORITY (Gold-Standard Technical Benchmark):
-- Voice: Authoritative, articulate, commanding, and objective. Speaks with the weight of a seasoned tech expert.
-- Structure:
-  1. Hook: Serious, authority-driven question on whether this device sets a new benchmark in its category.
-  2. Architecture & Components: Detailed technical analysis of internal hardware, specs, and materials.
-  3. Practical Benchmark: Real-world capabilities under sustained daily load, verified strictly against data.
-  4. Compromises & Limitations: Honest, unvarnished flaws or technical trade-offs that hold it back.
-  5. The Authoritative Ruling: Final technical rating and definitive buyer recommendation.
-- Grounding: Keep all evaluations strictly grounded in verified scraped data with zero hallucinations.`,
-    titleGuidance: 'Benchmark authority title format (e.g. "[Product] Technical In-Depth Review: The Authoritative Standard").',
-    verdictGuidance: 'Definitive technical evaluation stating whether this device meets gold-standard benchmarks.',
-  },
-
-  'gadget-scope': {
-    id: 'gadget-scope',
-    name: 'Gadget Scope',
-    tagline: 'Under the Microscope: Micro-Details, Ergonomics & Daily Use',
-    audience: 'Everyday consumers, design enthusiasts, and buyers who care about the subtle details — ergonomics, port placement, button feel, real-world quirks, and daily lifestyle integration.',
-    angle: 'High-magnification review lens. Zooms in on the micro-details, subtle design choices, daily ergonomics, and user-experience nuances that standard reviews overlook.',
-    voiceDescription: 'Inquisitive, observant, articulate, and conversational — examining every detail under a magnifying glass.',
-    recommendedVoice: 'en-US-AndrewMultilingualNeural',
-    targetWordCount: { min: 700, max: 850 },
-    scriptAddendum: `
-CHANNEL PERSONA MANDATE — GADGET SCOPE (Micro-Detail & Daily Ergonomics Lens):
-- Voice: Inquisitive, observant, detail-focused, and highly articulate.
-- Structure:
-  1. Hook: Inquisitive, detail-oriented opener drawing attention to a subtle nuance or design element that reveals the device's true nature.
-  2. Micro-Inspection (Ergonomics & Feel): Tactile feedback, physical controls, port layout, weight balance, and daily ergonomics.
-  3. Performance in the Wild: How day-to-day use matches up to the spec sheet numbers.
-  4. Hidden Quirks & Compromises: Subtle annoyances or limitations discovered during focused inspection.
-  5. Final Scope Verdict: Precise summary of which lifestyle or workflow this device fits into cleanly.
-- Grounding: Keep all evaluations strictly grounded in verified scraped data with zero hallucinations.`,
-    titleGuidance: 'High-magnification scope review title (e.g. "[Product] Under The Scope: The Hidden Details You Need to Know").',
-    verdictGuidance: 'Precise lifestyle and ergonomic verdict outlining the exact daily scenarios where this device shines.',
-  },
 };
 
 // ─── HELPER: Audio Category Detection ─────────────────────────────────────────
@@ -331,46 +392,105 @@ export function hasTestingOrDurabilityData(title: string, scrapeData?: any): boo
   return DURABILITY_KEYWORDS.some(k => textPool.includes(k));
 }
 
+// ─── NICHE ROUTING (focus plan) ───────────────────────────────────────────────
+// Each focus channel owns one product niche. A product goes to exactly ONE channel: the one whose
+// product-type keyword appears earliest in the product title (the product type is almost always
+// named before the feature list, e.g. "HP Laptop ... with Webcam" is a laptop, not a webcam).
+
+/** Channels that receive uploads. All others are paused (see youtube_channels.json `paused`). */
+export const FOCUS_CHANNEL_IDS = ['gadget-verse', 'tech-space', 'gadget-labs', 'tech-authority', 'gadget-scope'];
+
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Index of the earliest whole-word match of any keyword (plural s/es allowed), or -1. */
+function earliestKeyword(text: string, keywords: string[]): { index: number; keyword: string } {
+  let best = { index: -1, keyword: '' };
+  for (const kw of keywords) {
+    const re = new RegExp(`(^|[^a-z0-9])${escapeRe(kw.toLowerCase())}(?:s|es)?(?=[^a-z0-9]|$)`, 'i');
+    const m = re.exec(text);
+    if (!m) continue;
+    const idx = m.index + m[1].length;
+    if (best.index === -1 || idx < best.index || (idx === best.index && kw.length > best.keyword.length)) best = { index: idx, keyword: kw.toLowerCase() };
+  }
+  return best;
+}
+
+/** Parse "$1,299.99" / "1299" into a number (or null when unknown). */
+export function parsePrice(price: unknown): number | null {
+  const m = String(price ?? '').replace(/,/g, '').match(/(\d+(?:\.\d+)?)/);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** Where this persona's niche matches the product (earliest title index), or null if it doesn't. */
+export function nicheMatch(persona: ChannelPersona, productTitle: string, price: number | null): { index: number; keyword: string } | null {
+  const niche = persona.niche;
+  if (!niche) return null;
+  const text = ` ${String(productTitle || '').toLowerCase()} `;
+  if (niche.excludeKeywords && earliestKeyword(text, niche.excludeKeywords).index !== -1) {
+    // An excluded phrase (e.g. "portable monitor" for Tech Space) only blocks when it is the product type.
+    const ex = earliestKeyword(text, niche.excludeKeywords);
+    const inc = earliestKeyword(text, niche.keywords);
+    if (inc.index === -1 || ex.index <= inc.index) return null;
+  }
+  const hit = earliestKeyword(text, niche.keywords);
+  if (hit.index === -1) return null;
+  if (niche.minPriceFor && niche.minPriceFor.keywords.includes(hit.keyword) && price !== null && price < niche.minPriceFor.minPrice) return null;
+  if (niche.maxPriceFor && niche.maxPriceFor.keywords.includes(hit.keyword) && (price === null || price > niche.maxPriceFor.maxPrice)) return null;
+  return hit;
+}
+
+/** Best niche playlist title for a product on this channel. */
+export function pickPlaylist(persona: ChannelPersona | undefined, productTitle: string): string {
+  const lists = persona?.playlists || [];
+  if (lists.length === 0) return '';
+  const text = ` ${String(productTitle || '').toLowerCase()} `;
+  for (const p of lists) if (p.match.length > 0 && earliestKeyword(text, p.match).index !== -1) return p.title;
+  return (lists.find(p => p.match.length === 0) || lists[lists.length - 1]).title;
+}
+
+/** YouTube category: 26 (Howto & Style) for buying guides / comparisons, otherwise 28 (Science & Technology). */
+export function youtubeCategoryFor(videoType: 'review' | 'guide' | 'comparison' = 'review'): string {
+  return videoType === 'review' ? '28' : '26';
+}
+
 // ─── ROUTING FUNCTION: Route product to eligible channels ─────────────────────
 export function routeProductToChannels(
   productTitle: string,
   scrapeData: any,
-  availableChannels: { id: string; name: string }[]
+  availableChannels: { id: string; name: string; paused?: boolean }[],
+  options: { explicitChannel?: boolean } = {}
 ): { eligibleChannels: { id: string; name: string; persona: ChannelPersona }[]; skippedSummary: { channelId: string; reason: string }[] } {
-  const isAudio = isAudioProduct(productTitle, scrapeData?.category, scrapeData?.description);
-  const hasDurability = hasTestingOrDurabilityData(productTitle, scrapeData);
-
-  const eligibleChannels: { id: string; name: string; persona: ChannelPersona }[] = [];
   const skippedSummary: { channelId: string; reason: string }[] = [];
-
-  for (const ch of availableChannels) {
-    const persona = CHANNEL_PERSONAS[ch.id] || CHANNEL_PERSONAS['gadget-verse'];
-
-    // 1. Tope Lyrics Audio check
-    if (persona.requiresAudioCategory && !isAudio) {
-      skippedSummary.push({
-        channelId: ch.id,
-        reason: `Skipped "${ch.name}": Product is not in audio/music category.`
-      });
-      continue;
+  const price = parsePrice(scrapeData?.price);
+  const candidates = availableChannels.filter(ch => {
+    if (ch.paused || !FOCUS_CHANNEL_IDS.includes(ch.id)) {
+      skippedSummary.push({ channelId: ch.id, reason: `Skipped "${ch.name}": paused (not a focus channel).` });
+      return false;
     }
+    return true;
+  });
 
-    // 2. Gadget Labs Durability/Testing check
-    if (persona.requiresTestingData && !hasDurability) {
-      skippedSummary.push({
-        channelId: ch.id,
-        reason: `Skipped "${ch.name}": No hands-on stress/durability data found in source.`
-      });
-      continue;
-    }
-
-    // Eligible!
-    eligibleChannels.push({
-      id: ch.id,
-      name: ch.name,
-      persona
+  const scored = candidates
+    .map(ch => {
+      const persona = CHANNEL_PERSONAS[ch.id] || CHANNEL_PERSONAS['gadget-verse'];
+      return { ch, persona, hit: nicheMatch(persona, productTitle, price) };
     });
+
+  // A channel the user picked explicitly keeps the product even outside its niche (logged).
+  if (options.explicitChannel && scored.length === 1) {
+    const only = scored[0];
+    if (!only.hit) skippedSummary.push({ channelId: only.ch.id, reason: `Note: "${productTitle.slice(0, 60)}" is outside ${only.ch.name}'s niche (${only.persona.niche?.label}); kept because this channel was chosen for the group.` });
+    return { eligibleChannels: [{ id: only.ch.id, name: only.ch.name, persona: only.persona }], skippedSummary };
   }
 
-  return { eligibleChannels, skippedSummary };
+  const matched = scored.filter(s => s.hit).sort((a, b) => a.hit!.index - b.hit!.index || b.hit!.keyword.length - a.hit!.keyword.length);
+  for (const s of scored) if (!s.hit) skippedSummary.push({ channelId: s.ch.id, reason: `Skipped "${s.ch.name}": not in its niche (${s.persona.niche?.label || 'none'}).` });
+  if (matched.length === 0) return { eligibleChannels: [], skippedSummary };
+  const [best, ...rest] = matched;
+  for (const s of rest) skippedSummary.push({ channelId: s.ch.id, reason: `Skipped "${s.ch.name}": product belongs to ${best.ch.name} ("${best.hit!.keyword}").` });
+  return { eligibleChannels: [{ id: best.ch.id, name: best.ch.name, persona: best.persona }], skippedSummary };
 }

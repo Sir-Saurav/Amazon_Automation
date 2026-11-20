@@ -4,6 +4,8 @@ import { Muxer as WebMMuxer, ArrayBufferTarget as WebMTarget, FileSystemWritable
 import { Muxer as MP4Muxer, ArrayBufferTarget as MP4Target, FileSystemWritableFileStreamTarget as MP4FileTarget } from 'mp4-muxer';
 import { FrameSequence, prepareFrameSequence, resolveMediaBlob, decodeAudioAtRate, yieldToEventLoop, finalizeRecordedVideo, type MediaInput } from './frameSequence';
 export type { MediaInput } from './frameSequence';
+import { buildLongformTimeline, planShots, captionZoneTop, drawLongformCaptions, drawSectionCard, drawLongformProgressBar, drawRankBadge, type LongformRenderOptions, type Shot } from './longformOverlays';
+export type { LongformRenderOptions, LongformSection, LongformSegment } from './longformOverlays';
 
 // --- SHARED RENDERING UTILITIES ---
 let noiseCanvases: HTMLCanvasElement[] = [];
@@ -85,13 +87,15 @@ export const groupBrollCandidates = (urls: string[], max: number): string[][] =>
 };
 
 /** Maximum zoom the motion engine applies (images are pre-scaled to this size). */
-export const KEN_BURNS_MAX_ZOOM = 1.06;
+export const KEN_BURNS_MAX_ZOOM = 1.1;
 
 /**
- * Gentle, continuous "slow camera" motion for product shots.
- * - Alternates slow push-in / pull-out with a small deterministic pan per slide.
+ * Continuous camera motion for product shots, varied per slide so consecutive scenes never move
+ * the same way: push-in, pull-out, drifting push and drifting pull, each with one of eight pan
+ * directions (deterministic per slide index).
  * - Eased (zero velocity at slide start/end) so cross-dissolves never show a jump.
- * - Max 6% zoom and <=1.5% pan keeps the product sharp and fully in frame.
+ * - Max 10% zoom and <=3% pan keeps the product sharp and fully in frame.
+ * - `area` fits the shot into a sub-rectangle (split screens, caption-safe framing).
  */
 export const getKenBurnsTransform = (
   imgIndex: number,
@@ -100,24 +104,30 @@ export const getKenBurnsTransform = (
   canvasWidth: number,
   canvasHeight: number,
   imgWidth: number,
-  imgHeight: number
+  imgHeight: number,
+  area?: KenBurnsRect
 ): KenBurnsRect => {
-  const baseScale = Math.min((canvasWidth * 0.86) / imgWidth, (canvasHeight * 0.86) / imgHeight);
+  const A = area || { x: 0, y: 0, w: canvasWidth, h: canvasHeight };
+  const baseScale = Math.min((A.w * 0.86) / imgWidth, (A.h * 0.86) / imgHeight);
   const p = easeInOutSine(timePerImage > 0 ? timeIntoSlide / timePerImage : 0);
-  const zoomIn = imgIndex % 2 === 0;
-  const z0 = zoomIn ? 1.0 : KEN_BURNS_MAX_ZOOM;
-  const z1 = zoomIn ? KEN_BURNS_MAX_ZOOM : 1.0;
+  const h32 = (Math.imul((imgIndex | 0) + 0x9e37, 2654435761) >>> 0);
+  const mode = h32 % 4;
+  const M = KEN_BURNS_MAX_ZOOM;
+  const [z0, z1, panAmt] =
+    mode === 0 ? [1.0, M, 0.012] :
+    mode === 1 ? [M, 1.0, 0.012] :
+    mode === 2 ? [1.03, M - 0.01, 0.03] :
+                 [M - 0.01, 1.03, 0.03];
   const zoom = z0 + (z1 - z0) * p;
 
-  // Deterministic pan direction per slide (one of four diagonals)
-  const dirs = [[1, 0.5], [-1, -0.5], [-0.6, 0.8], [0.6, -0.8]];
-  const [dx, dy] = dirs[((imgIndex % 4) + 4) % 4];
-  const panX = dx * canvasWidth * 0.015 * (p - 0.5);
-  const panY = dy * canvasHeight * 0.012 * (p - 0.5);
+  // Deterministic pan direction per slide (one of eight compass directions)
+  const ang = (((h32 >>> 3) % 8) / 8) * Math.PI * 2 + Math.PI / 8;
+  const panX = Math.cos(ang) * A.w * panAmt * (p - 0.5);
+  const panY = Math.sin(ang) * A.h * panAmt * 0.8 * (p - 0.5);
 
   const w = imgWidth * baseScale * zoom;
   const h = imgHeight * baseScale * zoom;
-  return { x: (canvasWidth - w) / 2 + panX, y: (canvasHeight - h) / 2 + panY, w, h };
+  return { x: A.x + (A.w - w) / 2 + panX, y: A.y + (A.h - h) / 2 + panY, w, h };
 };
 
 /**
@@ -710,6 +720,158 @@ export function drawFeatureCards(ctx: CanvasRenderingContext2D, o: FeatureCardsO
   ctx.restore();
 }
 
+// ── Spoken-spec callouts (long-form) ────────────────────────────────────────
+// One card at a time, shown while the sentence that mentions the spec is spoken.
+
+export interface SpecCallout { start: number; end: number; value: string; label: string; icon: FeatureIcon }
+
+const SPEC_UNITS: Array<[RegExp, string]> = [
+  [/^(?:-\s?)?inch(?:es)?$|^(?:-\s?)?in$|^"$/i, '"'], [/^gb$/i, 'GB'], [/^tb$/i, 'TB'], [/^mb$/i, 'MB'],
+  [/^ghz$/i, 'GHz'], [/^mhz$/i, 'MHz'], [/^khz$/i, 'kHz'], [/^hz$/i, 'Hz'], [/^mah$/i, 'mAh'], [/^wh$/i, 'Wh'],
+  [/^w$|^watts?$/i, 'W'], [/^hours?$|^hrs?$/i, ' hours'], [/^minutes?$|^mins?$/i, ' min'], [/^mm$/i, 'mm'],
+  [/^cm$/i, 'cm'], [/^kg$/i, 'kg'], [/^g$|^grams?$/i, 'g'], [/^lbs?$|^pounds?$/i, ' lb'], [/^oz$|^ounces?$/i, ' oz'],
+  [/^nits$/i, ' nits'], [/^mp$|^megapixels?$/i, 'MP'], [/^fps$/i, ' fps'], [/^db$/i, 'dB'], [/^v$|^volts?$/i, 'V'],
+  [/^a$|^amps?$/i, 'A'], [/^cores?$/i, ' cores'], [/^threads?$/i, ' threads'], [/^%$/i, '%'], [/^ft$|^feet$/i, ' ft'],
+  [/^ports?$/i, ' ports'], [/^k$/i, 'K'], [/^p$/i, 'p'], [/^speakers?$/i, ' speakers'], [/^drivers?$/i, ' drivers'],
+  [/^years?$/i, '-year'], [/^rpm$/i, ' rpm'], [/^liters?$|^l$/i, ' L'], [/^quarts?$|^qt$/i, ' qt'], [/^x$/i, 'x'],
+  [/^ms$/i, ' ms'], [/^m$|^meters?$/i, ' m'], [/^levels?$/i, ' levels'], [/^modes?$/i, ' modes'], [/^°$|^degrees?$/i, '°'],
+];
+const SPEC_RE = /(^|[^$\w.#])(\d+(?:[.,]\d+)?)\s?(-\s?inch(?:es)?|inch(?:es)?|"|in\b|gb|tb|mb|ghz|mhz|khz|hz|mah|wh|watts?|w\b|hours?|hrs?\b|minutes?|mins?\b|mm|cm|kg|grams?|g\b|lbs?\b|pounds?|oz\b|ounces?|nits|megapixels?|mp\b|fps|db\b|volts?|v\b|amps?|a\b|cores?|threads?|%|feet|ft\b|ports?|k\b|p\b|speakers?|drivers?|years?|rpm|liters?|l\b|quarts?|qt\b|x\b|ms\b|meters?|m\b|levels?|modes?|degrees?|°)(?![a-z])/i;
+const CALLOUT_STOP = new Set(['the', 'a', 'an', 'of', 'and', 'with', 'for', 'to', 'in', 'on', 'at', 'is', 'it', 'that', 'this', 'your', 'you', 'so', 'which', 'its', 'are', 'can', 'up', 'from', 'about']);
+const sigTokens = (t: string) => t.toLowerCase().replace(/[^a-z0-9.\s]/g, ' ').split(/\s+/).filter(w => w.length >= 5 && !CALLOUT_STOP.has(w));
+
+/** The spec a sentence speaks about ("16GB" + "RAM"), or a matching listing feature. */
+export function extractSpecCallout(sentence: string, features: string[]): { value: string; label: string; icon: FeatureIcon } | null {
+  const m = SPEC_RE.exec(sentence);
+  const tidyFeats = features.map(tidyFeatureText).filter(Boolean);
+  if (m && !/dollars?|bucks|price|\$/i.test(sentence.slice(m.index, m.index + m[0].length + 10))) {
+    const num = m[2];
+    const unitRaw = m[3].trim();
+    const unit = (SPEC_UNITS.find(([re]) => re.test(unitRaw.replace(/\s/g, '')))?.[1]) ?? unitRaw;
+    const value = `${num}${unit}`.trim();
+    const numRe = new RegExp(`(^|[^\\d.])${num.replace('.', '\\.')}(?![\\d])`);
+    const feat = tidyFeats.find(f => numRe.test(f));
+    let label = '';
+    if (feat) {
+      // Listing bullets are long: keep the few words right after the number ("FHD Display Experience").
+      const nm = numRe.exec(feat);
+      const rest = nm ? feat.slice(nm.index + nm[0].length).replace(/^\S*/, '') : '';
+      const words = rest.split(/[,.;:!?()]/)[0].trim().split(/\s+/).filter(Boolean)
+        .filter((w, i) => !(i === 0 && /^(of|in|on|with)$/i.test(w))).slice(0, 3);
+      while (words.length && CALLOUT_STOP.has(words[words.length - 1].toLowerCase())) words.pop();
+      if (words.length >= 2) label = words.join(' ');
+      else {
+        const parts = feat.split(/\s[-–—|:]\s|;\s|,\s(?=[A-Z])/).map(x => x.trim()).filter(Boolean);
+        label = (parts.find(p => numRe.test(p)) || parts[0] || feat).slice(0, 48);
+      }
+    } else {
+      const after = sentence.slice(m.index + m[0].length).replace(/^[\s-]+/, '').split(/[,.;:!?]/)[0].split(/\s+/)
+        .filter(Boolean).filter((w, i) => !(i === 0 && /^(of|in|on|with)$/i.test(w))).slice(0, 4)
+        .filter((w, i, arr) => !(i === arr.length - 1 && CALLOUT_STOP.has(w.toLowerCase())));
+      label = after.join(' ');
+      if (label.length < 3) label = sentence.slice(0, m.index + m[1].length).split(/\s+/).slice(-4).join(' ');
+    }
+    label = tidyFeatureText(label).slice(0, 90);
+    return { value, label, icon: pickFeatureIcon(`${value} ${label}`) };
+  }
+  const toks = new Set(sigTokens(sentence));
+  let best = '', bestN = 0;
+  for (const f of tidyFeats) {
+    const n = sigTokens(f).filter(w => toks.has(w)).length;
+    if (n > bestN) { bestN = n; best = f; }
+  }
+  if (bestN >= 2) {
+    const label = best.split(/\s[-–—|:]\s|;\s/)[0].slice(0, 90);
+    return { value: '', label, icon: pickFeatureIcon(best) };
+  }
+  return null;
+}
+
+/**
+ * Callout windows: one per spoken spec (consecutive sentences about the same spec merge), each
+ * held >= 2 s. Without a script, listing features cycle one at a time instead.
+ */
+export function buildSpecCallouts(
+  sentences: { text: string; start: number; end: number; section?: string }[],
+  features: string[],
+  duration: number
+): SpecCallout[] {
+  const out: SpecCallout[] = [];
+  if (sentences.length > 0) {
+    for (const s of sentences) {
+      if (s.section && /hook|intro|closing|cta|outro/i.test(s.section)) continue;
+      const c = extractSpecCallout(s.text, features);
+      if (!c) continue;
+      const prev = out[out.length - 1];
+      if (prev && prev.value === c.value && prev.label === c.label && s.start - prev.end < 1.5) { prev.end = s.end; continue; }
+      out.push({ start: s.start, end: s.end, ...c });
+    }
+  } else {
+    const feats = features.map(tidyFeatureText).filter(Boolean).slice(0, 8);
+    if (feats.length === 0) return out;
+    let t = 3, i = 0;
+    while (t + 4 < duration - 4) {
+      const f = feats[i % feats.length];
+      const c = extractSpecCallout(f, [f]);
+      out.push({ start: t, end: t + 4.5, value: c?.value || '', label: c?.label || f.slice(0, 90), icon: c?.icon || pickFeatureIcon(f) });
+      t += 6.5; i++;
+    }
+  }
+  for (let i = 0; i < out.length; i++) {
+    const nextStart = i + 1 < out.length ? out[i + 1].start : duration;
+    out[i].end = Math.min(nextStart, Math.max(out[i].end, out[i].start + 2.2));
+  }
+  return out;
+}
+
+/** Glass callout card (right side): icon, the spoken value large, the listing wording below. */
+export function drawSpecCallout(ctx: CanvasRenderingContext2D, W: number, H: number, callouts: SpecCallout[], t: number, accent: string): void {
+  const c = callouts.find(x => t >= x.start && t < x.end);
+  if (!c) return;
+  const portrait = H > W;
+  const s = portrait ? W / 1080 : H / 1080;
+  const acc = refinedAccent(accent);
+  const local = t - c.start;
+  const inP = Math.min(1, local / 0.32);
+  const outP = Math.min(1, Math.max(0, (c.end - t) / 0.25));
+  const a = Math.min(1 - Math.pow(1 - inP, 3), outP);
+  if (a <= 0) return;
+  const w = (portrait ? 760 : 520) * s;
+  const pad = 26 * s;
+  const iconBox = 64 * s;
+  const textX = pad + iconBox + 22 * s;
+  const textW = w - textX - pad;
+  ctx.save();
+  const valueSize = (c.value.length > 9 ? 50 : 62) * s;
+  const fitted = fitTextLines(ctx, c.label, c.value ? textW : textW, c.value ? 600 : 700, (c.value ? 25 : 29) * s, 19 * s, c.value ? 2 : 3);
+  const lineH = fitted.size * 1.25;
+  const h = Math.max(iconBox + pad * 2, (c.value ? valueSize * 1.1 + 8 * s : 0) + fitted.lines.length * lineH + pad * 2);
+  const x = portrait ? (W - w) / 2 + (1 - inP) * 60 * s : W - w - 64 * s + (1 - (1 - Math.pow(1 - inP, 3))) * 70 * s;
+  const y = portrait ? H * 0.16 : H * 0.22;
+  ctx.globalAlpha *= a;
+  drawGlassPanel(ctx, x, y, w, h, 24 * s, s, { accent: acc, active: true, topLine: true });
+  const ib = { x: x + pad, y: y + pad };
+  ctx.fillStyle = withAlpha(acc, 0.2);
+  rr(ctx, ib.x, ib.y, iconBox, iconBox, 18 * s);
+  ctx.fill();
+  drawFeatureIcon(ctx, c.icon, ib.x + iconBox / 2, ib.y + iconBox / 2, 32 * s, acc);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  let ty = y + pad;
+  if (c.value) {
+    ctx.font = `800 ${valueSize}px ${OVERLAY_FONT}`;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillText(c.value, x + textX, ty + valueSize * 0.86, textW);
+    ty += valueSize * 1.1 + 8 * s;
+  } else {
+    ty += (iconBox - Math.min(iconBox, fitted.lines.length * lineH)) / 2;
+  }
+  ctx.font = `${c.value ? 600 : 700} ${fitted.size}px ${OVERLAY_FONT}`;
+  ctx.fillStyle = c.value ? 'rgba(226, 232, 240, 0.86)' : '#F8FAFC';
+  fitted.lines.forEach((line, li) => ctx.fillText(line, x + textX, ty + lineH * li + fitted.size * 0.9));
+  ctx.restore();
+}
+
 export interface TrustQrCardOptions {
   x: number;
   y: number;
@@ -839,9 +1001,14 @@ export const drawRichOverlay = (
   theme: VideoTheme = VIDEO_THEMES[0],
   ctaVariant: CTAVariant = { main: 'GET THE LINK', sub: 'Check description below' },
   overlayLayout: OverlayLayout = 'classic',
-  linkLabel: string = ''
+  linkLabel: string = '',
+  layoutOpts: { longform?: boolean; captionTop?: number } = {}
 ) => {
   const isPortrait = videoFormat === 'portrait';
+  // Long-form retention layout: spec callouts replace the static feature stack, the QR card sits
+  // above the caption zone, the subscribe banner moves to the top and the renderer draws its own
+  // sectioned progress bar.
+  const longform = !!layoutOpts.longform;
   
   // Apply film grain texture
   drawFilmGrain(ctx, canvas, elapsed);
@@ -851,7 +1018,7 @@ export const drawRichOverlay = (
   ctx.shadowColor = 'transparent';
   
   // 1. Product feature cards (right side): glass cards with icons, one refined accent.
-  if (productFeatures && productFeatures.length > 0) {
+  if (!longform && productFeatures && productFeatures.length > 0) {
     const fScale = isPortrait ? 1.1 : canvas.height / 1080;
     const cardsW = (isPortrait ? 620 : 560) * (isPortrait ? 1 : fScale);
     drawFeatureCards(ctx, {
@@ -871,12 +1038,18 @@ export const drawRichOverlay = (
     const appear = Math.min(1, Math.max(0, (elapsed - 0.4) * 1.6));
     if (hasQR && qrCodeImage) {
       const qScale = isPortrait ? 1 : canvas.height / 1080;
-      const cardW = (isPortrait ? 660 : 470) * qScale;
+      const cardW = (isPortrait ? 660 : longform ? 370 : 470) * qScale;
       const margin = 48 * qScale;
       const cardH = trustQrCardHeight(cardW);
+      // Long-form landscape: bottom-left, beside the (narrow, centred) captions and clear of the shots.
+      const qrY = longform && !isPortrait
+        ? canvas.height - 66 * qScale - cardH
+        : longform && layoutOpts.captionTop
+          ? layoutOpts.captionTop - 26 * qScale - cardH
+          : canvas.height - margin - cardH - (isPortrait ? 140 : 18);
       drawTrustQrCard(ctx, {
         x: margin,
-        y: canvas.height - margin - cardH - (isPortrait ? 140 : 18),
+        y: qrY,
         width: cardW,
         qr: qrCodeImage,
         linkLabel,
@@ -890,7 +1063,7 @@ export const drawRichOverlay = (
       ctx.save();
       ctx.globalAlpha *= appear;
       const chipW = isPortrait ? 420 : 300, chipH = isPortrait ? 64 : 48;
-      const cx = 44, cy = canvas.height - 44 - chipH - (isPortrait ? 140 : 18);
+      const cx = 44, cy = longform && !isPortrait ? canvas.height - 66 - chipH : longform && layoutOpts.captionTop ? layoutOpts.captionTop - 26 - chipH : canvas.height - 44 - chipH - (isPortrait ? 140 : 18);
       ctx.shadowColor = 'rgba(2,6,23,0.35)'; ctx.shadowBlur = 24; ctx.shadowOffsetY = 8;
       ctx.fillStyle = '#FFFFFF';
       ctx.beginPath(); ctx.roundRect(cx, cy, chipW, chipH, chipH / 2); ctx.fill();
@@ -922,7 +1095,7 @@ export const drawRichOverlay = (
       const bannerW = 480;
       const bannerH = 90;
       const bannerX = (canvas.width - bannerW) / 2;
-      const bannerY = canvas.height - (isPortrait ? 220 : 180);
+      const bannerY = longform ? (isPortrait ? 200 : 40) : canvas.height - (isPortrait ? 220 : 180);
       
       // Shadow layer
       ctx.shadowBlur = 50;
@@ -998,7 +1171,7 @@ export const drawRichOverlay = (
   ctx.restore();
 
   // 7. Dynamic Neon Bottom Progress Bar
-  if (slideshowDuration > 0) {
+  if (!longform && slideshowDuration > 0) {
     const barH = isPortrait ? 8 : 6;
     const barY = canvas.height - barH;
     const progressRatio = Math.min(1, Math.max(0, elapsed / slideshowDuration));
@@ -2307,7 +2480,9 @@ export const renderVideoWebCodecs = async (
   ctaVariant: CTAVariant = { main: 'GET THE LINK', sub: 'Check description below' },
   overlayLayout: OverlayLayout = 'classic',
   targetFps: number = 30,
-  bgMusicVolume: number = 0.2
+  bgMusicVolume: number = 0.2,
+  /** Script/sections (+ optional timings and Top-5 segments) for captions, spec callouts, section cards and rank badges. */
+  longform?: LongformRenderOptions
 ): Promise<Blob | null> => {
   const releaseLock = await renderMutex.acquire();
 
@@ -2423,9 +2598,12 @@ export const renderVideoWebCodecs = async (
       const src = typeof img === 'string' ? img : img?.src;
       if (!src) return resolve(null);
       image.src = src.startsWith('data:') || src.startsWith('blob:') ? src : `/api/proxy-image?url=${encodeURIComponent(src)}`;
-    })))).filter((img): img is HTMLImageElement => img !== null);
+    })))).map((img, i) => ({ img, i })).filter((x): x is { img: HTMLImageElement; i: number } => x.img !== null);
+    // Original index into `allImages` of each loaded bitmap (failed images are dropped), so a
+    // segment's imageRange keeps pointing at the right product photos.
+    const bitmapSourceIndex: number[] = loadedImages.map(x => x.i);
 
-    for (const img of loadedImages) {
+    for (const { img } of loadedImages) {
       // Largest size the motion engine will ever draw this image at.
       const s = Math.min((width * 0.86) / img.width, (height * 0.86) / img.height) * KEN_BURNS_MAX_ZOOM;
       const rw = Math.max(1, Math.round(img.width * s));
@@ -2441,6 +2619,15 @@ export const renderVideoWebCodecs = async (
     const slideDurationRaw = voiceAudio.duration;
     const NS = Math.max(1, Math.round(slideDurationRaw * fps));
     const slideDuration = NS / fps;
+
+    // Script timeline (captions / section cards / spec callouts), timed against the real voice.
+    const timeline = buildLongformTimeline(longform, slideDuration, { samples: voiceAudio.getChannelData(0), sampleRate: voiceAudio.sampleRate });
+    const specCallouts = buildSpecCallouts(
+      (timeline?.sentences || []).map(x => ({ text: x.text, start: x.start, end: x.end, section: timeline!.sections.find(sec => x.start >= sec.start - 0.01 && x.start <= sec.end)?.name })),
+      productFeatures,
+      slideDuration
+    );
+    const sectionStarts = (timeline?.sections || []).map(sec => sec.start);
 
     // B-roll: up to 4 clips, each covering an equal share of the slideshow.
     const brollGroups = groupBrollCandidates(bgVideoUrls || [], 4);
@@ -2631,8 +2818,71 @@ export const renderVideoWebCodecs = async (
     };
 
     // ── 8. Frame composition ──
-    const timePerImage = 4;
-    const fadeDuration = 0.6;
+    // ~2.25 s per scene (retention: a visual change every 2-2.5 s), with varied camera moves and
+    // split screens wherever an image would otherwise repeat back-to-back.
+    const timePerImage = 2.25;
+    const fadeDuration = 0.4;
+    const shots: Shot[] = (() => {
+      const count = Math.ceil(slideDuration / timePerImage) + 2;
+      const ranged = (longform?.segments || []).filter(sg => sg.imageRange && Number.isFinite(sg.start) && Number.isFinite(sg.end) && sg.end > sg.start);
+      if (ranged.length === 0) return planShots(slideBitmaps.length, count);
+      // Each shot uses the image pool of the segment playing at its midpoint; runs of shots with the
+      // same pool are planned together (no repeats, split screens) and mapped back to bitmap indices.
+      const allIdx = slideBitmaps.map((_, b) => b);
+      const poolFor = (t: number): { key: string; idx: number[] } => {
+        const sg = ranged.find(x => t >= x.start && t < x.end);
+        if (!sg) return { key: 'all', idx: allIdx };
+        const { from, to } = sg.imageRange!;
+        const idx = allIdx.filter(b => bitmapSourceIndex[b] >= from && bitmapSourceIndex[b] < to);
+        return idx.length ? { key: `${from}-${to}`, idx } : { key: 'all', idx: allIdx }; // no loadable images in range
+      };
+      const out: Shot[] = [];
+      let k = 0;
+      while (k < count) {
+        const pool = poolFor((k + 0.5) * timePerImage);
+        let end = k + 1;
+        while (end < count && poolFor((end + 0.5) * timePerImage).key === pool.key) end++;
+        for (const sh of planShots(pool.idx.length, end - k)) {
+          out.push(sh.b === undefined ? { a: pool.idx[sh.a] } : { a: pool.idx[sh.a], b: pool.idx[sh.b] });
+        }
+        k = end;
+      }
+      return out;
+    })();
+    const captionTop = timeline?.captions ? captionZoneTop(width, height) : height - 40;
+    // Single shots sit a little higher so the caption box covers less of the product.
+    const shotArea: KenBurnsRect = { x: 0, y: 0, w: width, h: isPortrait ? height * 0.8 : Math.max(height * 0.8, captionTop + 40) };
+    const splitArea: KenBurnsRect = isPortrait
+      ? { x: width * 0.05, y: height * 0.1, w: width * 0.9, h: height * 0.62 }
+      : { x: width * 0.04, y: height * 0.07, w: width * 0.92, h: Math.min(height * 0.76, captionTop - height * 0.07 - 18) };
+    const SPLIT_GAP = Math.round(width * 0.018);
+    const splitPanels: KenBurnsRect[] = isPortrait
+      ? [{ x: splitArea.x, y: splitArea.y, w: splitArea.w, h: (splitArea.h - SPLIT_GAP) / 2 }, { x: splitArea.x, y: splitArea.y + (splitArea.h + SPLIT_GAP) / 2, w: splitArea.w, h: (splitArea.h - SPLIT_GAP) / 2 }]
+      : [{ x: splitArea.x, y: splitArea.y, w: (splitArea.w - SPLIT_GAP) / 2, h: splitArea.h }, { x: splitArea.x + (splitArea.w + SPLIT_GAP) / 2, y: splitArea.y, w: (splitArea.w - SPLIT_GAP) / 2, h: splitArea.h }];
+
+    /** Paint one shot (single image or split pair) with its camera move. */
+    const paintShot = (c: CanvasRenderingContext2D, shot: Shot, index: number, t: number) => {
+      const a = slideBitmaps[shot.a];
+      if (shot.b === undefined || !slideBitmaps[shot.b]) {
+        const r = getKenBurnsTransform(index, t, timePerImage, width, height, a.width / KEN_BURNS_MAX_ZOOM, a.height / KEN_BURNS_MAX_ZOOM, shotArea);
+        c.drawImage(a, r.x, r.y, r.w, r.h);
+        return;
+      }
+      const imgs = [a, slideBitmaps[shot.b]];
+      splitPanels.forEach((pnl, k) => {
+        const bmp = imgs[k];
+        c.save();
+        c.beginPath();
+        c.roundRect(pnl.x, pnl.y, pnl.w, pnl.h, 22);
+        c.fillStyle = '#FFFFFF'; // listing photos are white-background: a white panel makes them read as one card
+        c.fill();
+        c.clip();
+        const inner = { x: pnl.x + pnl.w * 0.03, y: pnl.y + pnl.h * 0.03, w: pnl.w * 0.94, h: pnl.h * 0.94 };
+        const r = getKenBurnsTransform(index * 2 + k + 7, t, timePerImage, width, height, bmp.width / KEN_BURNS_MAX_ZOOM, bmp.height / KEN_BURNS_MAX_ZOOM, inner);
+        c.drawImage(bmp, r.x, r.y, r.w, r.h);
+        c.restore();
+      });
+    };
 
     /** Frames needed from a looping clip at local time t, with a crossfaded loop seam. */
     const loopLayers = (seq: FrameSequence, t: number): { idx: number; alpha: number }[] => {
@@ -2688,12 +2938,14 @@ export const renderVideoWebCodecs = async (
       ctx.shadowBlur = 0;
       ctx.shadowColor = 'transparent';
 
-      const n = slideBitmaps.length;
+      const n = shots.length;
       const slideIdx = Math.floor(elapsed / timePerImage);
       const timeIntoSlide = elapsed - slideIdx * timePerImage;
-      const img = n > 0 ? slideBitmaps[slideIdx % n] : null;
-      const nextImg = n > 1 ? slideBitmaps[(slideIdx + 1) % n] : null;
-      const inFade = !!nextImg && timeIntoSlide >= timePerImage - fadeDuration && elapsed + (timePerImage - timeIntoSlide) < slideDuration;
+      const shot = n > 0 ? shots[Math.min(slideIdx, n - 1)] : null;
+      const nextShot = n > 1 && slideBitmaps.length > 1 ? shots[Math.min(slideIdx + 1, n - 1)] : null;
+      const img = shot ? slideBitmaps[shot.a] : null;
+      const nextImg = nextShot ? slideBitmaps[nextShot.a] : null;
+      const inFade = !!nextShot && timeIntoSlide >= timePerImage - fadeDuration && elapsed + (timePerImage - timeIntoSlide) < slideDuration;
       const fadeA = inFade ? easeInOutSine((timeIntoSlide - (timePerImage - fadeDuration)) / fadeDuration) : 0;
 
       // Background
@@ -2707,7 +2959,7 @@ export const renderVideoWebCodecs = async (
       } else if (img) {
         if (cachedBg1 !== img) { paintBlurBg(bgCtx1, img); cachedBg1 = img; }
         ctx.drawImage(bgCanvas1!, 0, 0);
-        if (inFade && nextImg) {
+        if (inFade && nextImg && nextImg !== img) {
           if (cachedBg2 !== nextImg) { paintBlurBg(bgCtx2, nextImg); cachedBg2 = nextImg; }
           ctx.globalAlpha = fadeA;
           ctx.drawImage(bgCanvas2!, 0, 0);
@@ -2718,31 +2970,18 @@ export const renderVideoWebCodecs = async (
         ctx.fillRect(0, 0, width, height);
       }
 
-      // Product shot(s) with gentle continuous camera motion + cross-dissolve
-      const drawProduct = (bmp: ImageBitmap, index: number, t: number, alpha: number) => {
-        const r = getKenBurnsTransform(index, t, timePerImage, width, height, bmp.width / KEN_BURNS_MAX_ZOOM, bmp.height / KEN_BURNS_MAX_ZOOM);
-        ctx.save();
-        ctx.globalAlpha = alpha;
-        ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
-        ctx.shadowBlur = 28;
-        ctx.shadowOffsetY = 8;
-        ctx.drawImage(bmp, r.x, r.y, r.w, r.h);
-        ctx.restore();
-      };
-      if (img && inFade && nextImg && layerCtx) {
+      // Product shot(s) with continuous camera motion + cross-dissolve
+      if (shot && img && inFade && nextShot && layerCtx) {
         // True dissolve: out*(1-a) + in*a, composed on a transparent layer so the outgoing
-        // image's edges also fade (previously a larger outgoing photo stayed fully visible
-        // around the incoming one and then vanished in a single frame).
-        const r1 = getKenBurnsTransform(slideIdx, timeIntoSlide, timePerImage, width, height, img.width / KEN_BURNS_MAX_ZOOM, img.height / KEN_BURNS_MAX_ZOOM);
-        const r2 = getKenBurnsTransform(slideIdx + 1, 0, timePerImage, width, height, nextImg.width / KEN_BURNS_MAX_ZOOM, nextImg.height / KEN_BURNS_MAX_ZOOM);
+        // shot's edges also fade instead of vanishing in a single frame.
         layerCtx.globalCompositeOperation = 'source-over';
         layerCtx.globalAlpha = 1;
         layerCtx.clearRect(0, 0, width, height);
         layerCtx.globalAlpha = 1 - fadeA;
-        layerCtx.drawImage(img, r1.x, r1.y, r1.w, r1.h);
+        paintShot(layerCtx, shot, slideIdx, timeIntoSlide);
         layerCtx.globalCompositeOperation = 'lighter';
         layerCtx.globalAlpha = fadeA;
-        layerCtx.drawImage(nextImg, r2.x, r2.y, r2.w, r2.h);
+        paintShot(layerCtx, nextShot, slideIdx + 1, 0);
         layerCtx.globalCompositeOperation = 'source-over';
         layerCtx.globalAlpha = 1;
         ctx.save();
@@ -2751,11 +2990,24 @@ export const renderVideoWebCodecs = async (
         ctx.shadowOffsetY = 8;
         ctx.drawImage(layerCanvas!, 0, 0);
         ctx.restore();
-      } else if (img) {
-        drawProduct(img, slideIdx, timeIntoSlide, 1);
+      } else if (shot && img) {
+        ctx.save();
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+        ctx.shadowBlur = 28;
+        ctx.shadowOffsetY = 8;
+        paintShot(ctx, shot, slideIdx, timeIntoSlide);
+        ctx.restore();
       }
 
-      drawRichOverlay(ctx, canvas!, elapsed, timePerImage, videoFormat, productFeatures, preloadedQrImage, showSocialOverlay, slideDuration, channelName, theme, ctaVariant, overlayLayout, formatLinkLabel(affiliateLink));
+      drawRichOverlay(ctx, canvas!, elapsed, timePerImage, videoFormat, [], preloadedQrImage, showSocialOverlay, slideDuration, channelName, theme, ctaVariant, overlayLayout, formatLinkLabel(affiliateLink), { longform: true, captionTop });
+      const accent = refinedAccent(theme.accentColor);
+      drawSpecCallout(ctx, width, height, specCallouts, elapsed, theme.accentColor);
+      if (timeline) {
+        drawSectionCard(ctx, width, height, timeline, elapsed, accent);
+        drawRankBadge(ctx, width, height, timeline, elapsed, accent);
+        drawLongformCaptions(ctx, width, height, timeline, elapsed, '#FDE047');
+      }
+      drawLongformProgressBar(ctx, width, height, elapsed, slideDuration, accent, sectionStarts);
     };
 
     // ── 9. Encode loop ──

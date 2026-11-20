@@ -5,6 +5,7 @@ import { renderVideoBlob, renderVideoWebCodecs, downloadFile, getAudioContext, r
 import { generateText, generateMetadata, generateScriptByAngleV2, AIProvider, extractFeatures, cleanScript, generateChapters, getSeoProductName, extractShortProductName, registerScriptSections } from './utils/aiUtils';
 import { generateFittedScriptAndAudio } from './utils/durationFitter';
 import { buildLeanProductData } from './utils/leanScript';
+import { toGuideProduct, buildGuideTopic, buildGuideData, writeGuideScript, guideCta, buildGuideSegments, buildGuideChapters, buildGuideMetadata, type GuideProduct } from './utils/guideScript';
 import { generateContentDNA, describeDNA } from './utils/contentDNA';
 import { recheckScriptGates } from './utils/dynamicScriptEngine';
 import { saveHandle, getHandle } from './utils/idbUtils';
@@ -13,10 +14,12 @@ import { getMediaDurationSafe, withTimeout } from './utils/frameSequence';
 import { cleanAmazonImageUrl } from './utils/imageUtils';
 import { insertChaptersAfterBuyLinks } from './utils/deepLinkUtils';
 import { uploadVideoToYouTube, fetchYouTubeChannels, fetchChannelAuthUrl, disconnectYouTubeChannel, YouTubeChannelConfig } from './utils/youtubeService';
+import { OWN_ASSOCIATE_TAG } from './utils/deepLinkUtils';
 import { generateThumbnailBlob } from './utils/thumbnailUtils';
 import { generateShortsPlan, fetchShortsStockAssets, type ShortsPlan } from './utils/shortsEngine';
 import { renderShortsVideoBlob } from './utils/shortsRenderer';
-import { routeProductToChannels, CHANNEL_PERSONAS, type ChannelPersona } from './utils/channelPersonas';
+import ChannelAnalyticsPanel from './components/ChannelAnalyticsPanel';
+import { routeProductToChannels, CHANNEL_PERSONAS, FOCUS_CHANNEL_IDS, pickPlaylist, youtubeCategoryFor, type ChannelPersona } from './utils/channelPersonas';
 
 // Per-channel YouTube Data API keys live in .env (VITE_YT_API_KEY_<CHANNEL_ID>), never in source.
 export const DEFAULT_CHANNELS: YouTubeChannelConfig[] = [
@@ -96,6 +99,8 @@ interface BatchGroup {
   items: BatchItem[];
   exportMethod: 'live' | 'cpu';
   contentType?: 'standard' | 'long';
+  /** 'guide' = all products in the group become ONE "Top N" / "A vs B" buying-guide video. */
+  videoType?: 'review' | 'guide';
   isExpanded: boolean;
 }
 
@@ -1114,8 +1119,10 @@ export default function BatchMode({
       let targetChannelsToUpload: YouTubeChannelConfig[] = [];
       if (group.autoUploadToYouTube) {
         if (!group.targetChannelId || group.targetChannelId === 'all-channels' || group.targetChannelId === 'all') {
-          const available = channels.filter(c => !c.isQuotaExceeded);
-          targetChannelsToUpload = available.length > 0 ? available : (channels.length > 0 ? channels : DEFAULT_CHANNELS);
+          // Focus plan: only active (not paused) channels; a channel at its daily cap still gets the
+          // product (the server queues it for the next free slot) so routing stays one-product-one-channel.
+          const active = channels.filter(c => !c.paused);
+          targetChannelsToUpload = active.length > 0 ? active : DEFAULT_CHANNELS.filter(c => FOCUS_CHANNEL_IDS.includes(c.id));
         } else {
           const single = channels.find((c) => c.id === group.targetChannelId || c.channelId === group.targetChannelId);
           targetChannelsToUpload = single ? [single] : [channels[0] || DEFAULT_CHANNELS[0]];
@@ -1127,13 +1134,16 @@ export default function BatchMode({
       }
 
       // Check product routing against channel constraints (Tope Lyrics audio check, Gadget Labs testing check)
-      const { eligibleChannels, skippedSummary } = routeProductToChannels(productTitle, scrapeData, targetChannelsToUpload);
+      const explicitChannel = Boolean(group.targetChannelId && group.targetChannelId !== 'all-channels' && group.targetChannelId !== 'all');
+      const { eligibleChannels, skippedSummary } = routeProductToChannels(productTitle, scrapeData, targetChannelsToUpload, { explicitChannel });
       if (skippedSummary.length > 0) {
         console.log(`[Batch Routing] Product "${productTitle}":\n` + skippedSummary.map(s => `  • ${s.reason}`).join('\n'));
       }
-      const activeChannels = eligibleChannels.length > 0
-        ? eligibleChannels
-        : targetChannelsToUpload.map(c => ({ id: c.id, name: c.name, persona: CHANNEL_PERSONAS[c.id] || CHANNEL_PERSONAS['gadget-verse'] }));
+      // Focus plan: one product → one niche channel. No niche match = no video (never fall back to every channel).
+      if (eligibleChannels.length === 0) {
+        throw new Error(`No focus channel covers this product (${productTitle.slice(0, 70)}). Pick a product in one of the 5 niches, or choose a channel for the group.`);
+      }
+      const activeChannels = eligibleChannels;
 
       // Generate Content DNA for visual theme and stylistic randomness
       const dna = generateContentDNA(productTitle);
@@ -1192,7 +1202,7 @@ export default function BatchMode({
       const getBatchFileDuration = (fileOrUrl: File | string | null): Promise<number> => getMediaDurationSafe(fileOrUrl, 20000);
 
       const [batchIntroDur, batchOutroDur] = await Promise.all([
-        getBatchFileDuration(group.introVideo || `/api/channels/${activeChannels[0]?.id || 'gadget-verse'}/assets/intro`),
+        getBatchFileDuration(group.introVideo || null) /* focus plan: videos open straight on the hook */,
         getBatchFileDuration(group.outroVideo || `/api/channels/${activeChannels[0]?.id || 'gadget-verse'}/assets/outro`),
       ]);
 
@@ -1209,6 +1219,7 @@ export default function BatchMode({
 
       // ── 3. GENERATE SEPARATE DEDICATED VIDEO FOR EACH ELIGIBLE CHANNEL ────────
       let lastMainScript = ''; // best grounded source for the Short
+      let lastScriptSections: { section: string; text: string }[] = []; // for burned-in captions / section cards
       for (let cIdx = 0; cIdx < activeChannels.length; cIdx++) {
         const targetCh = activeChannels[cIdx];
         const chKey = targetCh.id;
@@ -1233,7 +1244,7 @@ export default function BatchMode({
         try {
           // This channel's intro/outro length, so the finished video (not just the voiceover) hits the window.
           const [chIntroDur, chOutroDur] = await Promise.all([
-            getBatchFileDuration(group.introVideo || `/api/channels/${chKey}/assets/intro`),
+            getBatchFileDuration(group.introVideo || null),
             getBatchFileDuration(group.outroVideo || `/api/channels/${chKey}/assets/outro`),
           ]);
           const fitted = await generateFittedScriptAndAudio({
@@ -1255,6 +1266,7 @@ export default function BatchMode({
           });
           script = fitted.script.script;
           lastMainScript = script;
+          lastScriptSections = fitted.script.sections;
           registerScriptSections(fitted.script.sections);
           channelAudioBlob = fitted.audioBlob;
           channelAudioUrl = URL.createObjectURL(channelAudioBlob);
@@ -1342,7 +1354,7 @@ export default function BatchMode({
           phase: `[${cIdx + 1}/${activeChannels.length}: ${chName}] Rendering Video...`
         });
 
-        const effectiveBatchIntro = group.introVideo || `/api/channels/${chKey}/assets/intro`;
+        const effectiveBatchIntro = group.introVideo || null; // no channel intro clip: the hook is the first thing viewers hear
         const effectiveBatchOutro = group.outroVideo || `/api/channels/${chKey}/assets/outro`;
         const effectiveBatchMusic = group.bgMusic || `/api/channels/${chKey}/assets/bg-music`;
 
@@ -1367,11 +1379,12 @@ export default function BatchMode({
           group.showQRCode,
           item.affiliateLink,
           bgVideoUrls,
-          dna.themeIndex,
+          persona.thumbScheme ?? dna.themeIndex,
           dna.ctaVariant,
           dna.overlayLayout,
           30,
-          group.bgMusicVolume ?? 0.20
+          group.bgMusicVolume ?? 0.20,
+          { sections: lastScriptSections }
         );
 
         if (!videoBlob) {
@@ -1432,6 +1445,10 @@ export default function BatchMode({
                 tags: metaDataObj.tags ? metaDataObj.tags.split(',').map((t: string) => t.trim()) : [],
                 privacyStatus: 'public',
                 allowDuplicate: false, // Strict duplicate upload prevention
+                videoKind: 'long',
+                asin: (item.amazonUrl.match(/(?:dp|gp\/product)\/([A-Z0-9]{10})/i) || [])[1],
+                categoryId: youtubeCategoryFor('review'),
+                playlistTitle: pickPlaylist(persona, productTitle),
                 onProgress: (pct) => {
                   updateItem(group.id, item.id, {
                     phase: `${chName} (${pct}%)`
@@ -1486,7 +1503,8 @@ export default function BatchMode({
             pros: [],
             cons: [],
             category: 'tech',
-            affiliateTag: 'gadgetlens-21',
+            affiliateTag: OWN_ASSOCIATE_TAG,
+            displayName: getSeoProductName(scrapeData.productTitle),
             affiliateLink: item.affiliateLink || item.amazonUrl,
             bullets: scrapeData.featureBullets,
             specs: scrapeData.specsList,
@@ -1523,7 +1541,7 @@ export default function BatchMode({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                   text: cleanedShortScript,
-                  voice: 'en-US-AndrewMultilingualNeural',
+                  voice: activeChannels[0]?.persona?.recommendedVoice || 'en-US-AndrewMultilingualNeural',
                   rate: '+4%',
                 }),
                 signal: ttsAbort.signal,
@@ -1569,9 +1587,8 @@ export default function BatchMode({
 
               // Auto-upload Short to target channel(s) only if explicitly enabled
               if (group.autoUploadShortsToYouTube) {
-                const targetShortChannels = activeChannels.length > 0
-                  ? activeChannels
-                  : (channels.find(c => c.id === 'gadget-bits') ? [channels.find(c => c.id === 'gadget-bits')!] : (channels.length > 0 ? [channels[0]] : []));
+                // Focus plan: the Short goes only to the channel that owns the product (never to every channel).
+                const targetShortChannels = activeChannels.slice(0, 1);
 
                 for (const shortChan of targetShortChannels) {
                   if (!shortChan) continue;
@@ -1585,9 +1602,13 @@ export default function BatchMode({
                       description: shortsPlan.seoDescription,
                       amazonUrl: item.amazonUrl,
                       pinnedComment: shortsPlan.pinnedComment,
-                      tags: ['Shorts', 'gadgetreview', 'techreview', 'amazondeals'],
+                      tags: shortsPlan.seoTags || ['shorts', getSeoProductName(scrapeData.productTitle).toLowerCase()],
                       privacyStatus: 'public',
                       allowDuplicate: false, // Strict duplicate upload prevention
+                      videoKind: 'short',
+                      asin,
+                      categoryId: youtubeCategoryFor('review'),
+                      playlistTitle: pickPlaylist(activeChannels[0]?.persona, productTitle),
                       onProgress: (pct) => {
                         updateItem(group.id, item.id, { phase: `${shortChan.name} Short (${pct}%)` });
                       }
@@ -1667,6 +1688,203 @@ export default function BatchMode({
       }
       // Audio memory cleanup is now handled safely within renderVideoBlob's finally
       // block without destroying the context entirely (which breaks autoplay rules).
+    }
+  };
+
+  // ── BUYING GUIDE / COMPARISON (focus plan): one video for all products in the group ──────────
+  // A group set to "Buying guide" turns its 2-5 product links into ONE "Top N" (or "A vs B") video:
+  // countdown script, each product shown (with its rank badge) while it is discussed, every product's
+  // link in the description, uploaded to the niche channel most of the products belong to.
+  const processGuideGroup = async (group: BatchGroup, items: BatchItem[], groupDirHandle: any, multiGroupMode: boolean) => {
+    const setAll = (patch: Partial<BatchItem>) => items.forEach(it => updateItem(group.id, it.id, patch));
+    let audioUrl = '';
+    try {
+      if (items.length < 2 || items.length > 5) throw new Error(`A buying guide needs 2 to 5 product links in the group (it has ${items.length}).`);
+
+      // 1. Scrape every product (best pick first: the group's order is the ranking, #1 = first link).
+      const products: GuideProduct[] = [];
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        setAll({ status: 'scraping', error: undefined, phase: `Guide: reading product ${i + 1}/${items.length}...` });
+        let sd: any = null;
+        for (let attempt = 0; attempt <= 2 && !sd; attempt++) {
+          if (attempt > 0) await new Promise(r => setTimeout(r, 3000 * attempt));
+          const res = await fetch('/api/scrape', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: it.amazonUrl, apiKey: scrapingBeeKey, scraperProvider, extraWait: attempt > 0 ? 5000 : undefined }),
+          });
+          const j = await res.json().catch(() => ({}));
+          if (res.ok && (j.mainImages || []).length > 0) sd = j;
+          else if (attempt === 2) throw new Error(`Product ${i + 1}: ${j.error || 'no images found on the Amazon page'}`);
+        }
+        const imgs: string[] = (sd.mainImages || [])
+          .map((im: any) => (typeof im === 'string' ? im : im?.src))
+          .filter(Boolean)
+          .map((src: string) => (src.startsWith('data:') ? src : cleanAmazonImageUrl(src)))
+          .slice(0, 4);
+        products.push(toGuideProduct(sd, it.amazonUrl, (it.affiliateLink || '').trim() || undefined, imgs));
+      }
+      const topic = buildGuideTopic(products);
+      console.log(`[Guide] ${topic.title} (${products.map(p => p.name).join(', ')})`);
+
+      // 2. Channel: the group's channel if chosen, otherwise the niche most products belong to.
+      const explicit = Boolean(group.targetChannelId && group.targetChannelId !== 'all-channels' && group.targetChannelId !== 'all');
+      const pool = explicit
+        ? channels.filter(c => c.id === group.targetChannelId || c.channelId === group.targetChannelId)
+        : channels.filter(c => !c.paused);
+      const votes = new Map<string, { n: number; persona: ChannelPersona; name: string }>();
+      for (const p of products) {
+        const r = routeProductToChannels(p.data.title, { price: p.price }, pool, { explicitChannel: explicit });
+        const e = r.eligibleChannels[0];
+        if (!e) continue;
+        const v = votes.get(e.id) || { n: 0, persona: e.persona, name: e.name };
+        v.n++;
+        votes.set(e.id, v);
+      }
+      const winner = [...votes.entries()].sort((a, b) => b[1].n - a[1].n)[0];
+      if (!winner) throw new Error('None of these products fits a focus channel niche. Use products from one niche, or choose a channel for the group.');
+      const [chKey, { persona, name: chName }] = winner;
+
+      // 3. Script + voiceover fitted to 6-8 minutes (outro only: guides open straight on the hook).
+      const outroSrc = group.outroVideo || `/api/channels/${chKey}/assets/outro`;
+      const outroDur = await getMediaDurationSafe(outroSrc, 20000);
+      setAll({ status: 'generating_audio', phase: `Guide → ${chName}: writing script...` });
+      const fitted = await generateFittedScriptAndAudio({
+        provider: aiProvider,
+        data: buildGuideData(products, topic),
+        contentType: 'guide',
+        voice: persona.recommendedVoice || 'en-US-AndrewMultilingualNeural',
+        personaRate: persona.rateAdjust,
+        persona,
+        extraSeconds: outroDur || 0,
+        writer: (words) => writeGuideScript(aiProvider, products, topic, words, persona),
+        cta: guideCta(topic, products.length),
+        onPhase: (p) => setAll({ phase: `Guide → ${chName}: ${p}` }),
+      });
+      registerScriptSections(fitted.script.sections);
+      audioUrl = URL.createObjectURL(fitted.audioBlob);
+      const audioSeconds = await getAudioBlobDuration(fitted.audioBlob);
+
+      // 4. Segments (which product is on screen when), chapters and metadata.
+      const segments = buildGuideSegments(fitted.script.sections, products, audioSeconds, topic);
+      const chapters = buildGuideChapters(segments, products);
+      const meta = buildGuideMetadata(products, topic, chapters, chName);
+      const offsets: number[] = [];
+      let acc = 0;
+      for (const p of products) { offsets.push(acc); acc += p.images.length; }
+      const allImages = products.flatMap(p => p.images.map(src => ({ src, alt: p.name })));
+      const longform = {
+        sections: fitted.script.sections,
+        segments: segments.map(s => ({
+          start: s.startSec,
+          end: s.endSec,
+          rank: s.rank || undefined,
+          title: s.rank ? products[s.product].name : undefined,
+          // Show only this product's images while it is discussed (renderer field; ignored if unsupported).
+          imageRange: { from: offsets[s.product], to: offsets[s.product] + products[s.product].images.length },
+        })),
+      };
+
+      // 5. Thumbnail (best pick's photo + topic) and render.
+      setAll({ status: 'generating_metadata', phase: `Guide → ${chName}: thumbnail...` });
+      let thumbnailBlob: Blob | null = null;
+      try {
+        thumbnailBlob = await generateThumbnailBlob({
+          productTitle: topic.title,
+          imageSrc: products[0].images[0],
+          imageCandidates: products.flatMap(p => p.images),
+          extraImageSrcs: products.slice(1, 3).map(p => p.images[0]).filter(Boolean),
+          lines: topic.kind === 'top'
+            ? [`TOP ${products.length}`, topic.priceCap ? `UNDER $${topic.priceCap}` : 'WHICH ONE?']
+            : ['VS', 'WHICH ONE?'],
+          specs: [],
+          bullets: [],
+          price: '',
+          channelName: chName,
+          layout: 'reaction',
+        });
+      } catch (e) {
+        console.warn('[Guide] thumbnail warning:', e);
+      }
+
+      setAll({ status: 'rendering', phase: `Guide → ${chName}: rendering...` });
+      const dna = generateContentDNA(topic.title);
+      const renderFn = group.exportMethod === 'cpu' ? renderVideoWebCodecs : renderVideoBlob;
+      const videoBlob = await (renderFn as any)(
+        allImages,
+        audioUrl,
+        null,
+        outroSrc,
+        group.bgMusic || `/api/channels/${chKey}/assets/bg-music`,
+        (progress: number, phase: string) => setAll({ progress: Math.min(99, Math.round(progress)), phase: `Guide → ${chName}: ${phase}` }),
+        videoFormat,
+        null,
+        [],
+        group.showSocialOverlay,
+        chName,
+        group.showQRCode,
+        (products[0].affiliateLink || products[0].amazonUrl),
+        undefined,
+        persona.thumbScheme ?? dna.themeIndex,
+        dna.ctaVariant,
+        dna.overlayLayout,
+        30,
+        group.bgMusicVolume ?? 0.20,
+        longform,
+      );
+      if (!videoBlob) throw new Error('Render failed for the buying guide.');
+
+      // 6. Save, then upload (no product ASIN: a guide never blocks a product's own review).
+      setAll({ status: 'saving', phase: `Guide → ${chName}: saving...` });
+      const safeGroupName = group.name.replace(/[^a-zA-Z0-9_\-\s]/gi, '_').trim();
+      const prefix = `${multiGroupMode ? `${safeGroupName}_` : ''}${topic.title.replace(/[^a-z0-9]/gi, '_').slice(0, 50)}_${chKey}`;
+      const ext = videoBlob.type.includes('mp4') ? 'mp4' : 'webm';
+      const fullText = `TITLE:\n${meta.title}\n\nDESCRIPTION:\n${meta.description}\n\n📌 PINNED COMMENT:\n${meta.pinnedComment}\n\nTAGS:\n${meta.tags.join(', ')}`;
+      await saveFilesSafely({
+        dir: groupDirHandle,
+        recreate: async () => null,
+        downloadPrefix: '',
+        files: [
+          { name: `${prefix}.${ext}`, data: videoBlob },
+          { name: `${prefix}_metadata.txt`, data: fullText },
+          { name: `${prefix}_description.txt`, data: meta.description },
+          ...(thumbnailBlob ? [{ name: `${prefix}_thumb.jpg`, data: thumbnailBlob }] : []),
+        ],
+      });
+
+      if (group.autoUploadToYouTube) {
+        setAll({ status: 'uploading_youtube', phase: `Guide → uploading to ${chName}...` });
+        const up = await uploadVideoToYouTube({
+          channelIdOrAlias: chKey,
+          videoBlob,
+          thumbnailBlob: thumbnailBlob || undefined,
+          title: meta.title,
+          description: meta.description,
+          pinnedComment: meta.pinnedComment,
+          tags: meta.tags,
+          privacyStatus: 'public',
+          allowDuplicate: false,
+          videoKind: 'long',
+          categoryId: youtubeCategoryFor(topic.kind === 'versus' ? 'comparison' : 'guide'),
+          playlistTitle: `${topic.typePlural} Buying Guides`,
+          onProgress: (pct) => setAll({ phase: `Guide → ${chName} (${pct}%)` }),
+        });
+        if (up.success && up.videoUrl) {
+          setAll({ status: 'completed', uploadedVideoUrl: up.videoUrl, uploadedVideoUrls: [{ channelName: chName, videoUrl: up.videoUrl }], phase: up.publishAt ? `Scheduled for ${new Date(up.publishAt).toLocaleString()}` : 'Uploaded' });
+        } else if (up.queued) {
+          setAll({ status: 'completed', phase: `Queued: ${up.error}` });
+        } else {
+          setAll({ status: 'error', error: `Guide saved locally, but the YouTube upload failed: ${up.error}` });
+        }
+      } else {
+        setAll({ status: 'completed', phase: 'Guide saved' });
+      }
+    } catch (err: any) {
+      console.error('[Guide] error:', err);
+      setAll({ status: 'error', error: err?.message || 'Buying guide failed' });
+    } finally {
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
     }
   };
 
@@ -2053,9 +2271,15 @@ export default function BatchMode({
     const claimedIds = new Set<string>();
 
     // Atomic task claimer: Finds the next unworked idle item across all groups
-    const claimNextItem = (): { group: BatchGroup; item: BatchItem; index: number } | null => {
+    const claimNextItem = (): { group: BatchGroup; item: BatchItem; index: number; guideItems?: BatchItem[] } | null => {
       for (const group of groupsRef.current) {
         const validItems = group.items.filter(i => i.amazonUrl.trim() !== '');
+        if (group.videoType === 'guide') {
+          const idle = validItems.filter(i => i.status === 'idle' && !claimedIds.has(i.id));
+          if (idle.length === 0) continue;
+          idle.forEach(i => { claimedIds.add(i.id); updateItem(group.id, i.id, { status: 'scraping', error: undefined }); });
+          return { group, item: idle[0], index: 1, guideItems: idle };
+        }
         for (let i = 0; i < validItems.length; i++) {
           const itm = validItems[i];
           if (itm.status === 'idle' && !claimedIds.has(itm.id)) {
@@ -2122,7 +2346,8 @@ export default function BatchMode({
           const multiGroupMode = groupsRef.current.filter(g => g.items.some(i => i.amazonUrl.trim() !== '')).length > 1;
 
           try {
-            await processItem(group, item, index, groupDirHandle, multiGroupMode);
+            if (nextWork.guideItems) await processGuideGroup(group, nextWork.guideItems, groupDirHandle, multiGroupMode);
+            else await processItem(group, item, index, groupDirHandle, multiGroupMode);
           } catch (err: any) {
             console.error(`[Batch Worker ${workerId}] Item ${item.id} processing error:`, err);
             updateItem(group.id, item.id, { status: 'error', error: err.message || 'Processing failed' });
@@ -2327,8 +2552,9 @@ export default function BatchMode({
           </div>
         </div>
 
+        <ChannelAnalyticsPanel />
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-3 gap-3">
-          {channels.map((ch) => {
+          {[...channels].sort((a, b) => Number(Boolean(a.paused)) - Number(Boolean(b.paused))).map((ch) => {
             const isExpired = ch.status === 'expired';
             const isConnected = ch.isConnected && !isExpired;
 
@@ -2345,7 +2571,7 @@ export default function BatchMode({
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex flex-col min-w-0">
-                    <span className="text-xs font-bold text-zinc-100 truncate" title={ch.name}>{ch.name}</span>
+                    <span className="text-xs font-bold text-zinc-100 truncate" title={ch.name}>{ch.name}{ch.paused && <span className="ml-1.5 text-[9px] font-semibold uppercase text-zinc-400 bg-zinc-700/60 px-1.5 py-0.5 rounded">Paused</span>}</span>
                     <span className="text-[10px] text-zinc-400 font-mono truncate">{ch.targetCategory || ch.id}</span>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
@@ -2770,8 +2996,17 @@ export default function BatchMode({
                               }}
                               className="w-full px-3 py-1.5 bg-zinc-900/90 border border-zinc-700/80 rounded-lg text-xs text-white focus:ring-1 focus:ring-indigo-500 outline-none font-semibold"
                             >
-                              <option value="standard">Standard (4 min: 3:45–4:05)</option>
+                              <option value="standard">Standard (4 min: 3:30–4:00)</option>
                               <option value="long">Long-Form (6:15–7:00)</option>
+                            </select>
+                            <select
+                              value={group.videoType || 'review'}
+                              onChange={(e) => updateGroup(group.id, { videoType: e.target.value as 'review' | 'guide' })}
+                              className="mt-1.5 w-full px-3 py-1.5 bg-zinc-900/90 border border-zinc-700/80 rounded-lg text-xs text-white focus:ring-1 focus:ring-indigo-500 outline-none font-semibold"
+                              title="Buying guide: the 2-5 links in this group become ONE 'Top N' (or 'A vs B' for 2) video. Put the best pick first."
+                            >
+                              <option value="review">One review per product</option>
+                              <option value="guide">Buying guide: Top N / A vs B (2–5 links, best first)</option>
                             </select>
                           </div>
 

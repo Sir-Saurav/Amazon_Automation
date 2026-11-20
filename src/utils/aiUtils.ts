@@ -2378,41 +2378,121 @@ const META_FALSE_CLAIMS = /\b(tested|testing|hands[\s-]?on|i bought|we bought|af
 const META_HYPE = /\b(insane|mind[\s-]?blowing|shocking|unbelievable|game[\s-]?changer|must[\s-]?have|perfect|best ever|you won'?t believe)\b/gi;
 const EMOJI_RE = /[\u{1F000}-\u{1FFFF}\u{2600}-\u{27BF}\u{FE0F}]/gu;
 
+// Words that describe a product type or a marketing claim, never a model. A name made only of a brand
+// plus these words ("HP Laptop Computer", "Laptop Computer New") is not something anyone searches for.
+const GENERIC_NAME_WORDS = new Set(('new newest latest upgraded premium edition model version gen generation business student students home office '
+  + 'gaming laptop laptops computer computers notebook pc desktop tablet earbuds earbud headphones headphone speaker speakers monitor display '
+  + 'touchscreen touch screen portable wireless bluetooth smart mini pro plus ultra lite slim essential ai fhd hd uhd 4k inch with and for the '
+  + 'windows chromebook watch smartwatch charger power bank camera webcam microphone mic review traditional light audio gear device product '
+  + 'accessories accessory screen phone tv sound system kit set pack bundle').split(' '));
+const TYPE_NOUNS = new Set('laptop laptops computer notebook monitor tablet earbuds headphones speaker speakers watch inch screen display tv phone camera'.split(' '));
+
+/** Remove model years and marketing words that make names unsearchable ("Apple 2025 MacBook Air" -> "Apple MacBook Air"). */
+export function cleanProductName(name: string): string {
+  const cleaned = String(name || '')
+    .replace(/\b(?:19|20)\d{2}\b/g, ' ')
+    .replace(/\b(?:newest|latest|upgraded|new)\b/gi, ' ')
+    .replace(/\s+/g, ' ').trim();
+  return cleaned || String(name || '').trim();
+}
+
+/** True when the name has no real model identifier beyond the brand ("HP 2027", "Laptop Computer New", "15 Laptop AI"). */
+export function isGenericProductName(name: string): boolean {
+  const words = cleanProductName(name).split(/\s+/).filter(Boolean);
+  if (words.length < 2) return true;
+  const rest = words.slice(1);
+  // "Pro 16", "Charge 6", "Slim 3": a word followed by a bare number is a model name.
+  for (let i = 0; i < rest.length - 1; i++) {
+    if (/^[a-z]{2,}$/i.test(rest[i]) && !TYPE_NOUNS.has(rest[i].toLowerCase()) && !/^(in|gb|tb)$/i.test(rest[i]) && /^\d{1,4}[a-z]?$/i.test(rest[i + 1])) return false;
+  }
+  const modelish = rest.some(w => {
+    const lw = w.toLowerCase().replace(/[^a-z0-9+\-]/g, '');
+    if (!lw || GENERIC_NAME_WORDS.has(lw)) return false;
+    if (/^\d+(?:\.\d+)?-?(?:inch|in|"|gb|tb|mah|w|hz|hour|h)?$/.test(lw)) return false; // a bare size/spec is not a model
+    return true;
+  });
+  return !modelish || GENERIC_NAME_WORDS.has(words[0].toLowerCase()) || /^\d/.test(words[0]);
+}
+
+/** Searchable stand-in for an unbranded/generic listing: brand + one key spec + type, e.g. "HP 17.3-inch Laptop". */
+export function describeGenericProduct(productTitle: string, productType?: string): string {
+  const t = String(productTitle || '');
+  const brandRaw = t.trim().split(/\s+/)[0] || '';
+  const brand = /^[A-Za-z][A-Za-z\-]{1,}$/.test(brandRaw) && !GENERIC_NAME_WORDS.has(brandRaw.toLowerCase()) ? brandRaw : '';
+  const size = t.match(/(\d{1,2}(?:\.\d)?)\s*(?:-|\s)?(?:inch|in\b|"|”|'')/i);
+  const chip = t.match(/\b(Core\s?(?:Ultra\s?)?[i]?\d{1,2}|Ryzen\s?\d|Celeron|Pentium|N\d{3,4}|M[1-5](?:\s?(?:Pro|Max))?|Snapdragon(?:\s?X)?)\b/i);
+  const cap = t.match(/\b(\d{1,3}(?:,\d{3})*\s?mAh|\d{2,3}\s?W)\b/i);
+  const hours = t.match(/\b(\d{1,3})\s?(?:H|Hrs?|Hours?)\b(?:\s*(?:Playtime|Battery))?/i);
+  const spec = size ? `${size[1]}-inch` : chip ? chip[1].replace(/\s+/g, ' ') : cap ? cap[1].replace(/\s+/g, '') : hours ? `${hours[1]}-Hour` : '';
+  const TYPE_WORDS: [RegExp, string][] = [
+    [/\bchromebook/i, 'Chromebook'], [/\b(?:gaming\s)?laptop|\bnotebook/i, 'Laptop'], [/\bmini\s?pc\b/i, 'Mini PC'], [/\bportable monitor/i, 'Portable Monitor'],
+    [/\bmonitor\b/i, 'Monitor'], [/\bearbuds?\b/i, 'Earbuds'], [/\bheadphones?\b/i, 'Headphones'], [/\bsoundbar/i, 'Soundbar'], [/\bspeakers?\b/i, 'Speaker'],
+    [/\bpower bank|portable charger/i, 'Power Bank'], [/\bsmart\s?watch/i, 'Smartwatch'], [/\btablet\b/i, 'Tablet'], [/\bwebcam/i, 'Webcam'],
+    [/\bmicrophone/i, 'Microphone'], [/\bdrone/i, 'Drone'], [/\bprinter/i, 'Printer'], [/\bprojector/i, 'Projector'], [/\bdesktop|\btower\b/i, 'Desktop PC'],
+  ];
+  const fromTitle = TYPE_WORDS.map(([re, w]) => ({ w, i: t.search(re) })).filter(x => x.i >= 0).sort((a, b) => a.i - b.i)[0]?.w;
+  const type = (fromTitle || productType || getCategoryBlueprint(productTitle).spokenNoun || 'gadget').replace(/gadget/i, '').trim() || 'Gadget';
+  const typeTitle = type.replace(/\b\w/g, c => c.toUpperCase());
+  return (brand ? [brand, spec, typeTitle] : [spec, typeTitle]).filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+}
+
 /** Short, searchable product name: "Denon Home 350", "Lenovo IdeaPad Slim 3". */
-export function getSeoProductName(productTitle: string): string {
+export function getSeoProductName(rawTitle: string): string {
+  // Model years and "New" in Amazon titles ("Apple 2025 MacBook Air", "Sceptre New 27-inch") hide the real name.
+  const productTitle = cleanProductName(rawTitle);
   const spoken = buildSpokenName(productTitle).replace(/^(the|this)\s+/i, '').trim();
   const generic = /^this\s/i.test(buildSpokenName(productTitle)) || spoken.split(/\s+/).length < 2;
   const name = generic ? (extractShortProductName(productTitle) || spoken) : spoken;
-  return name.replace(/\s+/g, ' ').trim() || productTitle.split(/[,|(]/)[0].trim().slice(0, 40);
+  const cleaned = cleanProductName(name.replace(/\s+/g, ' ').trim() || productTitle.split(/[,|(]/)[0].trim().slice(0, 40));
+  return isGenericProductName(cleaned) ? describeGenericProduct(rawTitle) : cleaned;
 }
 
-/** Title rules YouTube rewards: name in the first ~40 chars, <= 70 chars, no false claims. */
+/** Title rules YouTube rewards: name first, <= 60 chars, no false claims, no rewritten model years. */
 export function sanitizeSeoTitle(raw: string, productName: string, productType: string): string {
-  const year = new Date().getFullYear();
-  const fallback = `${productName} Review: Is This ${productType ? productType.replace(/\b\w/g, c => c.toUpperCase()) : 'Upgrade'} Worth It in ${year}?`;
+  const MAX = 60;
+  // Varied fallbacks (one identical "Worth It in 2026?" pattern on every video reads as templated spam).
+  const endings = ['Who Should Buy It?', 'Buy or Skip?', 'Pros, Cons and Verdict', 'Is It Right for You?', 'What You Need to Know'];
+  let h = 0; for (const ch of productName) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  const pickFallback = () => {
+    for (let i = 0; i < endings.length; i++) {
+      const f = `${productName} Review: ${endings[(h + i) % endings.length]}`;
+      if (f.length <= MAX) return f;
+    }
+    return `${productName} Review`.slice(0, MAX);
+  };
+  const fallback = pickFallback();
+  void productType;
+  // Years are left exactly as written: "Apple 2025 MacBook Air" must never become "Apple 2026".
+  const thisYear = new Date().getFullYear();
   let t = (raw || '').replace(EMOJI_RE, '').replace(/["“”]/g, '').replace(/\s+/g, ' ').trim()
-    .replace(/\b20(?:1\d|2\d)\b/g, (y) => (Number(y) < year ? String(year) : y)); // never ship a stale year
+    // A past year as a time phrase ("... in 2025?") is dropped, never rewritten; model years stay untouched.
+    .replace(/\s*\b(?:in|for)\s+((?:19|20)\d{2})\b/gi, (m, y) => (Number(y) < thisYear ? '' : m))
+    .replace(/\s+([?!.,])/g, '$1').trim();
   // A title that needs scrubbing (fake testing, hype, prices, shouting) is rewritten from scratch:
   // deleting words out of it leaves broken fragments.
   const shouting = (t.match(/\b[A-Z]{4,}\b/g) || []).filter(w => !productName.toUpperCase().includes(w)).length > 1;
   if (!t || new RegExp(META_FALSE_CLAIMS.source, 'i').test(t) || new RegExp(META_HYPE.source, 'i').test(t) || /\$\s*\d|!!/.test(t) || shouting) {
-    return fallback.length <= 70 ? fallback : `${productName} Review: Worth It in ${year}?`;
+    return fallback;
   }
   const esc = productName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const pos = t.toLowerCase().indexOf(productName.toLowerCase());
   // Keyword in the first 40 characters is what matters; keep the AI's grammar when it already is.
-  if (pos === -1) t = `${productName} Review: ${t}`;
-  else if (pos > 40) return fallback.length <= 70 ? fallback : `${productName} Review: Worth It in ${year}?`;
+  if (pos === -1) {
+    // The AI kept a model year the short name dropped ("Apple 2025 MacBook Air Review"): use the cleaned form.
+    const c = cleanProductName(t).replace(/\s+([:?,])/g, '$1');
+    if (c.toLowerCase().startsWith(productName.toLowerCase())) t = c;
+    else return fallback;
+  } else if (pos > 0) return fallback;
   void esc;
-  if (t.length > 70) {
+  if (t.length > MAX) {
     // Cut only at a natural break (": - | , ?") so the title still reads as a phrase.
     let cut = -1;
-    for (let i = Math.min(70, t.length) - 1; i >= 35; i--) {
+    for (let i = Math.min(MAX, t.length) - 1; i >= 30; i--) {
       if (/[:\-–|,?]/.test(t[i])) { cut = t[i] === '?' ? i + 1 : i; break; }
     }
     t = cut > 0 ? t.slice(0, cut).replace(/[\s:\-–|,]+$/, '') : fallback;
   }
-  if (t.length < 25 || t.length > 70) t = fallback.length <= 70 ? fallback : `${productName} Review: Worth It in ${year}?`;
+  if (t.length < 25 || t.length > MAX) t = fallback;
   return t;
 }
 
@@ -2428,11 +2508,10 @@ export function buildSeoTags(aiPhrases: string[], productName: string, brand: st
     brand ? `${brand.toLowerCase()} ${type || 'review'}`.trim() : '',
     type ? `best ${type} ${year}` : '',
     type ? `${type} review` : '',
-    `${nameLower} worth it`,
   ];
   const nameTokens = new Set(nameLower.split(/\s+/));
   const brandLower = (brand || '').toLowerCase();
-  const clean = (t: string) => t.toLowerCase().replace(/\b20(?:1\d|2\d)\b/g, (y) => (Number(y) < year ? String(year) : y)) // stale "best x 2024".replace(/^#/, '').replace(/["'`]/g, '').replace(/[^a-z0-9+.\- ]/g, ' ').replace(/\s+/g, ' ').trim();
+  const clean = (t: string) => t.toLowerCase().replace(/^#/, '').replace(/["'`]/g, '').replace(/[^a-z0-9+.\- ]/g, ' ').replace(/\s+/g, ' ').trim();
   const out: string[] = [];
   const seen = new Set<string>();
   const push = (raw: string) => {
@@ -2459,7 +2538,7 @@ export function buildSeoTags(aiPhrases: string[], productName: string, brand: st
     result.push(t);
     total += cost;
   }
-  return result.slice(0, 30);
+  return result.slice(0, 12);
 }
 
 function toHashtag(s: string): string {
@@ -2503,11 +2582,11 @@ ${channelPersona?.titleGuidance ? `CHANNEL TITLE NOTES: ${channelPersona.titleGu
 Return ONE JSON object:
 {
   "product_type": "what it is in 1-3 plain search words, e.g. smart speaker, gaming laptop, security camera",
-  "title": "50-68 characters. Start with \\"${productName}\\". Include the word Review or a buyer question. Add one concrete hook from the facts (a number, a use case, or the main trade-off). No emojis, no prices, no ALL CAPS, never claim testing or hands-on use.",
+  "title": "45-60 characters. Start with \\"${productName}\\" exactly as written (keep any year in it unchanged). Include the word Review or a buyer question. Add one concrete hook from the facts (a number, a use case, or the main trade-off). No emojis, no prices, no ALL CAPS, never claim testing or hands-on use.",
   "intro": "2 sentences, max 300 characters total. The first sentence contains \\"${productName}\\" and the product type and says what the viewer will learn (this is the search snippet).",
   "key_points": ["4 to 6 short factual points from FACTS, each under 90 characters, plain words"],
   "who_its_for": "one sentence naming the buyer it suits and who should skip it",
-  "search_phrases": ["15 to 20 phrases real shoppers type into YouTube search, lowercase, 2-5 words each, with spaces between words, e.g. \\"${productName.toLowerCase()} review\\", \\"best <product type> ${year}\\", \\"${productName.toLowerCase()} vs <real competitor type>\\", \\"<product type> for <use case>\\""],
+  "search_phrases": ["8 to 12 phrases real shoppers type into YouTube search, lowercase, 2-5 words each, with spaces between words, e.g. \\"${productName.toLowerCase()} review\\", \\"best <product type> ${year}\\", \\"${productName.toLowerCase()} vs <real competitor type>\\", \\"<product type> for <use case>\\""],
   "verdict": "one sentence: who should buy it and why, no hype",
   "comment_question": "one short question that invites viewers to comment about how they would use this product"
 }

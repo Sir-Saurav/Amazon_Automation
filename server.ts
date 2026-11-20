@@ -157,6 +157,10 @@ export interface YouTubeChannelRecord {
   uploadBlockCount?: number;
   statusMessage?: string;
   tokens?: any;
+  /** Focus plan: a paused channel gets no uploads at all (nothing is queued for it). */
+  paused?: boolean;
+  /** Niche playlists created on this channel, by playlist title -> playlist id. */
+  playlistIds?: Record<string, string>;
 }
 
 const CHANNELS_FILE = path.resolve(process.cwd(), 'youtube_channels.json');
@@ -208,6 +212,11 @@ export interface UploadHistoryRecord {
   videoId: string;
   videoUrl: string;
   uploadedAt: string;
+  /** 'long' or 'short' (older records have none and count as long). */
+  kind?: 'long' | 'short';
+  asin?: string;
+  /** Scheduled public time (ISO) when the video was uploaded private + publishAt. */
+  publishAt?: string;
 }
 
 function loadUploadHistory(): UploadHistoryRecord[] {
@@ -223,7 +232,7 @@ function loadUploadHistory(): UploadHistoryRecord[] {
 
 function saveUploadHistory(history: UploadHistoryRecord[]): void {
   try {
-    const trimmed = history.slice(-1000);
+    const trimmed = history.slice(-6000);
     fs.writeFileSync(UPLOAD_HISTORY_FILE, JSON.stringify(trimmed, null, 2), 'utf8');
   } catch (err) {
     console.error('saveUploadHistory error:', err);
@@ -441,8 +450,38 @@ async function processPendingComments(): Promise<void> {
 // for it while blocked, keep the rendered video on disk, and upload it automatically afterwards.
 const PENDING_UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'pending_uploads');
 const PENDING_UPLOADS_FILE = path.join(PENDING_UPLOADS_DIR, 'queue.json');
-// Optional self-imposed cap per channel per rolling 24h. OFF by default (0): YouTube decides.
-const SAFE_DAILY_UPLOADS = Math.max(0, Number(process.env.YOUTUBE_SAFE_DAILY_UPLOADS) || 0);
+// Self-imposed caps per channel per rolling 24h (focus plan: 3 long videos + 3 Shorts a day).
+// YOUTUBE_SAFE_DAILY_UPLOADS is the overall cap (default 6); long and Short have their own caps.
+const SAFE_DAILY_UPLOADS = Math.max(0, Number(process.env.YOUTUBE_SAFE_DAILY_UPLOADS ?? 6) || 0);
+const DAILY_LONG_UPLOADS = Math.max(0, Number(process.env.YOUTUBE_DAILY_LONG_UPLOADS ?? 3) || 0);
+const DAILY_SHORT_UPLOADS = Math.max(0, Number(process.env.YOUTUBE_DAILY_SHORT_UPLOADS ?? 3) || 0);
+/** Same product never goes to two channels (or twice to one channel as the same kind) within this window. */
+const PRODUCT_REPEAT_DAYS = Math.max(0, Number(process.env.YOUTUBE_PRODUCT_REPEAT_DAYS ?? 60) || 0);
+type VideoKind = 'long' | 'short';
+function normalizeVideoKind(v: unknown, title?: string): VideoKind {
+  const s = String(v || '').toLowerCase();
+  if (s === 'short' || s === 'shorts') return 'short';
+  if (s === 'long') return 'long';
+  return /#shorts?\b/i.test(String(title || '')) ? 'short' : 'long';
+}
+/** Amazon ASIN from an explicit value or any Amazon product URL. */
+function extractAsin(asin?: unknown, url?: unknown): string {
+  const a = String(asin || '').trim().toUpperCase();
+  if (/^[A-Z0-9]{10}$/.test(a)) return a;
+  const m = String(url || '').match(/(?:\/dp\/|\/gp\/product\/|\/product\/|asin=)([A-Z0-9]{10})/i);
+  return m ? m[1].toUpperCase() : '';
+}
+/** Earlier upload of the same product that this upload would repeat (other channel, or same channel + same kind). */
+function findProductRepeat(channelId: string, asin: string, kind: VideoKind): UploadHistoryRecord | undefined {
+  if (!asin || PRODUCT_REPEAT_DAYS <= 0) return undefined;
+  const since = Date.now() - PRODUCT_REPEAT_DAYS * 24 * 3600_000;
+  return loadUploadHistory().find(h => {
+    const hAsin = h.asin || extractAsin('', h.amazonUrl || h.cleanAmazonUrl);
+    if (hAsin !== asin || Date.parse(h.uploadedAt) < since) return false;
+    if (h.channelId !== channelId) return true;
+    return (h.kind || 'long') === kind;
+  });
+}
 // After YouTube refuses, retry ONE saved video after 2h, then 3h, 4h, at most 6h (not day-long pauses).
 const UPLOAD_RETRY_HOURS = [2, 3, 4, 6];
 interface PendingUpload {
@@ -469,22 +508,100 @@ function uploadsInLast24h(channel: YouTubeChannelRecord): number {
   const now = Date.now();
   return loadUploadHistory().filter(h => (h.channelId === channel.id || h.channelId === channel.channelId) && now - Date.parse(h.uploadedAt) < 24 * 3600_000).length;
 }
-/** Why this channel must not upload right now (or null if it may). */
-function uploadHoldReason(channel: YouTubeChannelRecord): { until: number; reason: string } | null {
+/** Why this channel must not upload right now (or null if it may). Pass `kind` to apply that kind's cap;
+ *  without it the channel counts as held only when every cap is full. */
+function uploadHoldReason(channel: YouTubeChannelRecord, kind?: VideoKind): { until: number; reason: string } | null {
   const now = Date.now();
+  if (channel.paused) {
+    return { until: now + 365 * 24 * 3600_000, reason: 'channel paused (not one of the focus channels)' };
+  }
   if (channel.tokensChannelId && channel.channelId && channel.tokensChannelId !== channel.channelId) {
     return { until: now + 365 * 24 * 3600_000, reason: `login belongs to "${channel.tokensChannelTitle || channel.tokensChannelId}": Re-auth and choose ${channel.name}` };
   }
   if (channel.uploadBlockedUntil && channel.uploadBlockedUntil > now) {
     return { until: channel.uploadBlockedUntil, reason: 'YouTube upload limit' };
   }
-  const recent = loadUploadHistory()
-    .filter(h => (h.channelId === channel.id || h.channelId === channel.channelId) && now - Date.parse(h.uploadedAt) < 24 * 3600_000)
-    .map(h => Date.parse(h.uploadedAt)).sort((a, b) => a - b);
-  if (SAFE_DAILY_UPLOADS > 0 && recent.length >= SAFE_DAILY_UPLOADS) {
-    return { until: recent[recent.length - SAFE_DAILY_UPLOADS] + 24 * 3600_000 + 60_000, reason: `safety cap of ${SAFE_DAILY_UPLOADS} uploads per 24h` };
-  }
+  const recentRecs = loadUploadHistory()
+    .filter(h => (h.channelId === channel.id || h.channelId === channel.channelId) && now - Date.parse(h.uploadedAt) < 24 * 3600_000);
+  const capHold = (times: number[], cap: number, label: string) => {
+    if (cap <= 0 || times.length < cap) return null;
+    const sorted = [...times].sort((a, b) => a - b);
+    return { until: sorted[sorted.length - cap] + 24 * 3600_000 + 60_000, reason: `cap of ${cap} ${label} per 24h` };
+  };
+  const overall = capHold(recentRecs.map(h => Date.parse(h.uploadedAt)), SAFE_DAILY_UPLOADS, 'uploads');
+  if (overall) return overall;
+  const longs = recentRecs.filter(h => (h.kind || 'long') === 'long').map(h => Date.parse(h.uploadedAt));
+  const shorts = recentRecs.filter(h => h.kind === 'short').map(h => Date.parse(h.uploadedAt));
+  const longHold = capHold(longs, DAILY_LONG_UPLOADS, 'long videos');
+  const shortHold = capHold(shorts, DAILY_SHORT_UPLOADS, 'Shorts');
+  if (kind === 'long') return longHold;
+  if (kind === 'short') return shortHold;
+  if (longHold && shortHold) return longHold.until < shortHold.until ? longHold : shortHold;
   return null;
+}
+
+// -- Publish schedule (focus plan) --------------------------------------------
+// Videos upload private with publishAt so each channel publishes on a steady rhythm instead of bursts.
+// Hours are US Eastern: long videos 09/14/19, Shorts 11/16/21 (env overrides, comma-separated hours).
+const PUBLISH_TZ = process.env.YOUTUBE_PUBLISH_TZ || 'America/New_York';
+const parseHours = (v: string | undefined, def: number[]) => {
+  const h = String(v || '').split(',').map(x => x.trim()).filter(Boolean).map(Number).filter(x => Number.isInteger(x) && x >= 0 && x <= 23);
+  return h.length ? h.sort((a, b) => a - b) : def;
+};
+const LONG_PUBLISH_HOURS = parseHours(process.env.YOUTUBE_LONG_PUBLISH_HOURS, [9, 14, 19]);
+const SHORT_PUBLISH_HOURS = parseHours(process.env.YOUTUBE_SHORT_PUBLISH_HOURS, [11, 16, 21]);
+const SCHEDULE_PUBLISHING = !/^(0|false|off|no)$/i.test(String(process.env.YOUTUBE_SCHEDULE_PUBLISHING ?? 'true'));
+/** UTC ms for a wall-clock hour in `tz` (handles daylight saving by measuring the zone offset at that instant). */
+export function zonedTimeToUtc(y: number, mo: number, d: number, h: number, tz: string): number {
+  const guess = Date.UTC(y, mo - 1, d, h, 0, 0);
+  const parts: Record<string, string> = {};
+  for (const p of new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).formatToParts(new Date(guess))) parts[p.type] = p.value;
+  const asZone = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour % 24, +parts.minute);
+  return guess - (asZone - guess);
+}
+/** Next free publish slot for this channel and kind, at least 20 minutes from now. */
+function nextPublishSlot(channelId: string, kind: VideoKind, now = Date.now()): Date {
+  const hours = kind === 'short' ? SHORT_PUBLISH_HOURS : LONG_PUBLISH_HOURS;
+  const taken = new Set(loadUploadHistory()
+    .filter(h => h.channelId === channelId && (h.kind || 'long') === kind && h.publishAt)
+    .map(h => Date.parse(h.publishAt!)));
+  const earliest = now + 20 * 60_000;
+  const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: PUBLISH_TZ, year: 'numeric', month: '2-digit', day: '2-digit' });
+  for (let day = 0; day < 30; day++) {
+    const [y, m, d] = fmt.format(new Date(now + day * 24 * 3600_000)).split('-').map(Number);
+    for (const h of hours) {
+      const t = zonedTimeToUtc(y, m, d, h, PUBLISH_TZ);
+      if (t >= earliest && !taken.has(t)) return new Date(t);
+    }
+  }
+  return new Date(earliest);
+}
+/** Find (or create) the channel's playlist with this title and add the video. Never fails the upload. */
+async function addVideoToPlaylist(youtube: any, channel: YouTubeChannelRecord, playlistTitle: string, videoId: string): Promise<void> {
+  const title = String(playlistTitle || '').replace(/[<>]/g, '').trim().slice(0, 140);
+  if (!title || !videoId) return;
+  try {
+    let playlistId = channel.playlistIds?.[title];
+    if (!playlistId) {
+      const mine = await youtube.playlists.list({ part: ['snippet'], mine: true, maxResults: 50 });
+      playlistId = mine.data.items?.find((p: any) => (p.snippet?.title || '').trim().toLowerCase() === title.toLowerCase())?.id;
+      if (!playlistId) {
+        const created = await youtube.playlists.insert({ part: ['snippet', 'status'], requestBody: { snippet: { title, description: `${title}: buying guides and reviews from ${channel.name}.` }, status: { privacyStatus: 'public' } } });
+        playlistId = created.data.id;
+      }
+      if (playlistId) {
+        const all = loadYouTubeChannels();
+        const cur = all.find(c => c.id === channel.id);
+        if (cur) { cur.playlistIds = { ...(cur.playlistIds || {}), [title]: playlistId }; saveYouTubeChannels(all); }
+        channel.playlistIds = { ...(channel.playlistIds || {}), [title]: playlistId };
+      }
+    }
+    if (!playlistId) return;
+    await youtube.playlistItems.insert({ part: ['snippet'], requestBody: { snippet: { playlistId, resourceId: { kind: 'youtube#video', videoId } } } });
+    console.log(`[YouTube API] Added ${videoId} to playlist "${title}" (${channel.name})`);
+  } catch (e: any) {
+    console.warn(`[YouTube API] Playlist "${title}" notice for ${channel.name}: ${e.response?.data?.error?.message || e.message}`);
+  }
 }
 function markUploadBlocked(channelId: string): number {
   const channels = loadYouTubeChannels();
@@ -533,7 +650,7 @@ function queuePendingUpload(channelId: string, fields: Record<string, any>, vide
     let thumbFile: string | undefined;
     if (thumb?.path && fs.existsSync(thumb.path)) { thumbFile = path.join(PENDING_UPLOADS_DIR, `${id}_thumb.jpg`); fs.copyFileSync(thumb.path, thumbFile); }
     const keep: Record<string, string> = {};
-    for (const k of ['channelId', 'title', 'description', 'privacyStatus', 'amazonUrl', 'pinnedComment', 'comment', 'tags', 'allowDuplicate']) {
+    for (const k of ['channelId', 'title', 'description', 'privacyStatus', 'amazonUrl', 'pinnedComment', 'comment', 'tags', 'allowDuplicate', 'videoKind', 'asin', 'categoryId', 'playlistTitle']) {
       if (fields[k] !== undefined && fields[k] !== null) keep[k] = typeof fields[k] === 'string' ? fields[k] : JSON.stringify(fields[k]);
     }
     const item: PendingUpload = { id, channelId, fields: keep, videoFile, videoName: `video.${ext}`, videoMime: ext === 'webm' ? 'video/webm' : 'video/mp4', thumbFile, createdAt: new Date().toISOString(), attempts: 0 };
@@ -559,7 +676,8 @@ async function processPendingUploads(): Promise<void> {
     for (const item of list) {
       if (doneChannels.has(item.channelId)) continue; // at most one upload per channel per run (spacing)
       const ch = channels.find(c => c.id === item.channelId);
-      if (!ch || uploadHoldReason(ch)) continue;
+      if (ch?.paused) { (item as any).done = true; continue; } // paused channels never upload
+      if (!ch || uploadHoldReason(ch, normalizeVideoKind(item.fields.videoKind, item.fields.title))) continue;
       if (!fs.existsSync(item.videoFile)) { (item as any).done = true; continue; }
       doneChannels.add(item.channelId);
       try {
@@ -4440,6 +4558,7 @@ async function startServer() {
         isQuotaExceeded,
         lastUploadDate: c.lastUploadDate || getTodayString(),
         hasOAuthConfig: hasConfig,
+        paused: Boolean(c.paused),
         isConnected,
         status,
         statusMessage,
@@ -4478,6 +4597,8 @@ async function startServer() {
         'https://www.googleapis.com/auth/youtube.readonly',
         'https://www.googleapis.com/auth/youtube.force-ssl',
         'https://www.googleapis.com/auth/userinfo.profile',
+        // Focus plan feedback loop: retention, click-through and subscribers per video.
+        'https://www.googleapis.com/auth/yt-analytics.readonly',
       ],
       state: channel ? channel.id : channelId,
     });
@@ -4506,6 +4627,165 @@ async function startServer() {
       state: `backup:${channel.id}:${provider.id}`,
     });
     return res.json({ success: true, authUrl, via: provider.name });
+  });
+
+  // ── Analytics feedback loop (focus plan) ─────────────────────────────────────────────────────
+  // Per-video views, average view %, thumbnail click-through and subscribers for the active channels,
+  // joined with our upload history (long/short, guide/review) into data/analytics.json. YouTube
+  // Analytics needs the yt-analytics.readonly permission (a one-time Re-auth); until a channel has
+  // it, public view/like counts from the Data API are used instead.
+  const ANALYTICS_FILE = path.resolve(process.cwd(), 'data', 'analytics.json');
+  type VideoStat = {
+    videoId: string; title: string; kind: 'long' | 'short'; videoType: 'guide' | 'comparison' | 'review';
+    publishedAt?: string; views: number; likes?: number; avgViewPct?: number; avgViewSec?: number;
+    impressions?: number; ctr?: number; subsGained?: number;
+  };
+  const classifyVideoType = (title: string): VideoStat['videoType'] =>
+    /\bvs\.?\b/i.test(title) ? 'comparison' : /^\d+\s+best\b|\bbest\b.*\bunder\s+\$/i.test(title) ? 'guide' : 'review';
+  const avg = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
+
+  async function refreshChannelAnalytics(channel: YouTubeChannelRecord): Promise<{ videos: VideoStat[]; source: string; error?: string }> {
+    const auth = getOAuth2Client(channel);
+    const history = loadUploadHistory().filter(h => h.channelId === channel.id && h.videoId);
+    const byId = new Map(history.map(h => [h.videoId, h]));
+    const end = new Date();
+    const start = new Date(end.getTime() - 28 * 24 * 3600_000);
+    const ymd = (d: Date) => d.toISOString().slice(0, 10);
+    const videos = new Map<string, VideoStat>();
+    const base = (id: string, title?: string): VideoStat => {
+      const h = byId.get(id);
+      const t = title || h?.title || id;
+      return { videoId: id, title: t, kind: (h?.kind || (/#shorts/i.test(t) ? 'short' : 'long')), videoType: classifyVideoType(t), publishedAt: h?.publishAt || h?.uploadedAt, views: 0 };
+    };
+    let source = 'analytics';
+    let error: string | undefined;
+    try {
+      const ya = google.youtubeAnalytics({ version: 'v2', auth });
+      const query = async (metrics: string) => ya.reports.query({
+        ids: 'channel==MINE', startDate: ymd(start), endDate: ymd(end), dimensions: 'video', sort: '-views', maxResults: 200, metrics,
+      });
+      let r: any;
+      try { r = await query('views,averageViewPercentage,averageViewDuration,subscribersGained,videoThumbnailImpressions,videoThumbnailImpressionsClickRate'); }
+      catch { r = await query('views,averageViewPercentage,averageViewDuration,subscribersGained'); }
+      const cols: string[] = (r.data.columnHeaders || []).map((c: any) => c.name);
+      for (const row of r.data.rows || []) {
+        const get = (n: string) => { const i = cols.indexOf(n); return i >= 0 ? Number(row[i]) : undefined; };
+        const id = String(row[cols.indexOf('video')]);
+        const v = base(id);
+        v.views = get('views') || 0;
+        v.avgViewPct = get('averageViewPercentage');
+        v.avgViewSec = get('averageViewDuration');
+        v.subsGained = get('subscribersGained');
+        v.impressions = get('videoThumbnailImpressions');
+        const ctr = get('videoThumbnailImpressionsClickRate');
+        v.ctr = ctr !== undefined ? ctr * (ctr <= 1 ? 100 : 1) : undefined;
+        videos.set(id, v);
+      }
+    } catch (e: any) {
+      source = 'public-stats';
+      const msg = String(e.message || e);
+      error = /has not been used|is disabled/i.test(msg)
+        ? 'Retention and click-through need the "YouTube Analytics API" turned on in this channel\'s Google Cloud project (APIs & Services > Library), then a Re-auth. Showing public view counts for now.'
+        : /insufficient|scope|forbidden|permission/i.test(msg) ? 'Re-auth this channel to allow YouTube Analytics (retention and click-through). Showing public view counts for now.'
+        : /invalid_grant/i.test(msg) ? 'Google login expired: Re-auth this channel.' : msg.slice(0, 200);
+    }
+    // Titles + public counts for our recent uploads (also fills videos Analytics has no rows for yet).
+    try {
+      const yt = google.youtube({ version: 'v3', auth });
+      const ids = history.slice(-150).map(h => h.videoId);
+      for (let i = 0; i < ids.length; i += 50) {
+        const r = await yt.videos.list({ part: ['snippet', 'statistics', 'contentDetails'], id: ids.slice(i, i + 50), maxResults: 50 });
+        for (const it of r.data.items || []) {
+          const id = it.id!;
+          const v = videos.get(id) || base(id, it.snippet?.title || undefined);
+          v.title = it.snippet?.title || v.title;
+          v.videoType = classifyVideoType(v.title);
+          v.publishedAt = it.snippet?.publishedAt || v.publishedAt;
+          // Older uploads have no recorded kind: a video of 90 s or less is a Short.
+          const iso = String(it.contentDetails?.duration || '');
+          const dm = iso.match(/PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?/);
+          const secs = dm ? (+(dm[1] || 0)) * 3600 + (+(dm[2] || 0)) * 60 + (+(dm[3] || 0)) : 0;
+          if (!byId.get(id)?.kind && secs > 0) v.kind = secs <= 90 ? 'short' : 'long';
+          if (source !== 'analytics' || !videos.has(id)) v.views = Number(it.statistics?.viewCount || 0);
+          v.likes = Number(it.statistics?.likeCount || 0);
+          videos.set(id, v);
+        }
+      }
+    } catch (e: any) {
+      const msg = String(e.message || e);
+      const extra = /invalid_grant/i.test(msg) ? 'Google login expired: Re-auth this channel.' : /quota/i.test(msg) ? 'Daily YouTube API quota used up; numbers refresh after the reset.' : msg.slice(0, 160);
+      error = error && !error.includes(extra) ? `${error} ${extra}` : (error || extra);
+    }
+    return { videos: [...videos.values()], source, error };
+  }
+
+  function summarizeAnalytics(videos: VideoStat[]) {
+    const groups: Record<string, VideoStat[]> = {};
+    for (const v of videos) (groups[`${v.kind}:${v.videoType}`] ||= []).push(v);
+    const byType = Object.fromEntries(Object.entries(groups).map(([k, vs]) => [k, {
+      count: vs.length,
+      avgViews: Math.round(avg(vs.map(v => v.views))),
+      avgViewPct: vs.some(v => v.avgViewPct !== undefined) ? Math.round(avg(vs.filter(v => v.avgViewPct !== undefined).map(v => v.avgViewPct!)) * 10) / 10 : undefined,
+      avgCtr: vs.some(v => v.ctr !== undefined) ? Math.round(avg(vs.filter(v => v.ctr !== undefined).map(v => v.ctr!)) * 10) / 10 : undefined,
+    }]));
+    const longs = videos.filter(v => v.kind === 'long');
+    const recent = longs.filter(v => v.publishedAt && Date.now() - Date.parse(v.publishedAt) < 14 * 24 * 3600_000);
+    const tips: string[] = [];
+    const g = byType['long:guide'], r = byType['long:review'];
+    if (g && r && g.count >= 3 && r.count >= 3) {
+      if (g.avgViews > r.avgViews * 1.5) tips.push(`Buying guides average ${g.avgViews} views vs ${r.avgViews} for single reviews: make more guides.`);
+      else if (r.avgViews > g.avgViews * 1.5) tips.push(`Single reviews average ${r.avgViews} views vs ${g.avgViews} for guides: lean on reviews of searched products.`);
+    }
+    const ctrs = longs.filter(v => v.ctr !== undefined && (v.impressions || 0) >= 200);
+    const lowCtr = ctrs.filter(v => v.ctr! < 2);
+    if (ctrs.length >= 5 && lowCtr.length / ctrs.length > 0.5) tips.push(`${lowCtr.length} of ${ctrs.length} long videos have thumbnail click-through under 2%: titles/thumbnails need a clearer number or verdict.`);
+    const pct = longs.filter(v => v.avgViewPct !== undefined);
+    if (pct.length >= 5 && avg(pct.map(v => v.avgViewPct!)) < 30) tips.push('Average view percentage is under 30%: viewers leave early, so the first 30 seconds (hook) need work.');
+    const recentAvg = Math.round(avg(recent.map(v => v.views)));
+    if (recent.length >= 10 && recentAvg < 10) tips.push(`Last 14 days: ${recent.length} long videos average ${recentAvg} views. Plan rule: drop this channel to 1 long video a day.`);
+    return {
+      totalViews28d: videos.reduce((a, v) => a + v.views, 0),
+      subsGained28d: videos.reduce((a, v) => a + (v.subsGained || 0), 0),
+      recentLongCount: recent.length,
+      recentLongAvgViews: recentAvg,
+      byType,
+      top: [...videos].sort((a, b) => b.views - a.views).slice(0, 5),
+      bottom: [...longs].filter(v => v.publishedAt && Date.now() - Date.parse(v.publishedAt) > 7 * 24 * 3600_000).sort((a, b) => a.views - b.views).slice(0, 5),
+      tips,
+    };
+  }
+
+  let analyticsRunning = false;
+  async function refreshAllAnalytics(): Promise<any> {
+    if (analyticsRunning) return null;
+    analyticsRunning = true;
+    try {
+      const out: any = { updatedAt: new Date().toISOString(), channels: {} };
+      for (const ch of loadYouTubeChannels().filter(c => !c.paused && c.tokens)) {
+        const r = await refreshChannelAnalytics(ch);
+        out.channels[ch.id] = { name: ch.name, source: r.source, error: r.error, summary: summarizeAnalytics(r.videos), videos: r.videos.sort((a, b) => b.views - a.views).slice(0, 200) };
+        console.log(`[Analytics] ${ch.name}: ${r.videos.length} videos (${r.source})${r.error ? ` — ${r.error}` : ''}`);
+      }
+      fs.mkdirSync(path.dirname(ANALYTICS_FILE), { recursive: true });
+      fs.writeFileSync(ANALYTICS_FILE, JSON.stringify(out, null, 2), 'utf8');
+      return out;
+    } finally {
+      analyticsRunning = false;
+    }
+  }
+
+  // GET /api/youtube/analytics → last saved report (?refresh=1 pulls fresh numbers first)
+  app.get('/api/youtube/analytics', async (req, res) => {
+    try {
+      if (req.query.refresh === '1' || !fs.existsSync(ANALYTICS_FILE)) {
+        const fresh = await refreshAllAnalytics();
+        if (fresh) return res.json({ success: true, ...fresh });
+      }
+      const saved = fs.existsSync(ANALYTICS_FILE) ? JSON.parse(fs.readFileSync(ANALYTICS_FILE, 'utf8')) : { channels: {} };
+      return res.json({ success: true, ...saved });
+    } catch (e: any) {
+      return res.status(500).json({ success: false, error: e.message });
+    }
   });
 
   // POST /api/youtube/drain-queues → apply queued thumbnails/comments that are due (or all of one channel's now)
@@ -4930,6 +5210,10 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
         : (originalName.endsWith('.webm') || rawMime.includes('webm') ? 'video/webm' : 'video/mp4');
 
       const { channelId = 'gadget-verse', title, description = '', privacyStatus = 'public', amazonUrl, allowDuplicate, pinnedComment, comment } = req.body;
+      const videoKind = normalizeVideoKind(req.body.videoKind, title);
+      const productAsin = extractAsin(req.body.asin, amazonUrl);
+      const requestedCategory = /^\d{1,3}$/.test(String(req.body.categoryId || '')) ? String(req.body.categoryId) : '28';
+      const playlistTitle = String(req.body.playlistTitle || '').trim();
       // Affiliate guard: every Amazon link in the pinned comment must credit the owner's tag.
       const commentGuard = await guardAffiliateLinks(String(pinnedComment || comment || '').trim());
       for (const c of commentGuard.changes) console.warn(`[AffiliateGuard] comment: ${c.reason}: ${c.from} → ${c.to}`);
@@ -4969,8 +5253,21 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
       }
       targetChannel = channel;
 
+      // Focus plan: a paused channel takes nothing (not even into the queue).
+      if (channel.paused) {
+        cleanupTempFiles();
+        return res.status(409).json({ success: false, paused: true, channelId: channel.id, channelName: channel.name, error: `"${channel.name}" is paused (not a focus channel). Nothing was uploaded.` });
+      }
+
       // Check duplicate upload prevention (24h window)
       const skipDupCheck = allowDuplicate === 'true' || allowDuplicate === true || req.body.force === 'true' || req.body.force === true;
+      // Same product on another channel (or the same kind again on this channel) within the repeat window.
+      const productRepeat = skipDupCheck || req.body._queueId ? undefined : findProductRepeat(channel.id, productAsin, videoKind);
+      if (productRepeat) {
+        cleanupTempFiles();
+        console.log(`[YouTube API] Product ${productAsin} already uploaded (${productRepeat.kind || 'long'}) to ${productRepeat.channelId} on ${productRepeat.uploadedAt.slice(0, 10)}; skipping "${title}" for ${channel.name}.`);
+        return res.status(409).json({ success: false, productRepeat: true, channelId: channel.id, channelName: channel.name, error: `This product was already uploaded to ${productRepeat.channelId} on ${productRepeat.uploadedAt.slice(0, 10)} (${productRepeat.videoUrl}). Each product goes to one channel within ${PRODUCT_REPEAT_DAYS} days.` });
+      }
       const existingDup = skipDupCheck ? undefined : findDuplicateUpload(channel.id, title, amazonUrl);
       if (existingDup) {
         console.log(`[YouTube API] 🛡️ Duplicate upload intercepted for channel "${channel.name}" (Title: "${title}"). Reusing existing video: ${existingDup.videoUrl}`);
@@ -5005,7 +5302,7 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
 
       await verifyLoginChannel(channel);
       // Wrong-channel login, YouTube per-channel upload limit, or optional cap: don't call YouTube, keep the video.
-      const hold = uploadHoldReason(channel);
+      const hold = uploadHoldReason(channel, videoKind);
       if (hold) {
         const when = /^login belongs/.test(hold.reason) ? 'you Re-auth it' : new Date(hold.until).toLocaleString();
         const fromQueue = Boolean(req.body._queueId);
@@ -5064,7 +5361,7 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
           title: safeTitle,
           description: safeDescription,
           tags: safeTags,
-          categoryId: '28', // Science & Technology
+          categoryId: requestedCategory, // 28 Science & Technology (default), 26 Howto & Style for buying guides
           defaultLanguage: 'en',
           defaultAudioLanguage: 'en',
         },
@@ -5072,8 +5369,18 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
           privacyStatus: privacyStatus || 'public',
           selfDeclaredMadeForKids: false,
           embeddable: true,
-        },
+        } as Record<string, any>,
       };
+      // Steady publishing rhythm: a "public" request becomes private + publishAt at the next free slot.
+      let scheduledPublishAt: string | undefined;
+      if (SCHEDULE_PUBLISHING && (privacyStatus || 'public') === 'public' && String(req.body.publishNow) !== 'true') {
+        scheduledPublishAt = nextPublishSlot(channel.id, videoKind).toISOString();
+        videoMetadata.status.privacyStatus = 'private';
+        videoMetadata.status.publishAt = scheduledPublishAt;
+        console.log(`[YouTube API] "${title}" (${videoKind}) will publish on ${channel.name} at ${new Date(scheduledPublishAt).toLocaleString('en-US', { timeZone: PUBLISH_TZ })} ET.`);
+      }
+      // Subscribers are notified for long videos only; Shorts are found through the Shorts feed.
+      const notifySubscribers = videoKind === 'long';
 
       let uploadResponse: any = null;
       let lastUploadErr: any = null;
@@ -5090,7 +5397,7 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
       try {
         uploadResponse = await youtube.videos.insert({
           part: ['snippet', 'status'],
-          notifySubscribers: true,
+          notifySubscribers,
           requestBody: videoMetadata,
           media: {
             mimeType,
@@ -5108,7 +5415,7 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
         videoMetadata.snippet.tags = [];
         uploadResponse = await youtube.videos.insert({
           part: ['snippet', 'status'],
-          notifySubscribers: true,
+          notifySubscribers,
           requestBody: videoMetadata,
           media: { mimeType, body: fs.createReadStream(filePath) },
         });
@@ -5217,6 +5524,8 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
         }
       }
 
+      if (videoId && playlistTitle) await addVideoToPlaylist(youtube, channel, playlistTitle, videoId);
+
       // Post pinned comment with final verdict and direct buying link if provided (with retry loop)
       if (videoId && targetComment) {
         let commentPosted = false;
@@ -5273,6 +5582,9 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
         videoId: videoId || '',
         videoUrl,
         uploadedAt: new Date().toISOString(),
+        kind: videoKind,
+        asin: productAsin || undefined,
+        publishAt: scheduledPublishAt,
       });
       saveUploadHistory(history);
 
@@ -5300,6 +5612,8 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
         uploadsToday: channel.uploadsToday,
         remainingToday: 999999,
         unlimited: true,
+        publishAt: scheduledPublishAt,
+        videoKind,
         gadgetLensSync,
       };
 
@@ -5595,6 +5909,9 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
     setInterval(drainYouTubeQueues, 15 * 60_000);
     // Saved videos: one per channel every 5 minutes while a channel accepts uploads.
     setInterval(() => { processPendingUploads().catch(() => {}); }, 5 * 60_000);
+    // Analytics feedback loop: refresh 3 minutes after start, then every 12 hours.
+    setTimeout(() => { refreshAllAnalytics().catch(e => console.warn('[Analytics]', e.message)); }, 3 * 60_000);
+    setInterval(() => { refreshAllAnalytics().catch(e => console.warn('[Analytics]', e.message)); }, 12 * 3600_000);
   }
 
   const server = app.listen(PORT, host, () => {

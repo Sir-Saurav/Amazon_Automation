@@ -28,3 +28,9 @@ data/tts_smoke*
 scripts/__pycache__/
 scraped_*_raw.json
 /C
+
+# Focus-plan backups and analytics (contain secrets / runtime data)
+youtube_channels*.json
+data/youtube_channels.backup.json
+data/analytics.json
+data/yt_demand_cache.json

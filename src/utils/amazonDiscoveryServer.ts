@@ -5,7 +5,8 @@ import dotenv from 'dotenv';
 import { cleanAmazonImageUrl } from './imageUtils';
 import { parseLaptopSpecs, matchesLaptopFilters, laptopSearchTerms, hasLaptopFilters, type LaptopSpecs, type LaptopFilters } from './laptopSpecs';
 import { COMPUTER_CATEGORIES, getComputerCategory, computerSearchSeeds, matchesSubtypes, type SeedSpec } from './computerCategories';
-import { computeVideoOpportunity, type VideoOpportunity } from './videoOpportunity';
+import { computeVideoOpportunity, type VideoOpportunity, type OpportunityInput } from './videoOpportunity';
+import { scoreDemandBatch, competitionCheckEnabled, competitionTopN, checkYouTubeCompetition, describeCompetition, type YouTubeDemand } from './youtubeDemand';
 
 export interface AmazonDiscoveredProduct {
   asin: string;
@@ -44,6 +45,8 @@ export interface AmazonDiscoveredProduct {
   laptopSpecs?: LaptopSpecs;
   /** "Should we film this next?" score from real Amazon demand, payout, price fit, deals and brand trust. */
   opportunity?: VideoOpportunity;
+  /** YouTube search demand for the brand + model (autocomplete; optional competition check). */
+  youtubeDemand?: YouTubeDemand;
 }
 
 export interface AmazonDiscoveryFilters {
@@ -64,6 +67,8 @@ export interface AmazonDiscoveryFilters {
   maxSalesRank?: number;
   /** Computers-department type chips (e.g. monitors: gaming, 4k, ultrawide). */
   subtypes?: string[];
+  /** YouTube search-demand check (default: on for the discovery modal, i.e. when sortBy is set). */
+  youtubeDemand?: boolean;
 }
 
 export interface AmazonCredentialsConfig {
@@ -1002,7 +1007,7 @@ function normalizeAmazonItem(
     trendSource,
   };
   product.viralHook = honestHook(shortTitle, product);
-  product.opportunity = computeVideoOpportunity({
+  const oppInput: OpportunityInput = {
     websiteSalesRank,
     categoryRank: salesRankInfo?.rank,
     categoryName: salesRankInfo?.category,
@@ -1015,9 +1020,47 @@ function normalizeAmazonItem(
     featureCount: features.length,
     imageCount: (primaryImage ? 1 : 0) + variantImages.length,
     sweetSpot: catDef.sweetSpot,
-  });
+  };
+  opportunityInputs.set(product, oppInput);
+  product.opportunity = computeVideoOpportunity(oppInput);
   if (product.opportunity.estCommission > 0) product.estimatedCommission = `$${product.opportunity.estCommission.toFixed(2)} / sale`;
   return product;
+}
+
+/** Opportunity inputs per product, so the score can be recomputed once YouTube demand arrives. */
+const opportunityInputs = new WeakMap<AmazonDiscoveredProduct, OpportunityInput>();
+
+function applyYouTubeDemand(p: AmazonDiscoveredProduct, d: YouTubeDemand) {
+  p.youtubeDemand = d;
+  const input = opportunityInputs.get(p);
+  if (!input) return;
+  p.opportunity = computeVideoOpportunity({ ...input, youtubeDemand: d.score, youtubeDemandLabel: d.label });
+  if (d.competition && p.opportunity) p.opportunity.reasons = [...p.opportunity.reasons, describeCompetition(d.competition)].slice(0, 5);
+}
+
+/**
+ * YouTube demand for every shown product (cached 7 days, ≤2 req/s), within a time budget so a cold
+ * search still returns quickly; unchecked products keep scoring in the background and the next
+ * search reads them from cache. Then the optional, quota-costing competition check for the top N.
+ */
+async function addYouTubeDemand(products: AmazonDiscoveredProduct[]): Promise<void> {
+  if (!products.length) return;
+  const budgetMs = Number(process.env.YT_DEMAND_BUDGET_MS) > 0 ? Number(process.env.YT_DEMAND_BUDGET_MS) : 20000;
+  // Check the most promising first so the budget is spent where it matters.
+  const ordered = [...products].sort((a, b) => (b.opportunity?.score || 0) - (a.opportunity?.score || 0));
+  const r = await scoreDemandBatch(ordered, p => ({ title: p.title, brand: p.brand, price: p.numericPrice }), applyYouTubeDemand, { budgetMs });
+  console.log(`[ytDemand] scored ${r.scored}/${products.length}${r.pending ? `, ${r.pending} still checking in background` : ''}${r.failed ? `, ${r.failed} failed (unknown)` : ''}`);
+
+  if (competitionCheckEnabled()) {
+    const top = products
+      .filter(p => p.youtubeDemand && p.youtubeDemand.score > 0 && !p.youtubeDemand.competition)
+      .sort((a, b) => (b.opportunity?.score || 0) - (a.opportunity?.score || 0))
+      .slice(0, competitionTopN());
+    for (const p of top) {
+      const c = await checkYouTubeCompetition(p.youtubeDemand!.queryName);
+      if (c) applyYouTubeDemand(p, { ...p.youtubeDemand!, competition: c });
+    }
+  }
 }
 
 export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {}): Promise<{
@@ -1228,10 +1271,18 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
   // Brand cap keeps one seller from flooding a page; skipped when the user picked brands.
   if (!query && !(laptopFilters?.brands && laptopFilters.brands.length)) products = enforceBrandDiversity(products, catDef.maxPerBrand || 3);
 
+  // YouTube search demand: the modal (sortBy set) gets it; internal callers (Pinterest) skip it.
+  const wantDemand = filters.youtubeDemand ?? (Boolean(filters.sortBy) && categoryKey !== 'women_fashion');
+  if (wantDemand) {
+    try { await addYouTubeDemand(products); } catch (e: any) { console.warn('[ytDemand] skipped:', e.message); }
+  }
+
   const rankOf = (p: AmazonDiscoveredProduct) => p.websiteSalesRank || (p.salesRank ? p.salesRank.rank * 50 : 1e9);
+  // Products nobody searches on YouTube always sink below ones that can get views.
+  const skipLast = (a: AmazonDiscoveredProduct, b: AmazonDiscoveredProduct) => Number(Boolean(a.opportunity?.skip)) - Number(Boolean(b.opportunity?.skip));
   switch (filters.sortBy) {
     case 'Featured': products.sort((a, b) => rankOf(a) - rankOf(b)); break; // best sellers first
-    case 'Opportunity': products.sort((a, b) => (b.opportunity?.score || 0) - (a.opportunity?.score || 0) || rankOf(a) - rankOf(b)); break;
+    case 'Opportunity': products.sort((a, b) => skipLast(a, b) || (b.opportunity?.score || 0) - (a.opportunity?.score || 0) || (b.youtubeDemand?.score || 0) - (a.youtubeDemand?.score || 0) || rankOf(a) - rankOf(b)); break;
     case 'Price:LowToHigh': products.sort((a, b) => (a.numericPrice || 1e9) - (b.numericPrice || 1e9)); break;
     case 'Price:HighToLow': products.sort((a, b) => b.numericPrice - a.numericPrice); break;
     case 'Commission': products.sort((a, b) => ((b.opportunity?.estCommission || 0) * b.viralScore) - ((a.opportunity?.estCommission || 0) * a.viralScore)); break;

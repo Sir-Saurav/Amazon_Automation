@@ -28,6 +28,8 @@ export interface ProThumbnailInput {
   channelName?: string;
   /** Overrides the auto hook text, e.g. ["240Hz", "WORTH IT?"] (must already be grounded). */
   lines?: [string, string];
+  /** Buying guides: up to 2 more product photos shown as smaller cards behind the hero. */
+  extraImageSrcs?: string[];
 }
 
 export interface ProThumbnailResult {
@@ -58,13 +60,26 @@ const PALETTES: Palette[] = [
   { name: 'magenta', bg0: '#180214', bg1: '#831843', glow: '#ec4899', accent: '#FFFFFF', accentText: '#831843' },
   { name: 'gold', bg0: '#120d01', bg1: '#713f12', glow: '#eab308', accent: '#FFFFFF', accentText: '#713f12' },
 ];
+// Focus channels each own one palette, one layout side and one hook set, so a viewer can recognise
+// the channel from the thumbnail alone (paused channels keep their old palettes).
 const CHANNEL_PALETTE: Record<string, string> = {
-  'gadget verse': 'electric-blue', 'tech space': 'violet', 'gadget bits': 'emerald', 'lyrics tope': 'magenta',
-  'gadget adda': 'sunset', 'tech buddie': 'cyan', 'tech states': 'electric-blue', 'gadget labs': 'crimson',
-  'review states': 'cyan', 'review galaxy': 'violet', 'tech verdict': 'gold', 'tech authority': 'crimson', 'gadget scope': 'emerald',
+  'gadget verse': 'electric-blue', 'tech space': 'violet', 'gadget labs': 'magenta', 'tech authority': 'crimson', 'gadget scope': 'emerald',
+  'gadget bits': 'emerald', 'lyrics tope': 'magenta', 'gadget adda': 'sunset', 'tech buddie': 'cyan', 'tech states': 'electric-blue',
+  'review states': 'cyan', 'review galaxy': 'violet', 'tech verdict': 'gold',
+};
+/** true = product on the left, text on the right. */
+const CHANNEL_MIRRORED: Record<string, boolean> = {
+  'gadget verse': false, 'tech space': true, 'gadget labs': false, 'tech authority': true, 'gadget scope': false,
 };
 
 const HOOKS = ['WORTH IT?', 'BUY OR SKIP?', 'HONEST REVIEW', 'BEFORE YOU BUY', 'REAL VERDICT', 'WORTH THE HYPE?'];
+const CHANNEL_HOOKS: Record<string, string[]> = {
+  'gadget verse': ['WORTH IT?', 'BUY OR SKIP?', 'BEFORE YOU BUY'],
+  'tech space': ['UPGRADE OR SKIP?', 'WORTH IT?', 'BEFORE YOU BUY'],
+  'gadget labs': ['WORTH IT?', 'BUY OR SKIP?', 'DAILY CARRY?'],
+  'tech authority': ['FOR CREATORS?', 'WORTH IT?', 'BUY OR SKIP?'],
+  'gadget scope': ['BUDGET PICK?', 'WORTH THE MONEY?', 'BUY OR SKIP?'],
+};
 
 function hashStr(s: string): number {
   let h = 2166136261;
@@ -150,7 +165,8 @@ function shortName(title: string): string {
 
 export function buildThumbnailLines(title: string, specs: string[] = [], bullets: string[] = [], seed = ''): [string, string] {
   const hero = pickHeroSpec(title, specs, bullets);
-  const hook = HOOKS[hashStr(seed + title) % HOOKS.length];
+  const hooks = CHANNEL_HOOKS[seed] || HOOKS;
+  const hook = hooks[hashStr(seed + title) % hooks.length];
   return [hero || shortName(title), hook];
 }
 
@@ -349,7 +365,7 @@ export async function generateProThumbnail(input: ProThumbnailInput): Promise<Pr
   const channelKey = (input.channelName || '').trim().toLowerCase();
   const seed = channelKey || 'default';
   const palette = PALETTES.find(p => p.name === CHANNEL_PALETTE[channelKey]) || PALETTES[hashStr(seed) % PALETTES.length];
-  const mirrored = hashStr(seed) % 2 === 1;
+  const mirrored = channelKey in CHANNEL_MIRRORED ? CHANNEL_MIRRORED[channelKey] : hashStr(seed) % 2 === 1;
   const lines = input.lines || buildThumbnailLines(input.productTitle, input.specs, input.bullets, seed);
 
   // 1. Load candidates and choose the cleanest product photo
@@ -399,8 +415,30 @@ export async function generateProThumbnail(input: ProThumbnailInput): Promise<Pr
   vig.addColorStop(0, 'rgba(0,0,0,0)'); vig.addColorStop(1, 'rgba(0,0,0,0.55)');
   ctx.fillStyle = vig; ctx.fillRect(0, 0, W, H);
 
+  // 2b. Buying guides: the runner-up products as smaller tilted cards behind the hero.
+  const extras = (input.extraImageSrcs || []).filter(Boolean).slice(0, 2);
+  for (let i = 0; i < extras.length; i++) {
+    try {
+      const im = await loadSubjectImage(extras[i]);
+      const cw = W * 0.2, chh = cw * (im.naturalHeight / im.naturalWidth || 1);
+      const ch2 = Math.min(chh, H * 0.42);
+      const cw2 = ch2 * (im.naturalWidth / im.naturalHeight || 1);
+      const side = i === 0 ? -1 : 1;
+      const cx = prodCx + side * W * 0.19, cy = H * (i === 0 ? 0.36 : 0.66);
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(side * 7 * Math.PI / 180);
+      ctx.shadowColor = 'rgba(0,0,0,0.55)'; ctx.shadowBlur = 30; ctx.shadowOffsetY = 12;
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath(); ctx.roundRect(-cw2 / 2 - 8, -ch2 / 2 - 8, cw2 + 16, ch2 + 16, 16); ctx.fill();
+      ctx.shadowColor = 'transparent';
+      ctx.drawImage(im, -cw2 / 2, -ch2 / 2, cw2, ch2);
+      ctx.restore();
+    } catch { /* a missing runner-up photo is fine */ }
+  }
+
   // 3. Product hero
-  const boxW = W * 0.54, boxH = H * (canCut ? 0.84 : 0.72);
+  const boxW = W * (extras.length ? 0.42 : 0.54), boxH = H * (canCut ? 0.84 : 0.72);
   const k = Math.min(boxW / sW, boxH / sH);
   const dw = sW * k, dh = sH * k;
   const dx = prodCx - dw / 2, dy = H * 0.5 - dh / 2 + (canCut ? 10 : 0);

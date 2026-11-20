@@ -73,7 +73,19 @@ export interface AmazonDiscoveredProduct {
     tierLabel: string;
     estCommission: number;
     reasons: string[];
-    parts: Record<string, number>;
+    parts: Record<string, number | null>;
+    skip?: string;
+  };
+  youtubeDemand?: {
+    score: number;
+    queryName: string;
+    productMatches: number;
+    reviewMatches: number;
+    topicMatches: number;
+    topicQuery?: string;
+    label: string;
+    skip?: string;
+    competition?: { recentVideos: number; recentViews: number; topViews: number; checkedAt: number };
   };
   laptopSpecs?: {
     isLaptop: boolean;
@@ -590,7 +602,7 @@ export default function AmazonProductDiscoveryModal({
   // Plan ahead: select the N best products to film (highest opportunity, not already queued).
   const selectTopToFilm = (n: number) => {
     const ranked = [...products]
-      .filter(p => !inBatchAsins.has(p.asin.toUpperCase()) && !queuedAsins.has(p.asin.toUpperCase()))
+      .filter(p => !inBatchAsins.has(p.asin.toUpperCase()) && !queuedAsins.has(p.asin.toUpperCase()) && !p.opportunity?.skip)
       .sort((a, b) => (b.opportunity?.score || 0) - (a.opportunity?.score || 0))
       .slice(0, n);
     setSelectedAsins(new Set(ranked.map(p => p.asin)));
@@ -1508,9 +1520,29 @@ export default function AmazonProductDiscoveryModal({
                                   : product.opportunity.tier === 'maybe' ? 'bg-zinc-800/80 text-zinc-300 border-zinc-600'
                                   : 'bg-zinc-900/80 text-zinc-500 border-zinc-700'
                               }`}
-                              title={`Sales opportunity ${product.opportunity.score}/99. Demand ${product.opportunity.parts.demand}, category rank ${product.opportunity.parts.leadership}, payout ${product.opportunity.parts.earnings}, price fit ${product.opportunity.parts.priceFit}, deal ${product.opportunity.parts.urgency}, brand trust ${product.opportunity.parts.trust}, listing detail ${product.opportunity.parts.readiness}`}
+                              title={`Sales opportunity ${product.opportunity.score}/99.${product.opportunity.skip ? ` Skip: ${product.opportunity.skip}.` : ''} YouTube searches ${product.opportunity.parts.youtubeDemand ?? 'not checked yet'}, Amazon demand ${product.opportunity.parts.demand}, category rank ${product.opportunity.parts.leadership}, payout ${product.opportunity.parts.earnings}, price fit ${product.opportunity.parts.priceFit}, deal ${product.opportunity.parts.urgency}, brand trust ${product.opportunity.parts.trust}, listing detail ${product.opportunity.parts.readiness}`}
                             >
                               {product.opportunity.tierLabel} · {product.opportunity.score}
+                            </span>
+                          )}
+                          {product.youtubeDemand ? (
+                            <span
+                              data-testid="yt-demand-badge"
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full border backdrop-blur-md ${
+                                product.youtubeDemand.score === 0 ? 'bg-red-500/20 text-red-300 border-red-500/50'
+                                  : product.youtubeDemand.score >= 70 ? 'bg-rose-500/25 text-rose-100 border-rose-400/60'
+                                  : product.youtubeDemand.score >= 40 ? 'bg-rose-500/15 text-rose-200 border-rose-400/40'
+                                  : 'bg-zinc-800/80 text-zinc-300 border-zinc-600'
+                              }`}
+                              title={`${product.youtubeDemand.label}${product.youtubeDemand.queryName ? `
+Searched: "${product.youtubeDemand.queryName}" (${product.youtubeDemand.productMatches} suggestions), "${product.youtubeDemand.queryName} review" (${product.youtubeDemand.reviewMatches})` : ''}${product.youtubeDemand.topicQuery ? `, "${product.youtubeDemand.topicQuery}" (${product.youtubeDemand.topicMatches})` : ''}${product.youtubeDemand.competition ? `
+Competition: ${product.youtubeDemand.competition.recentVideos.toLocaleString()} review videos in 12 months, ${product.youtubeDemand.competition.recentViews.toLocaleString()} views on the top ones` : ''}`}
+                            >
+                              ▶ YouTube {product.youtubeDemand.score}/100
+                            </span>
+                          ) : product.opportunity && (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full border bg-zinc-900/80 text-zinc-500 border-zinc-700 backdrop-blur-md" title="YouTube search demand is still being checked; search again in a minute">
+                              ▶ YouTube …
                             </span>
                           )}
                           <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 backdrop-blur-md" title="Computed from Amazon's real best-seller ranks">
@@ -1590,6 +1622,11 @@ export default function AmazonProductDiscoveryModal({
 
                           {/* AI Viral Hook Box */}
                           <div className="mt-2.5 p-2 rounded-xl bg-zinc-950/70 border border-zinc-800 text-[11px] text-zinc-300">
+                            {product.opportunity?.skip && (
+                              <div data-testid="opportunity-skip" className="mb-1 px-1.5 py-0.5 rounded-md bg-red-500/15 border border-red-500/40 text-[10px] font-bold text-red-300">
+                                🚫 Skip: {product.opportunity.skip}
+                              </div>
+                            )}
                             <div className="text-[10px] font-bold text-amber-400 flex items-center gap-1 mb-0.5">
                               <TrendingUp size={11} /> {product.opportunity ? 'Why film it (and what to watch for):' : 'Why it sells:'}
                             </div>
