@@ -208,6 +208,7 @@ export function scoreTitle(t: string, ctx: TitleContext): number {
   const title = t.trim();
   if (!title || title.length > 70 || title.length < 25) return -100;
   if (HYPE.test(title) || FALSE_CLAIMS.test(title) || /!!|\$\s?\d{3,}\.\d\d/.test(title)) return -100;
+  if (/\bis the [\d.]+\s?(?:lb|lbs|oz|kg|g)\b/i.test(title)) return -100; // "Is the 1.61 lb Worth It?"
   if ((title.match(/\b[A-Z]{5,}\b/g) || []).filter(w => !ctx.name.full.toUpperCase().includes(w)).length > 0) return -100;
   const lower = title.toLowerCase();
   const base = ctx.name.base.toLowerCase();
@@ -232,9 +233,11 @@ export function scoreTitle(t: string, ctx: TitleContext): number {
 export function templateTitles(ctx: TitleContext): string[] {
   const { full } = ctx.name;
   const [h1, h2] = ctx.hooks;
+  // "Is the 1.61 lb Worth It?" reads wrong: only feature hooks (battery, RAM, storage, Hz…) fit that line.
+  const featureHook = ctx.hooks.find(h => !/ lb$|^IP\d/.test(h));
   const out = [
     h1 && h2 ? `${full} Review: ${h1} & ${h2}` : '',
-    h1 ? `${full} Review: Is the ${h1} Worth It?` : '',
+    featureHook ? `${full} Review: Is the ${featureHook} Worth It?` : '',
     h1 ? `${full} Review: ${h1}, Pros & Cons` : '',
     ctx.priceCap ? `${full} Review: Best Pick Under $${ctx.priceCap}?` : '',
     `${full} Review: Who Should Buy It?`,

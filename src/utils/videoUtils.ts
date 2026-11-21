@@ -6,6 +6,7 @@ import { FrameSequence, prepareFrameSequence, resolveMediaBlob, decodeAudioAtRat
 export type { MediaInput } from './frameSequence';
 import { buildLongformTimeline, planShots, captionZoneTop, drawLongformCaptions, drawSectionCard, drawLongformProgressBar, drawRankBadge, type LongformRenderOptions, type Shot } from './longformOverlays';
 import { makeProductCutout, studioStyle, drawStudioBackdrop, drawContactShadow, mixWhoosh, mixTick } from './studioLook';
+import { envelope, drawBokeh, drawLightRays, drawFloorReflection, drawProductGlint, drawHookTitle, drawChapterBumper, drawSpecShowcase, drawVerdictBoard, extractBuySkip, type ShowcaseItem } from './editorialFx';
 export type { LongformRenderOptions, LongformSection, LongformSegment } from './longformOverlays';
 
 // --- SHARED RENDERING UTILITIES ---
@@ -772,7 +773,19 @@ export function extractSpecCallout(sentence: string, features: string[]): { valu
       label = after.join(' ');
       if (label.length < 3) label = sentence.slice(0, m.index + m[1].length).split(/\s+/).slice(-4).join(' ');
     }
-    label = tidyFeatureText(label).slice(0, 90);
+    // A label with no real content word ("as little as") says nothing: use the spoken clause around
+    // the number instead ("The battery charges to 60% in about 49 minutes").
+    const WEAK = new Set(['little', 'about', 'just', 'only', 'than', 'more', 'less', 'much', 'very', 'like', 'also', 'even', 'with', 'from', 'that', 'this', 'your']);
+    const contentWords = label.split(/\s+/).filter(w => /[a-z]{3,}/i.test(w) && !WEAK.has(w.toLowerCase()) && !CALLOUT_STOP.has(w.toLowerCase()));
+    if (contentWords.length === 0) {
+      const clause = sentence.split(/[,;:]/).find(c => c.includes(num)) || sentence;
+      const ws = clause.trim().split(/\s+/);
+      const ni = Math.max(0, ws.findIndex(w => w.includes(num)));
+      label = ws.slice(Math.max(0, ni - 3), ni + 5).join(' ').replace(/[.!?]+$/, '');
+    }
+    // Keep acronyms as written (LPDDR5 RAM, not "Lpddr5 Ram"); only capitalise the first letter.
+    label = label.replace(/[*#•▪►✓✔]/g, '').replace(/\s+/g, ' ').trim().replace(/[.;,:]+$/, '');
+    label = (label.charAt(0).toUpperCase() + label.slice(1)).slice(0, 90);
     return { value, label, icon: pickFeatureIcon(`${value} ${label}`) };
   }
   const toks = new Set(sigTokens(sentence));
@@ -1003,7 +1016,7 @@ export const drawRichOverlay = (
   ctaVariant: CTAVariant = { main: 'GET THE LINK', sub: 'Check description below' },
   overlayLayout: OverlayLayout = 'classic',
   linkLabel: string = '',
-  layoutOpts: { longform?: boolean; captionTop?: number } = {}
+  layoutOpts: { longform?: boolean; captionTop?: number; bannerRight?: boolean } = {}
 ) => {
   const isPortrait = videoFormat === 'portrait';
   // Long-form retention layout: spec callouts replace the static feature stack, the QR card sits
@@ -1095,7 +1108,8 @@ export const drawRichOverlay = (
       
       const bannerW = 480;
       const bannerH = 90;
-      const bannerX = (canvas.width - bannerW) / 2;
+      // Long-form: top-right corner (clear of the product, which is centred or on the left).
+      const bannerX = longform && !isPortrait && layoutOpts.bannerRight ? canvas.width - bannerW - 48 : (canvas.width - bannerW) / 2;
       const bannerY = longform ? (isPortrait ? 200 : 40) : canvas.height - (isPortrait ? 220 : 180);
       
       // Shadow layer
@@ -2495,6 +2509,7 @@ export const renderVideoWebCodecs = async (
   const sequences: FrameSequence[] = [];
   const slideBitmaps: ImageBitmap[] = [];
   const cutoutBitmaps: ImageBitmap[] = [];
+  const extraCanvases: HTMLCanvasElement[] = [];
 
   let canvas: HTMLCanvasElement | null = null;
   let bgCanvas1: HTMLCanvasElement | null = null;
@@ -2916,21 +2931,80 @@ export const renderVideoWebCodecs = async (
       ? [{ x: splitArea.x, y: splitArea.y, w: splitArea.w, h: (splitArea.h - SPLIT_GAP) / 2 }, { x: splitArea.x, y: splitArea.y + (splitArea.h + SPLIT_GAP) / 2, w: splitArea.w, h: (splitArea.h - SPLIT_GAP) / 2 }]
       : [{ x: splitArea.x, y: splitArea.y, w: (splitArea.w - SPLIT_GAP) / 2, h: splitArea.h }, { x: splitArea.x + (splitArea.w + SPLIT_GAP) / 2, y: splitArea.y, w: (splitArea.w - SPLIT_GAP) / 2, h: splitArea.h }];
 
-    /** Paint one shot (single image or split pair) with its camera move. */
+    // ── Editorial layer: spec showcases, verdict board, chapter bumpers, hook title ──
+    const sectionOf = (t: number) => timeline?.sections.find(sec => t >= sec.start - 0.01 && t <= sec.end + 0.01)?.name || '';
+    // Chapter bumpers own the screen for ~1.55 s; anything that starts under one waits until it ends.
+    const BUMPER_SEC = 1.55;
+    const bumperStarts = timeline
+      ? [...timeline.sections.filter(sec => sec.label && sec.start > 1).map(sec => sec.start), ...timeline.segments.filter(sg => sg.title && sg.start > 1).map(sg => sg.start)]
+      : [];
+    const afterBumper = (t: number) => {
+      const b = bumperStarts.find(bs => t >= bs - 0.2 && t < bs + BUMPER_SEC);
+      return b !== undefined ? b + BUMPER_SEC - 0.1 : t;
+    };
+    const showcase: ShowcaseItem[] = timeline
+      ? specCallouts
+        .map(c => ({ value: c.value, label: c.label, start: afterBumper(c.start), end: c.end, tone: /drawback|limit|downside|honest|con\b/i.test(sectionOf(c.start + 0.05)) ? 'tradeoff' as const : 'spec' as const }))
+        .filter(c => c.end - c.start >= 1.2)
+      : [];
+    const verdictSec = timeline?.sections.find(sec => /verdict|should you buy|which one/i.test(sec.name));
+    const buySkip = verdictSec && timeline
+      ? extractBuySkip(timeline.sentences.filter(x => x.start >= verdictSec.start - 0.01 && x.start <= verdictSec.end).map(x => x.text))
+      : { buy: '', skip: '' };
+    const verdictWin = verdictSec && (buySkip.buy || buySkip.skip) ? { start: afterBumper(verdictSec.start + 0.2), end: verdictSec.end } : null;
+    // While a spec or the verdict is on screen, the product glides into the left 56% of the frame.
+    const sideAmount = (t: number) => {
+      let a = 0;
+      for (const it of showcase) if (t >= it.start - 0.1 && t <= it.end + 0.5) a = Math.max(a, envelope(t, it.start, it.end, 0.45, 0.45));
+      if (verdictWin) a = Math.max(a, envelope(t, verdictWin.start, verdictWin.end, 0.5, 0.45));
+      return isPortrait ? 0 : a;
+    };
+    const sideArea: KenBurnsRect = { x: 0, y: shotArea.y, w: width * 0.56, h: shotArea.h };
+    const areaAt = (side: number): KenBurnsRect => side <= 0 ? shotArea : {
+      x: shotArea.x + (sideArea.x - shotArea.x) * side,
+      y: shotArea.y,
+      w: shotArea.w + (sideArea.w - shotArea.w) * side,
+      h: shotArea.h,
+    };
+    const bumpers: { title: string; eyebrow: string; start: number }[] = [];
+    if (timeline) {
+      const titled = timeline.sections.filter(sec => sec.label && sec.start > 1);
+      titled.forEach((sec, i) => bumpers.push({ title: sec.label!, eyebrow: `Part ${i + 1}`, start: sec.start }));
+      for (const seg of timeline.segments) if (seg.title && seg.start > 1) bumpers.push({ title: seg.title, eyebrow: seg.rank ? `Number ${seg.rank}` : 'Next up', start: seg.start });
+    }
+    const hookName = (longform?.productName || '').trim();
+    const hookSub = (longform?.productSub || 'Honest review').trim();
+    const reflCanvas = document.createElement('canvas'); reflCanvas.width = width; reflCanvas.height = height;
+    const glintCanvas = document.createElement('canvas'); glintCanvas.width = width; glintCanvas.height = height;
+    extraCanvases.push(reflCanvas, glintCanvas);
+    let frameSide = 0; // side amount of the frame being drawn (set in drawSlideshow)
+
     /**
      * Paint one shot (single image or split pair) with its camera move. Cut-out products stand on the
-     * studio floor with a contact shadow (drawn on `shadowCtx`, so dissolves can weight it); other
-     * photos are shown as rounded cards.
+     * studio floor with a contact shadow (drawn on `shadowCtx`, so dissolves can weight it) and a
+     * floor reflection; other photos are shown as rounded cards. In the side layout a split shot
+     * shows only its first image.
      */
-    const paintShot = (c: CanvasRenderingContext2D, shot: Shot, index: number, t: number, shadowCtx?: CanvasRenderingContext2D, shadowAlpha = 1) => {
+    const paintShot = (c: CanvasRenderingContext2D, shot: Shot, index: number, t: number, shadowCtx?: CanvasRenderingContext2D, shadowAlpha = 1, glint = false) => {
       const a = slideBitmaps[shot.a];
-      if (shot.b === undefined || !slideBitmaps[shot.b]) {
-        const r = getKenBurnsTransform(index, t, timePerImage, width, height, a.width / KEN_BURNS_MAX_ZOOM, a.height / KEN_BURNS_MAX_ZOOM, shotArea);
+      if (shot.b === undefined || !slideBitmaps[shot.b] || frameSide > 0.05) {
+        const r = getKenBurnsTransform(index, t, timePerImage, width, height, a.width / KEN_BURNS_MAX_ZOOM, a.height / KEN_BURNS_MAX_ZOOM, areaAt(frameSide));
         const cut = cutouts[shot.a];
         if (cut) {
           const b = cut.bounds;
           if (shadowCtx) drawContactShadow(shadowCtx, r.x + r.w * (b.x0 + b.x1) / 2, r.y + r.h * b.y1, r.w * (b.x1 - b.x0), shadowAlpha);
+          c.save();
+          c.shadowBlur = 0; c.shadowColor = 'transparent'; c.shadowOffsetY = 0;
+          drawFloorReflection(c, reflCanvas, cut.bitmap, r, b.y1, 0.2);
+          c.restore();
           c.drawImage(cut.bitmap, r.x, r.y, r.w, r.h);
+          // A light sweep across the product on every third hero shot (commercial-style glint).
+          if (glint && index % 3 === 0) {
+            c.save();
+            c.shadowBlur = 0; c.shadowColor = 'transparent'; c.shadowOffsetY = 0;
+            drawProductGlint(c, glintCanvas, cut.bitmap, r, (t - 0.3) / 1.1);
+            c.restore();
+          }
         } else {
           c.save();
           c.beginPath();
@@ -3030,12 +3104,16 @@ export const renderVideoWebCodecs = async (
         ctx.fillStyle = brollIsMain ? 'rgba(0,0,0,0.12)' : 'rgba(0,0,0,0.38)';
         ctx.fillRect(0, 0, width, height);
       } else if (img) {
-        // Lit studio set (channel accent, varied per video) instead of a blurred copy of the photo.
+        // Lit studio set (channel accent, varied per video) with slow light rays and bokeh.
         drawStudioBackdrop(ctx, width, height, studio, elapsed);
+        drawLightRays(ctx, width, height, elapsed, studio.lightX);
+        drawBokeh(ctx, width, height, elapsed, studio.accent, studioSeed & 0xffff);
       } else {
         ctx.fillStyle = '#0b0f19';
         ctx.fillRect(0, 0, width, height);
       }
+
+      frameSide = timeline ? sideAmount(elapsed) : 0;
 
       // Product shot(s) with continuous camera motion + cross-dissolve
       if (shot && img && inFade && nextShot && layerCtx) {
@@ -3062,16 +3140,24 @@ export const renderVideoWebCodecs = async (
         ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
         ctx.shadowBlur = 28;
         ctx.shadowOffsetY = 8;
-        paintShot(ctx, shot, slideIdx, timeIntoSlide, ctx, 1);
+        paintShot(ctx, shot, slideIdx, timeIntoSlide, ctx, 1, true);
         ctx.restore();
       }
 
-      drawRichOverlay(ctx, canvas!, elapsed, timePerImage, videoFormat, [], preloadedQrImage, showSocialOverlay, slideDuration, channelName, theme, ctaVariant, overlayLayout, formatLinkLabel(affiliateLink), { longform: true, captionTop });
+      drawRichOverlay(ctx, canvas!, elapsed, timePerImage, videoFormat, [], preloadedQrImage, showSocialOverlay, slideDuration, channelName, theme, ctaVariant, overlayLayout, formatLinkLabel(affiliateLink), { longform: true, captionTop, bannerRight: !timeline?.segments.some(sg => sg.rank) });
       const accent = refinedAccent(theme.accentColor);
-      drawSpecCallout(ctx, width, height, specCallouts, elapsed, theme.accentColor);
+      if (timeline && !isPortrait) {
+        // Kinetic spec typography / verdict board in the right column (product is on the left).
+        const item = showcase.find(it => elapsed >= it.start && elapsed <= it.end);
+        if (item) drawSpecShowcase(ctx, width, height, item, elapsed, accent, (x, y, size, color) => drawFeatureIcon(ctx, pickFeatureIcon(`${item.value} ${item.label}`), x, y, size, color));
+        if (verdictWin) drawVerdictBoard(ctx, width, height, buySkip.buy, buySkip.skip, elapsed, verdictWin.start, verdictWin.end);
+      } else {
+        drawSpecCallout(ctx, width, height, specCallouts, elapsed, theme.accentColor);
+      }
       if (timeline) {
-        drawSectionCard(ctx, width, height, timeline, elapsed, accent);
         drawRankBadge(ctx, width, height, timeline, elapsed, accent);
+        for (const b of bumpers) drawChapterBumper(ctx, width, height, b.title, b.eyebrow, elapsed, b.start, accent);
+        if (hookName) drawHookTitle(ctx, width, height, hookName, hookSub, elapsed, accent, Math.min(3.6, introStartSec > 0 ? introStartSec - 0.4 : 3.6));
         drawLongformCaptions(ctx, width, height, timeline, elapsed, '#FDE047');
       }
       drawLongformProgressBar(ctx, width, height, elapsed, slideDuration, accent, sectionStarts);
@@ -3219,6 +3305,7 @@ export const renderVideoWebCodecs = async (
     sequences.forEach(s => { try { s.close(); } catch {} });
     slideBitmaps.forEach(b => { try { b.close(); } catch {} });
     cutoutBitmaps.forEach(b => { try { b.close(); } catch {} });
+    extraCanvases.forEach(c => { c.width = 0; c.height = 0; });
     if (videoEncoder && videoEncoder.state !== 'closed') { try { videoEncoder.close(); } catch {} }
     if (audioEncoder && audioEncoder.state !== 'closed') { try { audioEncoder.close(); } catch {} }
     if (canvas) { canvas.width = 0; canvas.height = 0; }

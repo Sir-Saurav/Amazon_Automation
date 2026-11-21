@@ -38,6 +38,10 @@ export interface LongformRenderOptions {
   segments?: LongformSegment[];
   /** Burn captions in (default true when a script is given). */
   captions?: boolean;
+  /** Search name shown as the animated hook title, e.g. "ASUS Vivobook Go 15". */
+  productName?: string;
+  /** Line under the hook title, e.g. "Laptop review". */
+  productSub?: string;
 }
 
 export interface TimedWord { text: string; start: number; end: number }

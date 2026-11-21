@@ -14,7 +14,7 @@ import { google } from 'googleapis';
 import multer from 'multer';
 import { cleanScript } from './src/utils/aiUtils';
 import { guardAffiliateLinks } from './src/utils/affiliateGuard';
-import { designatedChannel, normalizeChannelFilters, type ChannelFilterMap } from './src/utils/productFilter';
+import { designatedChannel, normalizeChannelFilters, classifyProduct, type ChannelFilterMap } from './src/utils/productFilter';
 import { FOCUS_CHANNEL_IDS } from './src/utils/channelPersonas';
 import { registerPinterestRoutes } from './src/pinterest/studio';
 import {
@@ -399,7 +399,16 @@ function checkUploadAgainstChannelFilter(channelId: string, body: any): { ok: bo
     return { ok: false, designated: off[0].r.channelId, reason: `${off.length} of ${guide.length} guide products are not for this channel (e.g. "${String(off[0].p.title).slice(0, 60)}": ${off[0].r.reason})` };
   }
   const productTitle = String(body?.productTitle || '').trim();
-  if (!productTitle) return { ok: true, reason: 'no product title sent' }; // older clients; the batch routes by the same filter
+  if (!productTitle) {
+    // Older clients / queue items saved before the filters: judge by the video title, but only act
+    // when the product type is unmistakable ("Samsung SSD PRO Review: ..." is storage).
+    const vt = String(body?.title || '').replace(/#shorts/gi, '').trim();
+    const cls = vt ? classifyProduct(vt) : null;
+    if (!cls || cls.confidence !== 'high' || !cls.typeId) return { ok: true, reason: 'no product title sent' };
+    const accepting = ids.filter(id => (filters[id]?.rules || []).some(r => r.type === cls.typeId));
+    if (accepting.length === 0 || accepting.includes(channelId)) return { ok: true, reason: `video title: ${cls.typeLabel}` };
+    return { ok: false, designated: accepting[0], reason: `"${vt.slice(0, 70)}" is ${cls.typeLabel.toLowerCase()}, which belongs on ${accepting.join(' / ')}, not ${channelId}.` };
+  }
   let breadcrumb: string[] | undefined;
   try { breadcrumb = body.productBreadcrumb ? (typeof body.productBreadcrumb === 'string' ? JSON.parse(body.productBreadcrumb) : body.productBreadcrumb) : undefined; } catch (_) { breadcrumb = undefined; }
   const r = designatedChannel({ title: productTitle, price: body.productPrice, breadcrumb }, filters, ids);
@@ -742,6 +751,23 @@ function queuePendingUpload(channelId: string, fields: Record<string, any>, vide
   }
 }
 let processingPendingUploads = false;
+/** Move a queued upload (video, thumbnail, fields) to data/pending_uploads/_quarantine/ instead of uploading it. */
+function quarantinePendingUpload(item: any, reason: string): void {
+  try {
+    const dir = path.join(path.dirname(item.videoFile), '_quarantine');
+    fs.mkdirSync(dir, { recursive: true });
+    const moved: Record<string, string> = {};
+    for (const key of ['videoFile', 'thumbFile']) {
+      const f = item[key];
+      if (f && fs.existsSync(f)) { const dest = path.join(dir, path.basename(f)); fs.renameSync(f, dest); moved[key] = dest; }
+    }
+    fs.writeFileSync(path.join(dir, `${item.id}.json`), JSON.stringify({ ...item, ...moved, quarantinedAt: new Date().toISOString(), reason }, null, 2));
+    console.warn(`[UploadQueue] ⛔ Not uploading "${item.fields?.title}" to ${item.channelId}: ${reason} (kept in data/pending_uploads/_quarantine)`);
+  } catch (e: any) {
+    console.warn(`[UploadQueue] Could not quarantine ${item.id}: ${e.message}`);
+  }
+}
+
 async function processPendingUploads(): Promise<void> {
   if (processingPendingUploads) return;
   processingPendingUploads = true;
@@ -768,6 +794,11 @@ async function processPendingUploads(): Promise<void> {
         if (r.ok && j.success) {
           (item as any).done = true;
           console.log(`[UploadQueue] ✓ Uploaded queued video "${item.fields.title}" to ${ch.name}: ${j.videoUrl}`);
+        } else if (j.offNiche) {
+          // Refused by the channel filter: keep the video (quarantine), never upload it here.
+          quarantinePendingUpload(item, String(j.error || 'off-niche'));
+          (item as any).done = true;
+          (item as any).quarantined = true;
         } else {
           item.attempts++;
           item.lastError = String(j.error || r.status).slice(0, 300);
@@ -779,7 +810,7 @@ async function processPendingUploads(): Promise<void> {
         item.lastError = e.message;
       }
     }
-    for (const it of list) if ((it as any).done) { for (const f of [it.videoFile, it.thumbFile]) { try { if (f) fs.unlinkSync(f); } catch (_) {} } }
+    for (const it of list) if ((it as any).done && !(it as any).quarantined) { for (const f of [it.videoFile, it.thumbFile]) { try { if (f) fs.unlinkSync(f); } catch (_) {} } }
     // Re-read so uploads queued while we were working are kept.
     const doneIds = new Set(list.filter(i => (i as any).done).map(i => i.id));
     const updated = new Map(list.map(i => [i.id, i]));
@@ -1637,6 +1668,23 @@ function pcmOrWavToFile(buf: Buffer, mime: string, out: string): void {
   if (r.status !== 0) throw new Error(`ffmpeg PCM->WAV failed: ${String(r.stderr || '').slice(0, 200)}`);
 }
 
+/** Duration of a PCM WAV file from its header (0 when unreadable). */
+function wavDurationSec(file: string): number {
+  try {
+    const b = fs.readFileSync(file);
+    if (b.slice(0, 4).toString('ascii') !== 'RIFF') return 0;
+    const channels = b.readUInt16LE(22), rate = b.readUInt32LE(24), bits = b.readUInt16LE(34);
+    let off = 12;
+    while (off + 8 <= b.length) {
+      const id = b.slice(off, off + 4).toString('ascii');
+      const size = b.readUInt32LE(off + 4);
+      if (id === 'data') return Math.min(size, b.length - off - 8) / (rate * channels * (bits / 8));
+      off += 8 + size + (size % 2);
+    }
+  } catch (_) {}
+  return 0;
+}
+
 async function generateGeminiTTS(text: string, edgeVoice?: string, rate?: string): Promise<Buffer> {
   const key = process.env.GEMINI_API_KEY || '';
   if (!key) throw new Error('no GEMINI_API_KEY');
@@ -1652,10 +1700,13 @@ async function generateGeminiTTS(text: string, edgeVoice?: string, rate?: string
     if (cur && (cur + ' ' + p).split(/\s+/).length > 900) { chunks.push(cur); cur = p; } else cur = cur ? `${cur}\n\n${p}` : p;
   }
   if (cur) chunks.push(cur);
-  const direction = `Read this as ${pick.style}, talking to one viewer. Natural conversational pace, small pauses between ideas, warm and honest, never salesy or announcer-like. Read every word exactly as written:`;
+  // NO spoken-style instructions in the request: the TTS models sometimes READ such a "director's
+  // note" aloud (it ended up at the start of a Short on 2026-11-21). The voice itself carries the
+  // character; the request contains only the words to say. A length check below rejects any audio
+  // that is much longer (extra speech) or shorter (cut off) than the script.
 
   const tmp: string[] = [];
-  const cacheKey = createHash('sha1').update(`${voice}|${prepared}`).digest('hex');
+  const cacheKey = createHash('sha1').update(`v2|${voice}|${prepared}`).digest('hex');
   const cachedRaw = geminiTtsRawCache.get(cacheKey);
   try {
     if (cachedRaw) {
@@ -1672,15 +1723,24 @@ async function generateGeminiTTS(text: string, edgeVoice?: string, rate?: string
         try {
           const t0 = Date.now();
           const r = await axios.post(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`, {
-            contents: [{ parts: [{ text: `${direction}\n\n${chunks[ci]}` }] }],
+            contents: [{ parts: [{ text: chunks[ci] }] }],
             generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } },
           }, { timeout: 150000, headers: { 'Content-Type': 'application/json' } });
           const d = r.data?.candidates?.[0]?.content?.parts?.find((p: any) => p.inlineData)?.inlineData;
           if (!d?.data) throw new Error('no audio in response');
           const f = path.join(os.tmpdir(), `gtts_${Date.now()}_${ci}.wav`);
           pcmOrWavToFile(Buffer.from(d.data, 'base64'), String(d.mimeType || ''), f);
+          // Length check: natural speech is ~2.2-3.3 words/s. Much longer = the model said things
+          // that are not in the script; much shorter = it stopped early. Either way, don't use it.
+          const secs = wavDurationSec(f);
+          const words = chunks[ci].split(/\s+/).filter(Boolean).length;
+          const expected = words / 2.65;
+          if (secs > expected * 1.25 + 2 || secs < expected * 0.6 - 1) {
+            try { fs.unlinkSync(f); } catch (_) {}
+            throw new Error(`audio length ${secs.toFixed(1)}s does not match ${words} words (expected ~${expected.toFixed(0)}s)`);
+          }
           tmp.push(f);
-          console.log(`Gemini TTS: ✓ chunk ${ci + 1}/${chunks.length} with ${model} (${voice}) in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+          console.log(`Gemini TTS: ✓ chunk ${ci + 1}/${chunks.length} with ${model} (${voice}) in ${((Date.now() - t0) / 1000).toFixed(1)}s, ${secs.toFixed(1)}s audio for ${words} words`);
           done = true;
           break;
         } catch (err: any) {
@@ -1690,7 +1750,7 @@ async function generateGeminiTTS(text: string, edgeVoice?: string, rate?: string
           // 429 = this model's free daily quota is used up: bench it until the quota resets.
           if (status === 429) geminiTtsBench.set(model, Date.now() + msUntilQuotaReset());
           else if (status === 404 || status === 400) geminiTtsBench.set(model, Date.now() + 24 * 3600_000);
-          else geminiTtsBench.set(model, Date.now() + 10 * 60_000);
+          else if (!/audio length/.test(msg)) geminiTtsBench.set(model, Date.now() + 10 * 60_000); // a length mismatch is a one-off: try the next model, no bench
         }
       }
       if (!done) throw new Error(`all Gemini TTS models unavailable (${errors.join(' | ')})`);

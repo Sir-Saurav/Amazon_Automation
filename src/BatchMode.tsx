@@ -20,6 +20,7 @@ import { generateShortsPlan, fetchShortsStockAssets, type ShortsPlan } from './u
 import { renderShortsVideoBlob } from './utils/shortsRenderer';
 import ChannelAnalyticsPanel from './components/ChannelAnalyticsPanel';
 import ChannelFilterPanel from './components/ChannelFilterPanel';
+import { searchName } from './utils/seoTitle';
 import { routeProductToChannels, CHANNEL_PERSONAS, FOCUS_CHANNEL_IDS, pickPlaylist, youtubeCategoryFor, type ChannelPersona } from './utils/channelPersonas';
 
 // Per-channel YouTube Data API keys live in .env (VITE_YT_API_KEY_<CHANNEL_ID>), never in source.
@@ -1394,7 +1395,7 @@ export default function BatchMode({
           dna.overlayLayout,
           30,
           group.bgMusicVolume ?? 0.20,
-          { sections: lastScriptSections }
+          { sections: lastScriptSections, ...(() => { const sn = searchName(productTitle); return sn.base.split(' ').length >= 2 ? { productName: sn.base, productSub: `${sn.noun || 'Product'} review` } : {}; })() }
         );
 
         if (!videoBlob) {
@@ -1809,6 +1810,8 @@ export default function BatchMode({
       const allImages = products.flatMap(p => p.images.map(src => ({ src, alt: p.name })));
       const longform = {
         sections: fitted.script.sections,
+        productName: topic.title.split(':')[0].trim(),
+        productSub: topic.kind === 'versus' ? 'Head-to-head' : 'Buying guide',
         segments: segments.map(s => ({
           start: s.startSec,
           end: s.endSec,
