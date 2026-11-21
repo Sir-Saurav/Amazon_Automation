@@ -628,7 +628,7 @@ function uploadHoldReason(channel: YouTubeChannelRecord, kind?: VideoKind): { un
 
 // -- Publish schedule (focus plan) --------------------------------------------
 // Videos upload private with publishAt so each channel publishes on a steady rhythm instead of bursts.
-// Hours are US Eastern: long videos 09/14/19, Shorts 11/16/21 (env overrides, comma-separated hours).
+// Times are US Eastern by day of week (US_PUBLISH_SCHEDULE below); env hours override.
 const PUBLISH_TZ = process.env.YOUTUBE_PUBLISH_TZ || 'America/New_York';
 const parseHours = (v: string | undefined, def: number[]) => {
   const h = String(v || '').split(',').map(x => x.trim()).filter(Boolean).map(Number).filter(x => Number.isInteger(x) && x >= 0 && x <= 23);
@@ -637,9 +637,23 @@ const parseHours = (v: string | undefined, def: number[]) => {
 const LONG_PUBLISH_HOURS = parseHours(process.env.YOUTUBE_LONG_PUBLISH_HOURS, [9, 14, 19]);
 const SHORT_PUBLISH_HOURS = parseHours(process.env.YOUTUBE_SHORT_PUBLISH_HOURS, [11, 16, 21]);
 const SCHEDULE_PUBLISHING = !/^(0|false|off|no)$/i.test(String(process.env.YOUTUBE_SCHEDULE_PUBLISHING ?? 'true'));
+// US audience schedule (US Eastern, by day of week). Long videos go out in the early afternoon so
+// YouTube can test them before the 6-10 PM evening peak (East coast after work = West coast
+// afternoon); weekends in the morning (Sunday ~10 AM is the strongest long-form slot in 2026 data).
+// Shorts follow the Shorts-feed peaks: weekday lunch and evening, Friday 4-7 PM, weekend afternoons.
+// Sources: Buffer 2026 (1.8M videos), SocialPilot 2026 (301k videos), Hopper HQ US peak hours.
+// Setting YOUTUBE_LONG_PUBLISH_HOURS / YOUTUBE_SHORT_PUBLISH_HOURS in .env replaces this with fixed hours.
+type PublishSlot = [number, number]; // [hour, minute]
+const US_PUBLISH_SCHEDULE: Record<VideoKind, { weekday: PublishSlot[]; fri: PublishSlot[]; sat: PublishSlot[]; sun: PublishSlot[] }> = {
+  long: { weekday: [[12, 0], [14, 30], [16, 30]], fri: [[12, 0], [14, 0], [16, 0]], sat: [[9, 30], [11, 0], [13, 30]], sun: [[9, 0], [10, 0], [12, 0]] },
+  short: { weekday: [[12, 30], [18, 30], [20, 30]], fri: [[16, 0], [18, 0], [19, 30]], sat: [[11, 0], [16, 0], [19, 30]], sun: [[10, 30], [15, 0], [19, 0]] },
+};
+/** Minutes added per focus channel so five channels never publish in the same minute. */
+const channelStaggerMin = (channelId: string) => Math.max(0, FOCUS_CHANNEL_IDS.indexOf(channelId)) * 6;
+
 /** UTC ms for a wall-clock hour in `tz` (handles daylight saving by measuring the zone offset at that instant). */
-export function zonedTimeToUtc(y: number, mo: number, d: number, h: number, tz: string): number {
-  const guess = Date.UTC(y, mo - 1, d, h, 0, 0);
+export function zonedTimeToUtc(y: number, mo: number, d: number, h: number, tz: string, min = 0): number {
+  const guess = Date.UTC(y, mo - 1, d, h, min, 0);
   const parts: Record<string, string> = {};
   for (const p of new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).formatToParts(new Date(guess))) parts[p.type] = p.value;
   const asZone = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour % 24, +parts.minute);
@@ -647,16 +661,27 @@ export function zonedTimeToUtc(y: number, mo: number, d: number, h: number, tz: 
 }
 /** Next free publish slot for this channel and kind, at least 20 minutes from now. */
 function nextPublishSlot(channelId: string, kind: VideoKind, now = Date.now()): Date {
-  const hours = kind === 'short' ? SHORT_PUBLISH_HOURS : LONG_PUBLISH_HOURS;
-  const taken = new Set(loadUploadHistory()
-    .filter(h => h.channelId === channelId && (h.kind || 'long') === kind && h.publishAt)
-    .map(h => Date.parse(h.publishAt!)));
+  const fixedHours = kind === 'short' ? process.env.YOUTUBE_SHORT_PUBLISH_HOURS : process.env.YOUTUBE_LONG_PUBLISH_HOURS;
+  const history = loadUploadHistory().filter(h => h.channelId === channelId && (h.kind || 'long') === kind && h.publishAt);
+  const taken = new Set(history.map(h => Date.parse(h.publishAt!)));
   const earliest = now + 20 * 60_000;
   const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: PUBLISH_TZ, year: 'numeric', month: '2-digit', day: '2-digit' });
+  const wd = new Intl.DateTimeFormat('en-US', { timeZone: PUBLISH_TZ, weekday: 'short' });
+  const stagger = channelStaggerMin(channelId);
   for (let day = 0; day < 30; day++) {
-    const [y, m, d] = fmt.format(new Date(now + day * 24 * 3600_000)).split('-').map(Number);
-    for (const h of hours) {
-      const t = zonedTimeToUtc(y, m, d, h, PUBLISH_TZ);
+    const ref = new Date(now + day * 24 * 3600_000);
+    const [y, m, d] = fmt.format(ref).split('-').map(Number);
+    const dow = wd.format(new Date(zonedTimeToUtc(y, m, d, 12, PUBLISH_TZ)));
+    const plan = US_PUBLISH_SCHEDULE[kind];
+    const slots: PublishSlot[] = fixedHours
+      ? (kind === 'short' ? SHORT_PUBLISH_HOURS : LONG_PUBLISH_HOURS).map(h => [h, 0] as PublishSlot)
+      : dow === 'Fri' ? plan.fri : dow === 'Sat' ? plan.sat : dow === 'Sun' ? plan.sun : plan.weekday;
+    // A day already holding its full set of this kind (e.g. scheduled under the old hours) is full.
+    const dayStart = zonedTimeToUtc(y, m, d, 0, PUBLISH_TZ), dayEnd = dayStart + 24 * 3600_000;
+    const usedToday = history.filter(h => { const t = Date.parse(h.publishAt!); return t >= dayStart && t < dayEnd; }).length;
+    if (usedToday >= slots.length) continue;
+    for (const [h, mi] of slots) {
+      const t = zonedTimeToUtc(y, m, d, h, PUBLISH_TZ, mi + stagger);
       if (t >= earliest && !taken.has(t)) return new Date(t);
     }
   }
@@ -4799,6 +4824,17 @@ async function startServer() {
   // ── YouTube Multi-Channel Management & Direct Upload API ──────────────────
 
   // GET /api/youtube/channels → list all 13 channels with live token validation & accurate 24h quota
+  // US publish schedule preview: the weekly plan and each active channel's next long/Short slot.
+  app.get('/api/youtube/schedule-preview', (_req, res) => {
+    const et = (d: Date) => d.toLocaleString('en-US', { timeZone: PUBLISH_TZ, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    const next: Record<string, any> = {};
+    for (const id of activeFilterChannelIds()) {
+      const l = nextPublishSlot(id, 'long'), s = nextPublishSlot(id, 'short');
+      next[id] = { long: l.toISOString(), longET: et(l), short: s.toISOString(), shortET: et(s) };
+    }
+    res.json({ timezone: PUBLISH_TZ, scheduling: SCHEDULE_PUBLISHING, plan: US_PUBLISH_SCHEDULE, staggerMinutesPerChannel: 6, next });
+  });
+
   // Channel product filters: which product types each focus channel uploads.
   app.get('/api/channel-filters', (_req, res) => {
     res.json({ filters: loadChannelFilters(), activeChannelIds: activeFilterChannelIds() });
@@ -5730,8 +5766,8 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
           description: safeDescription,
           tags: safeTags,
           categoryId: requestedCategory, // 28 Science & Technology (default), 26 Howto & Style for buying guides
-          defaultLanguage: 'en',
-          defaultAudioLanguage: 'en',
+          defaultLanguage: 'en-US', // US audience: US English metadata and audio
+          defaultAudioLanguage: 'en-US',
         },
         status: {
           privacyStatus: privacyStatus || 'public',

@@ -2682,11 +2682,15 @@ export const renderVideoWebCodecs = async (
     const brollSeqs = brollSeqsRaw.filter((s): s is FrameSequence => !!s && s.frameCount > 1);
     sequences.push(...brollSeqs);
 
-    // Intro = a short brand sting (max 3.5 s), never a long wait before the hook. With a script the
+    // Intro = a short brand sting (4.5 s), never a long wait before the hook. With a script the
     // video COLD-OPENS on the hook and the sting plays right after it (viewers decide in seconds).
-    const INTRO_MAX_SEC = 3.5;
+    // Brand intros reveal the channel name near the END, so the sting is the intro's LAST 4.5 s
+    // (stopping 0.5 s before its final fade): the build-up leads straight into the name, which holds.
+    const INTRO_MAX_SEC = 4.5;
     const introFull = introBlob ? Math.max(introSeq?.duration || 0, introAudio?.duration || 0) : 0;
     const introDur = Math.min(introFull, INTRO_MAX_SEC);
+    const introOffsetSec = introFull > INTRO_MAX_SEC + 0.5 ? introFull - 0.5 - INTRO_MAX_SEC : Math.max(0, introFull - INTRO_MAX_SEC);
+    const introOffsetFrames = Math.round(introOffsetSec * fps);
     const outroDur = outroBlob ? Math.max(outroSeq?.duration || 0, outroAudio?.duration || 0) : 0;
     const NI = Math.round(introDur * fps);
     const NO = Math.round(outroDur * fps);
@@ -2729,7 +2733,7 @@ export const renderVideoWebCodecs = async (
     };
 
     // Voice is split around the intro sting when cold-opening (hook -> sting -> rest).
-    mixIn(introAudio, introStartSample, introSamples, 1, 0, introFull > introDur ? 0.45 : 0);
+    mixIn(introAudio, introStartSample, introSamples, 1, Math.round(introOffsetSec * sr), introFull > introDur ? 0.45 : 0);
     if (coldOpen) {
       mixIn(voiceAudio, 0, introStartSample);
       mixIn(voiceAudio, introStartSample + introSamples, outroStartSample - introStartSample - introSamples, 1, introStartSample);
@@ -3158,7 +3162,7 @@ export const renderVideoWebCodecs = async (
         drawRankBadge(ctx, width, height, timeline, elapsed, accent);
         for (const b of bumpers) drawChapterBumper(ctx, width, height, b.title, b.eyebrow, elapsed, b.start, accent);
         if (hookName) drawHookTitle(ctx, width, height, hookName, hookSub, elapsed, accent, Math.min(3.6, introStartSec > 0 ? introStartSec - 0.4 : 3.6));
-        drawLongformCaptions(ctx, width, height, timeline, elapsed, '#FDE047');
+        drawLongformCaptions(ctx, width, height, timeline, elapsed, '#FDE047', coldOpen ? introStartSec : undefined);
       }
       drawLongformProgressBar(ctx, width, height, elapsed, slideDuration, accent, sectionStarts);
     };
@@ -3216,7 +3220,8 @@ export const renderVideoWebCodecs = async (
       if (i >= HF && i < HF + NI) {
         // INTRO STING (after the hook when cold-opening): dissolves in from and out to the slideshow.
         const k = i - HF;
-        if (introSeq) await io(introSeq.ensure([Math.min(k, Math.max(0, introSeq.frameCount - 1))]));
+        const kSrc = k + introOffsetFrames; // frame inside the intro file (sting = its last 4.5 s)
+        if (introSeq) await io(introSeq.ensure([Math.min(kSrc, Math.max(0, introSeq.frameCount - 1))]));
         const aIn = coldOpen && k < XF_INTRO ? easeInOutSine((k + 1) / (XF_INTRO + 1)) : 1;
         const aOut = k >= NI - XF_INTRO ? 1 - easeInOutSine((k - (NI - XF_INTRO) + 1) / (XF_INTRO + 1)) : 1;
         const introAlpha = Math.min(aIn, aOut);
@@ -3224,7 +3229,7 @@ export const renderVideoWebCodecs = async (
           const layers = await ensureSlideshowTimed(introStartSec);
           drawSlideshow(introStartSec, layers);
         }
-        const bmp = introSeq?.get(Math.min(k, Math.max(0, (introSeq?.frameCount || 1) - 1)));
+        const bmp = introSeq?.get(Math.min(kSrc, Math.max(0, (introSeq?.frameCount || 1) - 1)));
         if (bmp) drawBitmapCover(bmp, introAlpha);
         else if (introAlpha === 1) drawAutoIntro(ctx, canvas, k / fps, channelName, videoFormat);
       } else if (i < NI + NS) {
