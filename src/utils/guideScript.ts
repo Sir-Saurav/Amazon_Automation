@@ -10,6 +10,7 @@
  */
 
 import { generateText, type AIProvider, getSeoProductName } from './aiUtils';
+import { guideNounFromTitles, searchName } from './seoTitle';
 import type { ChannelPersona } from './channelPersonas';
 import { parsePrice } from './channelPersonas';
 import {
@@ -78,6 +79,9 @@ const TYPE_PATTERNS: Array<[RegExp, string, string]> = [
 
 /** Product type shared by most of the products (by earliest mention in each title). */
 export function detectGuideType(titles: string[]): { type: string; typePlural: string } {
+  // The product classifier (same one the channel filters use) knows the head noun of each title.
+  const fromClassifier = guideNounFromTitles(titles);
+  if (fromClassifier) return fromClassifier;
   const counts = new Map<string, { n: number; plural: string }>();
   for (const t of titles) {
     const hit = TYPE_PATTERNS.map(([re, s, p]) => ({ s, p, i: t.search(re) })).filter(x => x.i >= 0).sort((a, b) => a.i - b.i)[0];
@@ -209,7 +213,7 @@ export async function writeGuideScript(
   let best: LeanScriptSection[] | null = null;
   for (let attempt = 1; attempt <= 2; attempt++) {
     const raw = await generateText(provider, buildGuidePrompt(products, topic, targetWords, persona)
-      + (attempt > 1 ? `\n\nIMPORTANT: your previous answer skipped products or sections. Write EVERY section, about ${targetWords} words in total.` : ''));
+      + (attempt > 1 ? `\n\nIMPORTANT: your previous answer skipped products or sections. Write EVERY section, about ${targetWords} words in total.` : ''), { task: 'script' });
     const sections = parseSections(raw);
     const complete = hasAllProducts(sections, products) && sections.some(s => /which one|should you buy|verdict/i.test(s.section));
     const words = countWords(joinSections(sections));
@@ -323,7 +327,7 @@ export function toGuideProduct(scrape: any, amazonUrl: string, affiliateLink: st
       reviewsSummary: scrape?.reviewsSummary,
       reviewSnippets: scrape?.userReviewSnippets,
     },
-    name: getSeoProductName(title),
+    name: (() => { const b = searchName(title).base; return b.split(' ').length >= 2 ? b : getSeoProductName(title); })(),
     price: parsePrice(scrape?.price),
     amazonUrl,
     affiliateLink,

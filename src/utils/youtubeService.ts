@@ -1,3 +1,4 @@
+import { normalizeChannelFilters, type ChannelFilterMap } from './productFilter';
 export interface YouTubeChannelConfig {
   id: string;
   name: string;
@@ -16,6 +17,8 @@ export interface YouTubeChannelConfig {
   statusMessage?: string;
   /** Channel can set thumbnails/comments through another channel's Cloud project when its own quota runs out. */
   hasBackup?: boolean;
+  /** Backup login expired (Google revoked its refresh token); needs a reconnect. */
+  backupExpired?: boolean;
   backupClientOf?: string;
   isBackupProvider?: boolean;
   cloudProject?: string;
@@ -46,6 +49,12 @@ export interface YouTubeUploadParams {
   categoryId?: string;
   /** Niche playlist on the channel (created on first use). */
   playlistTitle?: string;
+  /** Product facts for the server's channel-filter check (the server refuses off-niche uploads). */
+  productTitle?: string;
+  productPrice?: string;
+  productBreadcrumb?: string[];
+  /** Buying guides: every product in the video. */
+  guideProducts?: { title: string; price?: string; breadcrumb?: string[] }[];
 }
 
 export interface YouTubeUploadResult {
@@ -122,6 +131,18 @@ export async function saveChannelCredentials(channelId: string, payload: { clien
   return Boolean(data.success);
 }
 
+/** Channel product filters (falls back to the built-in defaults if the server is unreachable). */
+export async function fetchChannelFilters(): Promise<ChannelFilterMap> {
+  try {
+    const res = await fetch('/api/channel-filters');
+    if (res.ok) {
+      const j = await res.json();
+      if (j?.filters) return normalizeChannelFilters(j.filters);
+    }
+  } catch (_) {}
+  return normalizeChannelFilters(null);
+}
+
 /**
  * Upload a generated video blob directly to YouTube.
  */
@@ -163,6 +184,10 @@ export async function uploadVideoToYouTube(params: YouTubeUploadParams, retriesL
       if (asin) formData.append('asin', asin);
       if (categoryId) formData.append('categoryId', categoryId);
       if (playlistTitle) formData.append('playlistTitle', playlistTitle);
+      if (params.productTitle) formData.append('productTitle', params.productTitle);
+      if (params.productPrice) formData.append('productPrice', params.productPrice);
+      if (params.productBreadcrumb?.length) formData.append('productBreadcrumb', JSON.stringify(params.productBreadcrumb));
+      if (params.guideProducts?.length) formData.append('guideProducts', JSON.stringify(params.guideProducts));
 
       // Set generous 30-minute timeout for large video uploads
       xhr.timeout = 30 * 60 * 1000;

@@ -8,11 +8,14 @@ import path from 'path';
 import { exec, spawn, spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
+import { createHash } from 'crypto';
 import ffmpegPath from 'ffmpeg-static';
 import { google } from 'googleapis';
 import multer from 'multer';
 import { cleanScript } from './src/utils/aiUtils';
 import { guardAffiliateLinks } from './src/utils/affiliateGuard';
+import { designatedChannel, normalizeChannelFilters, type ChannelFilterMap } from './src/utils/productFilter';
+import { FOCUS_CHANNEL_IDS } from './src/utils/channelPersonas';
 import { registerPinterestRoutes } from './src/pinterest/studio';
 import {
   prepSpeech,
@@ -142,6 +145,8 @@ export interface YouTubeChannelRecord {
   /** Second authorisation of this channel made through ANOTHER channel's OAuth app (its Cloud project
    *  pays the quota). Used for thumbnails/comments when this channel's own project is out of quota. */
   backupTokens?: any;
+  /** Set when the backup login's refresh token stopped working (needs a reconnect). */
+  backupExpiredAt?: string;
   /** id of the channel whose OAuth client (clientId/secret) issued backupTokens. */
   backupClientOf?: string;
   dailyLimit: number;
@@ -356,7 +361,79 @@ async function withYouTubeQuotaFallback<T>(channel: YouTubeChannelRecord, label:
     const backup = getBackupOAuthClient(channel);
     if (!backup) throw err;
     console.log(`[YouTube API] ${channel.name}: own project is out of quota for ${label}; using backup project (${channel.backupClientOf}).`);
-    return await fn(google.youtube({ version: 'v3', auth: backup }));
+    try {
+      return await fn(google.youtube({ version: 'v3', auth: backup }));
+    } catch (bErr: any) {
+      if (isOAuthGrantError(bErr)) {
+        markBackupExpired(channel.id, true);
+        const e: any = new Error(`Thumbnail backup login for ${channel.name} has expired (invalid_grant). Reconnect "Thumbnail backup" in the channel hub; waiting thumbnails are applied right after.`);
+        e.backupExpired = true;
+        throw e;
+      }
+      throw bErr;
+    }
+  }
+}
+
+// ── Channel product filters (data/channel_filters.json; defaults in src/utils/productFilter.ts) ──
+const CHANNEL_FILTERS_FILE = path.resolve(process.cwd(), 'data', 'channel_filters.json');
+function loadChannelFilters(): ChannelFilterMap {
+  try { if (fs.existsSync(CHANNEL_FILTERS_FILE)) return normalizeChannelFilters(JSON.parse(fs.readFileSync(CHANNEL_FILTERS_FILE, 'utf8'))); } catch (e: any) { console.warn('[Channel filter] Could not read channel_filters.json:', e.message); }
+  return normalizeChannelFilters(null);
+}
+/** Active focus channels in routing priority order. */
+function activeFilterChannelIds(): string[] {
+  const chans = loadYouTubeChannels();
+  return FOCUS_CHANNEL_IDS.filter(id => chans.some(c => c.id === id && !c.paused));
+}
+function checkUploadAgainstChannelFilter(channelId: string, body: any): { ok: boolean; reason: string; designated?: string | null } {
+  if (body?.allowOffNiche === 'true' || body?.allowOffNiche === true) return { ok: true, reason: 'override' };
+  const filters = loadChannelFilters();
+  if (!filters[channelId]) return { ok: true, reason: 'channel has no filter' };
+  const ids = activeFilterChannelIds();
+  let guide: { title: string; price?: string; breadcrumb?: string[] }[] = [];
+  try { guide = body?.guideProducts ? (typeof body.guideProducts === 'string' ? JSON.parse(body.guideProducts) : body.guideProducts) : []; } catch (_) { guide = []; }
+  if (Array.isArray(guide) && guide.length > 0) {
+    const off = guide.map(p => ({ p, r: designatedChannel(p, filters, ids) })).filter(x => x.r.channelId !== channelId);
+    if (off.length === 0) return { ok: true, reason: 'all guide products fit' };
+    return { ok: false, designated: off[0].r.channelId, reason: `${off.length} of ${guide.length} guide products are not for this channel (e.g. "${String(off[0].p.title).slice(0, 60)}": ${off[0].r.reason})` };
+  }
+  const productTitle = String(body?.productTitle || '').trim();
+  if (!productTitle) return { ok: true, reason: 'no product title sent' }; // older clients; the batch routes by the same filter
+  let breadcrumb: string[] | undefined;
+  try { breadcrumb = body.productBreadcrumb ? (typeof body.productBreadcrumb === 'string' ? JSON.parse(body.productBreadcrumb) : body.productBreadcrumb) : undefined; } catch (_) { breadcrumb = undefined; }
+  const r = designatedChannel({ title: productTitle, price: body.productPrice, breadcrumb }, filters, ids);
+  if (r.channelId === channelId) return { ok: true, reason: r.reason };
+  return { ok: false, designated: r.channelId, reason: r.channelId ? `"${productTitle.slice(0, 70)}" belongs on ${r.channelId} (${r.classification.typeLabel}), not ${channelId}.` : `"${productTitle.slice(0, 70)}" fits no channel: ${r.reason}` };
+}
+
+/** Refresh token expired/revoked (Google OAuth apps in "Testing" mode expire them after 7 days). */
+function isOAuthGrantError(err: any): boolean {
+  const s = `${err?.message || ''} ${err?.response?.data?.error || ''} ${err?.response?.data?.error_description || ''}`;
+  return /invalid_grant|expired or revoked|Token has been expired/i.test(s);
+}
+
+function markBackupExpired(channelId: string, expired: boolean): void {
+  try {
+    const all = loadYouTubeChannels();
+    const cur = all.find(c => c.id === channelId);
+    if (!cur) return;
+    if (expired && !cur.backupExpiredAt) { cur.backupExpiredAt = new Date().toISOString(); saveYouTubeChannels(all); console.warn(`[YouTube API] ⚠ Thumbnail backup login for "${cur.name}" has expired — reconnect it in the channel hub.`); }
+    else if (!expired && cur.backupExpiredAt) { delete cur.backupExpiredAt; saveYouTubeChannels(all); }
+  } catch (_) {}
+}
+
+/**
+ * Checks every channel's backup login with a token refresh (OAuth endpoint only, costs no YouTube
+ * quota) so an expired backup shows up in the channel hub before a thumbnail ever fails.
+ */
+async function checkBackupLogins(): Promise<void> {
+  for (const c of loadYouTubeChannels()) {
+    if (!c.backupTokens?.refresh_token || c.paused) continue;
+    const client = getBackupOAuthClient(c);
+    if (!client) continue;
+    try { await client.getAccessToken(); markBackupExpired(c.id, false); }
+    catch (e: any) { if (isOAuthGrantError(e)) markBackupExpired(c.id, true); }
   }
 }
 
@@ -798,6 +875,13 @@ async function processPendingThumbnails(): Promise<void> {
         item.attempts++;
         item.lastError = describeThumbnailError(String(err?.response?.data?.error?.message || err?.message || err).replace(/<[^>]+>/g, '')).slice(0, 300);
         if (isQuotaError(err)) { quotaBlocked.add(item.channelId); item.nextAttemptAt = Date.now() + msUntilQuotaReset(); }
+        else if (err?.backupExpired || isOAuthGrantError(err)) {
+          // Expired login: keep the thumbnail (up to 14 days) until the backup is reconnected,
+          // which resets nextAttemptAt; never drop it after a few quick retries.
+          quotaBlocked.add(item.channelId);
+          const ageDays = (Date.now() - Date.parse(item.createdAt)) / 86400_000;
+          if (ageDays > 14) (item as any).done = true; else item.nextAttemptAt = Date.now() + 3 * 3600_000;
+        }
         else if (item.attempts >= 6 || /videoNotFound|not found/i.test(item.lastError)) (item as any).done = true;
         else item.nextAttemptAt = Date.now() + (/verify/i.test(item.lastError) ? 12 * 3600_000 : 30 * 60_000);
         console.warn(`[Thumbnails] Queued thumbnail for ${item.videoId} not applied yet: ${item.lastError}`);
@@ -1526,6 +1610,129 @@ async function synthUnitWithRetry(unit: SpeechUnit, voice: string): Promise<Buff
  * 4. House rate 1.09x (multiplied with optional persona rate) + small jitter
  * 5. ffmpeg highpass + compressor + loudnorm
  */
+// ── Gemini TTS (primary voice engine) ───────────────────────────────────────
+// Google's Gemini TTS voices sound far more human than Edge (natural breathing, emphasis and
+// rhythm), which is the single biggest "this is AI" tell in a faceless video. Each TTS model has its
+// OWN free daily quota, so the models form a pool; a model that answers 429 is benched until the
+// quota resets and the next one is used. If every model is out (or no key), Edge TTS takes over.
+const GEMINI_TTS_MODELS = (process.env.GEMINI_TTS_MODELS || 'gemini-3.8-flash-tts,gemini-3.1-flash-tts-preview,gemini-2.5-flash-preview-tts,gemini-3.8-flash-lite-tts')
+  .split(',').map(s => s.trim()).filter(Boolean);
+const geminiTtsBench = new Map<string, number>(); // model -> benched until (ms)
+/** Raw (unpolished, normal-speed) Gemini audio per script+voice: speed retries reuse it (no new request). */
+const geminiTtsRawCache = new Map<string, Buffer>();
+
+/** Channel voice (Edge id) -> Gemini voice with the same character. */
+const GEMINI_VOICE_FOR: Record<string, { voice: string; style: string }> = {
+  'en-US-AndrewMultilingualNeural': { voice: 'Sadaltager', style: 'a calm, confident and knowledgeable friend explaining computers over coffee' },
+  'en-US-BrianMultilingualNeural': { voice: 'Achird', style: 'a relaxed, friendly neighbour helping set up a living room' },
+  'en-US-EmmaMultilingualNeural': { voice: 'Laomedeia', style: 'a bright, warm and upbeat friend recommending what she carries every day' },
+  'en-US-ChristopherNeural': { voice: 'Iapetus', style: 'a crisp, steady studio tech explaining gear to a new creator' },
+  'en-US-AvaMultilingualNeural': { voice: 'Sulafat', style: 'a kind, practical and honest teacher helping a family choose' },
+};
+
+function pcmOrWavToFile(buf: Buffer, mime: string, out: string): void {
+  if (/wav/i.test(mime) || buf.slice(0, 4).toString('ascii') === 'RIFF') { fs.writeFileSync(out, buf); return; }
+  const rate = Number((mime.match(/rate=(\d+)/) || [])[1] || 24000);
+  const r = spawnSync(getFfmpegCommand(), ['-y', '-v', 'error', '-f', 's16le', '-ar', String(rate), '-ac', '1', '-i', 'pipe:0', out], { input: buf, windowsHide: true, timeout: 60000 });
+  if (r.status !== 0) throw new Error(`ffmpeg PCM->WAV failed: ${String(r.stderr || '').slice(0, 200)}`);
+}
+
+async function generateGeminiTTS(text: string, edgeVoice?: string, rate?: string): Promise<Buffer> {
+  const key = process.env.GEMINI_API_KEY || '';
+  if (!key) throw new Error('no GEMINI_API_KEY');
+  const prepared = prepSpeech(text, loadExtraPronunciations()).trim();
+  if (!prepared) throw new Error('nothing to speak');
+  const pick = GEMINI_VOICE_FOR[edgeVoice || ''] || GEMINI_VOICE_FOR['en-US-AndrewMultilingualNeural'];
+  const voice = process.env.GEMINI_TTS_VOICE || pick.voice;
+  // Paragraph-sized requests (<= ~900 words) keep every request well inside the audio length limit.
+  const paras = prepared.split(/\n\s*\n/).map(p => p.trim()).filter(Boolean);
+  const chunks: string[] = [];
+  let cur = '';
+  for (const p of paras) {
+    if (cur && (cur + ' ' + p).split(/\s+/).length > 900) { chunks.push(cur); cur = p; } else cur = cur ? `${cur}\n\n${p}` : p;
+  }
+  if (cur) chunks.push(cur);
+  const direction = `Read this as ${pick.style}, talking to one viewer. Natural conversational pace, small pauses between ideas, warm and honest, never salesy or announcer-like. Read every word exactly as written:`;
+
+  const tmp: string[] = [];
+  const cacheKey = createHash('sha1').update(`${voice}|${prepared}`).digest('hex');
+  const cachedRaw = geminiTtsRawCache.get(cacheKey);
+  try {
+    if (cachedRaw) {
+      const f = path.join(os.tmpdir(), `gtts_cached_${Date.now()}.wav`);
+      fs.writeFileSync(f, cachedRaw);
+      tmp.push(f);
+      console.log(`Gemini TTS: reusing cached voice audio (speed change only, no new request)`);
+    }
+    for (let ci = 0; ci < (cachedRaw ? 0 : chunks.length); ci++) {
+      let done = false;
+      const errors: string[] = [];
+      for (const model of GEMINI_TTS_MODELS) {
+        if ((geminiTtsBench.get(model) || 0) > Date.now()) continue;
+        try {
+          const t0 = Date.now();
+          const r = await axios.post(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`, {
+            contents: [{ parts: [{ text: `${direction}\n\n${chunks[ci]}` }] }],
+            generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } },
+          }, { timeout: 150000, headers: { 'Content-Type': 'application/json' } });
+          const d = r.data?.candidates?.[0]?.content?.parts?.find((p: any) => p.inlineData)?.inlineData;
+          if (!d?.data) throw new Error('no audio in response');
+          const f = path.join(os.tmpdir(), `gtts_${Date.now()}_${ci}.wav`);
+          pcmOrWavToFile(Buffer.from(d.data, 'base64'), String(d.mimeType || ''), f);
+          tmp.push(f);
+          console.log(`Gemini TTS: ✓ chunk ${ci + 1}/${chunks.length} with ${model} (${voice}) in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+          done = true;
+          break;
+        } catch (err: any) {
+          const status = err?.response?.status;
+          const msg = String(err?.response?.data?.error?.message || err?.message || err).slice(0, 160);
+          errors.push(`${model}: ${status || ''} ${msg}`);
+          // 429 = this model's free daily quota is used up: bench it until the quota resets.
+          if (status === 429) geminiTtsBench.set(model, Date.now() + msUntilQuotaReset());
+          else if (status === 404 || status === 400) geminiTtsBench.set(model, Date.now() + 24 * 3600_000);
+          else geminiTtsBench.set(model, Date.now() + 10 * 60_000);
+        }
+      }
+      if (!done) throw new Error(`all Gemini TTS models unavailable (${errors.join(' | ')})`);
+    }
+
+    // Join chunks with a short breath, apply the speaking-rate change (duration fitter / persona),
+    // then the same polish chain as Edge: trim edges, highpass, gentle compression, one loudnorm.
+    const listFile = path.join(os.tmpdir(), `gtts_list_${Date.now()}.txt`);
+    tmp.push(listFile);
+    const sil = path.join(os.tmpdir(), `gtts_sil_${Date.now()}.wav`);
+    tmp.push(sil);
+    await makeSilenceWav(sil, 0.35);
+    const parts: string[] = [];
+    tmp.filter(f => f.endsWith('.wav') && !f.includes('_sil_')).forEach((f, i) => { if (i > 0) parts.push(sil); parts.push(f); });
+    fs.writeFileSync(listFile, parts.map(p => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n'));
+    const pct = Number((String(rate || '').match(/^([+-]?\d+(?:\.\d+)?)%$/) || [])[1] || 0);
+    const tempo = Math.max(0.85, Math.min(1.15, 1 + pct / 100));
+    const out = path.join(os.tmpdir(), `gtts_out_${Date.now()}.mp3`);
+    tmp.push(out);
+    const af = [
+      'silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.05',
+      'areverse', 'silenceremove=start_periods=1:start_threshold=-50dB:start_silence=0.15', 'areverse',
+      ...(Math.abs(tempo - 1) > 0.004 ? [`atempo=${tempo.toFixed(3)}`] : []),
+      'highpass=f=70', 'acompressor=threshold=-20dB:ratio=2.5:attack=5:release=90:makeup=1.5', 'loudnorm=I=-16:TP=-1.5:LRA=9',
+    ].join(',');
+    if (!cachedRaw) {
+      const joined = path.join(os.tmpdir(), `gtts_joined_${Date.now()}.wav`);
+      tmp.push(joined);
+      const j = spawnSync(getFfmpegCommand(), ['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', listFile, '-c:a', 'pcm_s16le', joined], { windowsHide: true, timeout: 120000 });
+      if (j.status === 0 && fs.existsSync(joined)) {
+        geminiTtsRawCache.set(cacheKey, fs.readFileSync(joined));
+        while (geminiTtsRawCache.size > 12) geminiTtsRawCache.delete(geminiTtsRawCache.keys().next().value as string);
+      }
+    }
+    const r = spawnSync(getFfmpegCommand(), ['-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', listFile, '-af', af, '-ar', '48000', '-ac', '1', '-b:a', '192k', out], { windowsHide: true, timeout: 180000 });
+    if (r.status !== 0 || !fs.existsSync(out)) throw new Error(`ffmpeg polish failed: ${String(r.stderr || '').slice(0, 200)}`);
+    return fs.readFileSync(out);
+  } finally {
+    for (const f of tmp) { try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch (_) {} }
+  }
+}
+
 async function generateEdgeTTS(text: string, preferredVoice?: string, rate?: string, fallbackVoices?: string[]): Promise<Buffer> {
   if (!text || !text.trim()) {
     throw new Error('Edge TTS: refusing to synthesise empty text');
@@ -1789,6 +1996,8 @@ type AiProviderConfig = {
   maxTokens: number;
   timeoutMs?: number;
   extraHeaders?: Record<string, string>;
+  /** Extra JSON body fields per model (e.g. Z.ai's "thinking" switch). */
+  extraBody?: (model: string) => Record<string, unknown>;
   /** Start at a different model each request so per-model daily quotas drain evenly. */
   rotateModels?: boolean;
 };
@@ -1844,6 +2053,19 @@ function buildAiProviders(): AiProviderConfig[] {
   // "providers" that all hammered gemini-3-flash-preview (20 requests/day), split them into two pools
   // of distinct models and rotate through each pool so the daily allowance is spread out.
   const list: AiProviderConfig[] = [
+    {
+      // Z.ai GLM: first choice for script and title writing (see SCRIPT_TASKS). Free tier on this
+      // account (2026-11-21): glm-4.7-flash and glm-4.5-flash. GLM-5.x needs a balance; set
+      // ZAI_MODEL=glm-5.3 after topping up. Thinking off for flash models (11 s vs 80 s, same quality).
+      name: 'zai',
+      url: `${process.env.ZAI_BASE_URL || 'https://api.z.ai/api/paas/v4'}/chat/completions`,
+      key: process.env.ZAI_API_KEY || '',
+      model: process.env.ZAI_MODEL || 'glm-4.7-flash',
+      fallbackModels: ['glm-4.7-flash', 'glm-4.5-flash'],
+      maxTokens: 8192,
+      timeoutMs: 75000,
+      extraBody: (m) => (/^glm-5/.test(m) && !/flash/.test(m) ? { thinking: { type: 'enabled' } } : { thinking: { type: 'disabled' } }),
+    },
     {
       // Fast (≈2s) and with much larger free allowances — the workhorse.
       name: 'gemini-3.1-flash-lite',
@@ -2068,12 +2290,21 @@ function modelsForRequest(p: AiProviderConfig): string[] {
   return [...live.slice(start), ...live.slice(0, start)];
 }
 
+/** Writing tasks where quality matters most: Z.ai GLM goes first for these. */
+const SCRIPT_TASKS = new Set(['script', 'metadata', 'title']);
+
 function orderAiProviders(
   requested: string | undefined,
   providers: AiProviderConfig[],
+  task?: string,
 ): AiProviderConfig[] {
   const ordered: AiProviderConfig[] = [];
   const normalizedRequested = normalizeProviderName(requested);
+
+  if (task && SCRIPT_TASKS.has(task)) {
+    const zai = providers.find((p) => p.name === 'zai');
+    if (zai && isProviderAvailable(zai.name, zai.key) && hasUsableModel(zai)) ordered.push(zai);
+  }
 
   // The UI sends its selected provider (normally Gemini) on every call. Always putting it first is
   // what burned the Gemini daily quota by mid-video, so by default it is load-balanced like the rest.
@@ -2282,7 +2513,22 @@ async function startServer() {
       const preferredVoice = EDGE_TTS_VOICES.includes(voice) ? voice : EDGE_TTS_VOICES[0];
       console.log(`TTS: Edge TTS preferred="${preferredVoice}" | rate="${rate || 'default'}" | ${sanitizedText.length} chars (sanitized)`);
 
-      const audioBuffer = await generateEdgeTTS(sanitizedText, preferredVoice, rate, Array.isArray(fallbackVoices) ? fallbackVoices.map(String) : undefined);
+      // Gemini TTS first (human-sounding), Edge TTS as the automatic fallback. TTS_ENGINE=edge in .env
+      // (or engine:"edge" in the request) forces Edge; Pinterest's voice list requests stay on Edge.
+      let audioBuffer: Buffer | null = null;
+      const wantGemini = process.env.TTS_ENGINE !== 'edge' && req.body.engine !== 'edge' && !Array.isArray(fallbackVoices) && !!process.env.GEMINI_API_KEY;
+      if (wantGemini) {
+        try {
+          audioBuffer = await generateGeminiTTS(sanitizedText, preferredVoice, rate);
+          res.set('X-TTS-Engine', 'gemini');
+        } catch (gErr: any) {
+          console.warn(`TTS: Gemini TTS unavailable, using Edge TTS (${String(gErr?.message || gErr).slice(0, 300)})`);
+        }
+      }
+      if (!audioBuffer) {
+        audioBuffer = await generateEdgeTTS(sanitizedText, preferredVoice, rate, Array.isArray(fallbackVoices) ? fallbackVoices.map(String) : undefined);
+        res.set('X-TTS-Engine', 'edge');
+      }
 
       clearTimeout(routeTimer);
       if (res.headersSent) return; // Route timer already sent a response
@@ -3590,6 +3836,8 @@ async function startServer() {
       // ── EXTRACT PRODUCT METADATA, IMAGES & USER-GENERATED CONTENT ──
       let productTitle = '';
       let productDescription = '';
+      let scrapedPrice = '';
+      let scrapedBreadcrumb: string[] = [];
       const featureBullets: string[] = [];
       const specsList: string[] = [];
       const colorImages: string[] = [];
@@ -3635,6 +3883,8 @@ async function startServer() {
         // Parse from Jina Markdown
         const titleMatch = jinaMarkdown.match(/Title:\s*(.+)/i);
         productTitle = titleMatch ? titleMatch[1].replace(/^Amazon\.com:\s*/i, '').trim() : 'Amazon Product';
+        const pm = jinaMarkdown.match(/(?:Price|price)[^$\n]{0,40}(\$\s?\d[\d,]*(?:\.\d{2})?)/);
+        if (pm) scrapedPrice = pm[1].replace(/\s+/g, '');
 
         // Extract image URLs
         const imgRegex = /https:\/\/[^"'\s\)\\]+?(?:media-amazon|images-amazon)\.com\/images\/I\/[^"'\s\)\\]+?\.(?:jpg|jpeg|png|webp)/gi;
@@ -3675,8 +3925,28 @@ async function startServer() {
           || $('title').text().trim() 
           || 'Amazon Product';
         
-        productDescription = $('#feature-bullets').text().trim() 
-          || $('#productDescription').text().trim() 
+        // Price + category breadcrumb: channel routing needs both (laptops split at $500 between
+        // Gadget Verse and Gadget Scope; the breadcrumb is the most reliable product-type signal).
+        {
+          const priceSel = [
+            '#corePriceDisplay_desktop_feature_div .priceToPay .a-offscreen',
+            '#corePriceDisplay_desktop_feature_div .a-price .a-offscreen',
+            '#corePrice_feature_div .a-price .a-offscreen',
+            '#apex_desktop .a-price .a-offscreen',
+            '#priceblock_ourprice', '#priceblock_dealprice', '#price_inside_buybox', '#newBuyBoxPrice',
+            '#tp_price_block_total_price_ww .a-offscreen',
+          ];
+          for (const sel of priceSel) {
+            const t = $(sel).first().text().trim();
+            if (/\$\s?\d/.test(t)) { scrapedPrice = t.replace(/\s+/g, ''); break; }
+          }
+          const crumbs = $('#wayfinding-breadcrumbs_feature_div ul li a, #wayfinding-breadcrumbs_container ul li a')
+            .map((_, el) => $(el).text().trim().replace(/\s+/g, ' ')).get().filter(Boolean);
+          if (crumbs.length) scrapedBreadcrumb = crumbs;
+        }
+
+        productDescription = $('#feature-bullets').text().trim()
+          || $('#productDescription').text().trim()
           || $('meta[name="description"]').attr('content')?.trim() 
           || '';
 
@@ -4034,6 +4304,8 @@ async function startServer() {
         productVideos: finalProxiedVideos.slice(0, 10),
         colorImages: Array.from(new Set(colorImages)).slice(0, 12),
         variations,
+        price: scrapedPrice || undefined,
+        breadcrumb: scrapedBreadcrumb.length ? scrapedBreadcrumb : undefined,
         provider: successProvider
       });
     } catch (error: any) {
@@ -4057,7 +4329,7 @@ async function startServer() {
       }
     }, AI_ROUTE_TIMEOUT_MS);
 
-    const { provider, prompt, noCache } = req.body;
+    const { provider, prompt, noCache, task } = req.body;
     if (!prompt) {
       clearTimeout(routeTimer);
       return res.status(400).json({ error: 'Prompt is required' });
@@ -4078,7 +4350,7 @@ async function startServer() {
     }
 
     const providers = buildAiProviders();
-    const ordered = orderAiProviders(provider, providers);
+    const ordered = orderAiProviders(provider, providers, typeof task === 'string' ? task : undefined);
 
     if (ordered.length === 0) {
       clearTimeout(routeTimer);
@@ -4168,6 +4440,7 @@ async function startServer() {
               messages: [{ role: 'user', content: prompt }],
               temperature: 0.7,
               max_tokens: tokenCap,
+              ...(p.extraBody ? p.extraBody(modelName) : {}),
             },
             {
               headers: {
@@ -4466,6 +4739,28 @@ async function startServer() {
   // ── YouTube Multi-Channel Management & Direct Upload API ──────────────────
 
   // GET /api/youtube/channels → list all 13 channels with live token validation & accurate 24h quota
+  // Channel product filters: which product types each focus channel uploads.
+  app.get('/api/channel-filters', (_req, res) => {
+    res.json({ filters: loadChannelFilters(), activeChannelIds: activeFilterChannelIds() });
+  });
+  app.put('/api/channel-filters', express.json({ limit: '200kb' }), (req, res) => {
+    try {
+      const filters = normalizeChannelFilters(req.body?.filters);
+      fs.mkdirSync(path.dirname(CHANNEL_FILTERS_FILE), { recursive: true });
+      fs.writeFileSync(CHANNEL_FILTERS_FILE, JSON.stringify(filters, null, 2), 'utf8');
+      console.log('[Channel filter] Saved channel filters.');
+      res.json({ ok: true, filters });
+    } catch (e: any) {
+      res.status(400).json({ error: e.message || 'Could not save filters' });
+    }
+  });
+  // Dry run: where would this product go, and why (used by the filter tester in the channel hub).
+  app.post('/api/channel-filters/test', express.json({ limit: '50kb' }), (req, res) => {
+    const { title, price, breadcrumb } = req.body || {};
+    if (!title) return res.status(400).json({ error: 'title is required' });
+    res.json(designatedChannel({ title: String(title), price, breadcrumb }, loadChannelFilters(), activeFilterChannelIds()));
+  });
+
   app.get('/api/youtube/channels', async (req, res) => {
     reloadEnv();
     const forceCheck = req.query.forceCheck === 'true';
@@ -4563,6 +4858,7 @@ async function startServer() {
         status,
         statusMessage,
         hasBackup: Boolean(c.backupTokens?.refresh_token || c.backupTokens?.access_token),
+        backupExpired: Boolean(c.backupExpiredAt),
         backupClientOf: c.backupClientOf,
         isBackupProvider: getBackupProviderChannel(channels)?.id === c.id,
         cloudProject: (c.clientId || '').split('-')[0] || undefined,
@@ -4837,6 +5133,7 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
         }
         target.backupTokens = tokens;
         target.backupClientOf = provider.id;
+        delete target.backupExpiredAt;
         saveYouTubeChannels(channels);
         console.log(`[YouTube API] ✓ Thumbnail backup connected for "${target.name}" via ${provider.name}'s project.`);
         // Apply this channel's waiting thumbnails/comments right away.
@@ -5257,6 +5554,17 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
       if (channel.paused) {
         cleanupTempFiles();
         return res.status(409).json({ success: false, paused: true, channelId: channel.id, channelName: channel.name, error: `"${channel.name}" is paused (not a focus channel). Nothing was uploaded.` });
+      }
+
+      // Channel filter (last line of defence): the product must be one this channel's filter accepts.
+      // The batch already routes by the same filter; this catches any other path (old queue items, CI, manual).
+      {
+        const verdict = checkUploadAgainstChannelFilter(channel.id, req.body);
+        if (!verdict.ok) {
+          cleanupTempFiles();
+          console.warn(`[Channel filter] ✗ Refused "${title}" for ${channel.name}: ${verdict.reason}`);
+          return res.status(409).json({ success: false, offNiche: true, channelId: channel.id, channelName: channel.name, designatedChannelId: verdict.designated, error: `Not uploaded: ${verdict.reason}` });
+        }
       }
 
       // Check duplicate upload prevention (24h window)
@@ -5912,6 +6220,9 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
     // Analytics feedback loop: refresh 3 minutes after start, then every 12 hours.
     setTimeout(() => { refreshAllAnalytics().catch(e => console.warn('[Analytics]', e.message)); }, 3 * 60_000);
     setInterval(() => { refreshAllAnalytics().catch(e => console.warn('[Analytics]', e.message)); }, 12 * 3600_000);
+    // Expired "Thumbnail backup" logins show in the channel hub before a thumbnail fails.
+    setTimeout(() => { checkBackupLogins().catch(() => {}); }, 20_000);
+    setInterval(() => { checkBackupLogins().catch(() => {}); }, 6 * 3600_000);
   }
 
   const server = app.listen(PORT, host, () => {

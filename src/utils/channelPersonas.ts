@@ -4,6 +4,7 @@
  * Defines the channel personas (5 focus channels with niches; the rest are paused), script addenda, voice mappings,
  * and automated category/data routing rules.
  */
+import { designatedChannel, type ChannelFilterMap } from './productFilter';
 
 export interface ChannelPersona {
   id: string;                    // channel key / id matching youtube_channels.json
@@ -462,9 +463,40 @@ export function routeProductToChannels(
   productTitle: string,
   scrapeData: any,
   availableChannels: { id: string; name: string; paused?: boolean }[],
-  options: { explicitChannel?: boolean } = {}
+  options: {
+    explicitChannel?: boolean;
+    /** Channel filters; when given, routing follows them strictly (explicit picks are re-routed). */
+    filters?: ChannelFilterMap;
+    /** All channels (for re-routing an explicitly picked channel to the product's real channel). */
+    allChannels?: { id: string; name: string; paused?: boolean }[];
+    /** false = saving locally, keep the explicit channel. Default true. */
+    strict?: boolean;
+  } = {}
 ): { eligibleChannels: { id: string; name: string; persona: ChannelPersona }[]; skippedSummary: { channelId: string; reason: string }[] } {
   const skippedSummary: { channelId: string; reason: string }[] = [];
+
+  // Channel filters (productFilter.ts): one product -> the one channel whose filter accepts it.
+  if (options.filters) {
+    const pool = (options.allChannels || availableChannels).filter(ch => !ch.paused && FOCUS_CHANNEL_IDS.includes(ch.id));
+    const ids = FOCUS_CHANNEL_IDS.filter(id => pool.some(c => c.id === id));
+    const r = designatedChannel({ title: productTitle, price: scrapeData?.price, breadcrumb: scrapeData?.breadcrumb }, options.filters, ids);
+    const chosen = options.explicitChannel ? availableChannels[0] : undefined;
+    // Saving locally (no upload): keep the chosen channel's persona, only note a mismatch.
+    if (chosen && options.strict === false) {
+      if (r.channelId !== chosen.id) skippedSummary.push({ channelId: chosen.id, reason: `Note: filter says ${r.channelId || 'no channel'} (${r.reason}); kept ${chosen.name} because the video is only saved locally.` });
+      return { eligibleChannels: [{ id: chosen.id, name: chosen.name, persona: CHANNEL_PERSONAS[chosen.id] || CHANNEL_PERSONAS['gadget-verse'] }], skippedSummary };
+    }
+    if (!r.channelId) {
+      skippedSummary.push({ channelId: chosen?.id || '-', reason: `Not uploaded anywhere: ${r.reason}` });
+      return { eligibleChannels: [], skippedSummary };
+    }
+    const target = pool.find(c => c.id === r.channelId)!;
+    if (chosen && chosen.id !== target.id) {
+      skippedSummary.push({ channelId: chosen.id, reason: `Moved from ${chosen.name} to ${target.name}: ${r.reason}` });
+    }
+    return { eligibleChannels: [{ id: target.id, name: target.name, persona: CHANNEL_PERSONAS[target.id] || CHANNEL_PERSONAS['gadget-verse'] }], skippedSummary };
+  }
+
   const price = parsePrice(scrapeData?.price);
   const candidates = availableChannels.filter(ch => {
     if (ch.paused || !FOCUS_CHANNEL_IDS.includes(ch.id)) {

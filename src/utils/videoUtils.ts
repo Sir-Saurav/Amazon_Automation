@@ -5,6 +5,7 @@ import { Muxer as MP4Muxer, ArrayBufferTarget as MP4Target, FileSystemWritableFi
 import { FrameSequence, prepareFrameSequence, resolveMediaBlob, decodeAudioAtRate, yieldToEventLoop, finalizeRecordedVideo, type MediaInput } from './frameSequence';
 export type { MediaInput } from './frameSequence';
 import { buildLongformTimeline, planShots, captionZoneTop, drawLongformCaptions, drawSectionCard, drawLongformProgressBar, drawRankBadge, type LongformRenderOptions, type Shot } from './longformOverlays';
+import { makeProductCutout, studioStyle, drawStudioBackdrop, drawContactShadow, mixWhoosh, mixTick } from './studioLook';
 export type { LongformRenderOptions, LongformSection, LongformSegment } from './longformOverlays';
 
 // --- SHARED RENDERING UTILITIES ---
@@ -2493,6 +2494,7 @@ export const renderVideoWebCodecs = async (
   let keepAliveOsc: OscillatorNode | null = null;
   const sequences: FrameSequence[] = [];
   const slideBitmaps: ImageBitmap[] = [];
+  const cutoutBitmaps: ImageBitmap[] = [];
 
   let canvas: HTMLCanvasElement | null = null;
   let bgCanvas1: HTMLCanvasElement | null = null;
@@ -2615,6 +2617,15 @@ export const renderVideoWebCodecs = async (
       }
     }
 
+    // Studio look: cut products out of plain white listing photos (infographics stay as cards).
+    const cutouts: ({ bitmap: ImageBitmap; bounds: { x0: number; y0: number; x1: number; y1: number } } | null)[] = [];
+    for (const b of slideBitmaps) {
+      const cut = await makeProductCutout(b);
+      cutouts.push(cut);
+      if (cut) cutoutBitmaps.push(cut.bitmap);
+    }
+    console.log(`[Render] Studio cutouts: ${cutouts.filter(Boolean).length}/${slideBitmaps.length} product photos`);
+
     // ── 4. Frame-exact timeline ──
     const slideDurationRaw = voiceAudio.duration;
     const NS = Math.max(1, Math.round(slideDurationRaw * fps));
@@ -2656,40 +2667,69 @@ export const renderVideoWebCodecs = async (
     const brollSeqs = brollSeqsRaw.filter((s): s is FrameSequence => !!s && s.frameCount > 1);
     sequences.push(...brollSeqs);
 
-    const introDur = introBlob ? Math.max(introSeq?.duration || 0, introAudio?.duration || 0) : 0;
+    // Intro = a short brand sting (max 3.5 s), never a long wait before the hook. With a script the
+    // video COLD-OPENS on the hook and the sting plays right after it (viewers decide in seconds).
+    const INTRO_MAX_SEC = 3.5;
+    const introFull = introBlob ? Math.max(introSeq?.duration || 0, introAudio?.duration || 0) : 0;
+    const introDur = Math.min(introFull, INTRO_MAX_SEC);
     const outroDur = outroBlob ? Math.max(outroSeq?.duration || 0, outroAudio?.duration || 0) : 0;
     const NI = Math.round(introDur * fps);
     const NO = Math.round(outroDur * fps);
     const totalFrames = NI + NS + NO;
-    const XF_INTRO = NI > 0 ? Math.min(Math.round(fps * 0.5), Math.floor(NI / 4)) : 0;
+    const XF_INTRO = NI > 0 ? Math.min(Math.round(fps * 0.4), Math.floor(NI / 4)) : 0;
     const XF_OUTRO = NO > 0 ? Math.min(Math.round(fps * 0.5), Math.floor(NO / 4)) : 0;
+    const hookSection = timeline?.sections[0] && !timeline.sections[0].label && timeline.sections.length > 1 ? timeline.sections[1].start : 0;
+    const coldOpen = NI > 0 && hookSection >= 3 && hookSection <= 30;
+    /** Frame where the intro starts (0 = classic intro first). */
+    const HF = coldOpen ? Math.min(NS - 1, Math.round(hookSection * fps)) : 0;
+    const introStartSec = HF / fps;
+    /** Voice/slideshow time -> position in the final video (seconds). */
+    const toVideoSec = (v: number) => (v < introStartSec ? v : v + NI / fps);
 
     // ── 5. Audio master mix ──
     const sr = audioSampleRate;
     const masterLength = Math.max(1, Math.ceil((totalFrames / fps) * sr));
     const masterL = new Float32Array(masterLength);
     const masterR = new Float32Array(masterLength);
-    const slideStartSample = Math.round((NI / fps) * sr);
+    const introStartSample = Math.round(introStartSec * sr);
+    const introSamples = Math.round((NI / fps) * sr);
     const outroStartSample = Math.round(((NI + NS) / fps) * sr);
 
-    const mixIn = (src: AudioBuffer | null, offset: number, maxLen: number, gain = 1) => {
+    /** Mix src[srcStart, srcStart+len) into the master at `offset`, with de-click (and optional fade-out). */
+    const mixIn = (src: AudioBuffer | null, offset: number, maxLen: number, gain = 1, srcStart = 0, fadeOutSec = 0) => {
       if (!src) return;
       const L = src.getChannelData(0);
       const R = src.getChannelData(src.numberOfChannels > 1 ? 1 : 0);
-      const n = Math.min(src.length, maxLen, masterLength - offset);
+      const n = Math.max(0, Math.min(src.length - srcStart, maxLen, masterLength - offset));
       const fade = Math.min(Math.round(sr * 0.015), Math.floor(n / 2)); // 15 ms de-click
+      const fo = Math.min(n, Math.round(sr * fadeOutSec));
       for (let i = 0; i < n; i++) {
         let g = gain;
         if (i < fade) g *= i / fade;
         else if (i > n - fade) g *= (n - i) / fade;
-        masterL[offset + i] += L[i] * g;
-        masterR[offset + i] += R[i] * g;
+        if (fo > 0 && i > n - fo) g *= (n - i) / fo;
+        masterL[offset + i] += L[srcStart + i] * g;
+        masterR[offset + i] += R[srcStart + i] * g;
       }
     };
 
-    mixIn(introAudio, 0, masterLength);
-    mixIn(voiceAudio, slideStartSample, outroStartSample - slideStartSample);
+    // Voice is split around the intro sting when cold-opening (hook -> sting -> rest).
+    mixIn(introAudio, introStartSample, introSamples, 1, 0, introFull > introDur ? 0.45 : 0);
+    if (coldOpen) {
+      mixIn(voiceAudio, 0, introStartSample);
+      mixIn(voiceAudio, introStartSample + introSamples, outroStartSample - introStartSample - introSamples, 1, introStartSample);
+    } else {
+      mixIn(voiceAudio, introSamples, outroStartSample - introSamples);
+    }
     mixIn(outroAudio, outroStartSample, masterLength - outroStartSample);
+
+    // Sound design: soft whoosh on section changes and around the sting, a tick when a spec card appears.
+    {
+      const at = (videoSec: number) => Math.round(videoSec * sr);
+      for (const st of sectionStarts.slice(1)) mixWhoosh(masterL, masterR, at(toVideoSec(st)) - Math.round(sr * 0.28), sr, 0.045);
+      if (NI > 0 && coldOpen) { mixWhoosh(masterL, masterR, introStartSample - Math.round(sr * 0.3), sr, 0.05); mixWhoosh(masterL, masterR, introStartSample + introSamples - Math.round(sr * 0.3), sr, 0.045); }
+      if (timeline) for (const c of specCallouts) mixTick(masterL, masterR, at(toVideoSec(c.start)) + Math.round(sr * 0.05), sr, 0.035);
+    }
 
     if (musicAudio && bgMusicVolume > 0) {
       // Voice envelope (10 ms blocks) → smooth ducking curve so music never fights the narration.
@@ -2709,17 +2749,29 @@ export const renderVideoWebCodecs = async (
       const mL = musicAudio.getChannelData(0);
       const mR = musicAudio.getChannelData(musicAudio.numberOfChannels > 1 ? 1 : 0);
       const mLen = musicAudio.length;
-      const span = outroStartSample - slideStartSample;
+      // Music runs under the whole programme (not under the intro sting, which has its own audio).
+      const musicStart = coldOpen ? 0 : introSamples;
+      const span = outroStartSample - musicStart;
       const fadeIn = Math.round(sr * 1.5);
       const fadeOut = Math.min(Math.round(sr * 3), Math.floor(span / 3));
+      const gapFade = Math.round(sr * 0.3);
       const base = Math.max(0, Math.min(1, bgMusicVolume));
       for (let i = 0; i < span; i++) {
-        let g = base * (1 - 0.55 * duck[Math.min(nBlocks - 1, Math.floor(i / block))]);
+        const m = musicStart + i;
+        let gate = 1;
+        if (coldOpen && introSamples > 0) {
+          if (m >= introStartSample && m < introStartSample + introSamples) continue;
+          const dIn = introStartSample - m, dOut = m - (introStartSample + introSamples);
+          if (dIn > 0 && dIn < gapFade) gate = dIn / gapFade;
+          if (dOut >= 0 && dOut < gapFade) gate = dOut / gapFade;
+        }
+        const v = coldOpen && m >= introStartSample + introSamples ? m - introSamples : (coldOpen ? m : m - introSamples);
+        let g = gate * base * (1 - 0.55 * duck[Math.max(0, Math.min(nBlocks - 1, Math.floor(v / block)))]);
         if (i < fadeIn) g *= i / fadeIn;
         if (i > span - fadeOut) g *= (span - i) / fadeOut;
         const mi = i % mLen;
-        masterL[slideStartSample + i] += mL[mi] * g;
-        masterR[slideStartSample + i] += mR[mi] * g;
+        masterL[m] += mL[mi] * g;
+        masterR[m] += mR[mi] * g;
       }
     }
 
@@ -2794,6 +2846,10 @@ export const renderVideoWebCodecs = async (
       });
     }
     const theme = VIDEO_THEMES[videoThemeIndex % VIDEO_THEMES.length];
+    // Studio light colour = channel accent; light position/floor vary per product (no single template look).
+    let studioSeed = 0;
+    for (const ch of `${channelName}|${affiliateLink}|${slideBitmaps.length}`) studioSeed = (studioSeed * 31 + ch.charCodeAt(0)) | 0;
+    const studio = studioStyle(refinedAccent(theme.accentColor), studioSeed);
 
     // Blurred-image backgrounds (used when there is no B-roll)
     bgCanvas1 = document.createElement('canvas');
@@ -2861,11 +2917,28 @@ export const renderVideoWebCodecs = async (
       : [{ x: splitArea.x, y: splitArea.y, w: (splitArea.w - SPLIT_GAP) / 2, h: splitArea.h }, { x: splitArea.x + (splitArea.w + SPLIT_GAP) / 2, y: splitArea.y, w: (splitArea.w - SPLIT_GAP) / 2, h: splitArea.h }];
 
     /** Paint one shot (single image or split pair) with its camera move. */
-    const paintShot = (c: CanvasRenderingContext2D, shot: Shot, index: number, t: number) => {
+    /**
+     * Paint one shot (single image or split pair) with its camera move. Cut-out products stand on the
+     * studio floor with a contact shadow (drawn on `shadowCtx`, so dissolves can weight it); other
+     * photos are shown as rounded cards.
+     */
+    const paintShot = (c: CanvasRenderingContext2D, shot: Shot, index: number, t: number, shadowCtx?: CanvasRenderingContext2D, shadowAlpha = 1) => {
       const a = slideBitmaps[shot.a];
       if (shot.b === undefined || !slideBitmaps[shot.b]) {
         const r = getKenBurnsTransform(index, t, timePerImage, width, height, a.width / KEN_BURNS_MAX_ZOOM, a.height / KEN_BURNS_MAX_ZOOM, shotArea);
-        c.drawImage(a, r.x, r.y, r.w, r.h);
+        const cut = cutouts[shot.a];
+        if (cut) {
+          const b = cut.bounds;
+          if (shadowCtx) drawContactShadow(shadowCtx, r.x + r.w * (b.x0 + b.x1) / 2, r.y + r.h * b.y1, r.w * (b.x1 - b.x0), shadowAlpha);
+          c.drawImage(cut.bitmap, r.x, r.y, r.w, r.h);
+        } else {
+          c.save();
+          c.beginPath();
+          c.roundRect(r.x, r.y, r.w, r.h, Math.round(Math.min(r.w, r.h) * 0.025));
+          c.clip();
+          c.drawImage(a, r.x, r.y, r.w, r.h);
+          c.restore();
+        }
         return;
       }
       const imgs = [a, slideBitmaps[shot.b]];
@@ -2957,14 +3030,8 @@ export const renderVideoWebCodecs = async (
         ctx.fillStyle = brollIsMain ? 'rgba(0,0,0,0.12)' : 'rgba(0,0,0,0.38)';
         ctx.fillRect(0, 0, width, height);
       } else if (img) {
-        if (cachedBg1 !== img) { paintBlurBg(bgCtx1, img); cachedBg1 = img; }
-        ctx.drawImage(bgCanvas1!, 0, 0);
-        if (inFade && nextImg && nextImg !== img) {
-          if (cachedBg2 !== nextImg) { paintBlurBg(bgCtx2, nextImg); cachedBg2 = nextImg; }
-          ctx.globalAlpha = fadeA;
-          ctx.drawImage(bgCanvas2!, 0, 0);
-          ctx.globalAlpha = 1;
-        }
+        // Lit studio set (channel accent, varied per video) instead of a blurred copy of the photo.
+        drawStudioBackdrop(ctx, width, height, studio, elapsed);
       } else {
         ctx.fillStyle = '#0b0f19';
         ctx.fillRect(0, 0, width, height);
@@ -2978,10 +3045,10 @@ export const renderVideoWebCodecs = async (
         layerCtx.globalAlpha = 1;
         layerCtx.clearRect(0, 0, width, height);
         layerCtx.globalAlpha = 1 - fadeA;
-        paintShot(layerCtx, shot, slideIdx, timeIntoSlide);
+        paintShot(layerCtx, shot, slideIdx, timeIntoSlide, ctx, 1 - fadeA);
         layerCtx.globalCompositeOperation = 'lighter';
         layerCtx.globalAlpha = fadeA;
-        paintShot(layerCtx, nextShot, slideIdx + 1, 0);
+        paintShot(layerCtx, nextShot, slideIdx + 1, 0, ctx, fadeA);
         layerCtx.globalCompositeOperation = 'source-over';
         layerCtx.globalAlpha = 1;
         ctx.save();
@@ -2995,7 +3062,7 @@ export const renderVideoWebCodecs = async (
         ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
         ctx.shadowBlur = 28;
         ctx.shadowOffsetY = 8;
-        paintShot(ctx, shot, slideIdx, timeIntoSlide);
+        paintShot(ctx, shot, slideIdx, timeIntoSlide, ctx, 1);
         ctx.restore();
       }
 
@@ -3060,21 +3127,22 @@ export const renderVideoWebCodecs = async (
       const tFrame = performance.now();
       const ioBefore = perf.io;
 
-      if (i < NI) {
-        // INTRO (+ dissolve into the first slideshow frame)
-        const blendStart = NI - XF_INTRO;
-        if (introSeq) await io(introSeq.ensure([i]));
-        let introAlpha = 1;
-        if (XF_INTRO > 0 && i >= blendStart) {
-          const layers = await ensureSlideshowTimed(0);
-          drawSlideshow(0, layers);
-          introAlpha = 1 - easeInOutSine((i - blendStart + 1) / (XF_INTRO + 1));
+      if (i >= HF && i < HF + NI) {
+        // INTRO STING (after the hook when cold-opening): dissolves in from and out to the slideshow.
+        const k = i - HF;
+        if (introSeq) await io(introSeq.ensure([Math.min(k, Math.max(0, introSeq.frameCount - 1))]));
+        const aIn = coldOpen && k < XF_INTRO ? easeInOutSine((k + 1) / (XF_INTRO + 1)) : 1;
+        const aOut = k >= NI - XF_INTRO ? 1 - easeInOutSine((k - (NI - XF_INTRO) + 1) / (XF_INTRO + 1)) : 1;
+        const introAlpha = Math.min(aIn, aOut);
+        if (introAlpha < 1) {
+          const layers = await ensureSlideshowTimed(introStartSec);
+          drawSlideshow(introStartSec, layers);
         }
-        const bmp = introSeq?.get(i);
+        const bmp = introSeq?.get(Math.min(k, Math.max(0, (introSeq?.frameCount || 1) - 1)));
         if (bmp) drawBitmapCover(bmp, introAlpha);
-        else if (introAlpha === 1) drawAutoIntro(ctx, canvas, i / fps, channelName, videoFormat);
+        else if (introAlpha === 1) drawAutoIntro(ctx, canvas, k / fps, channelName, videoFormat);
       } else if (i < NI + NS) {
-        const elapsed = (i - NI) / fps;
+        const elapsed = (i < HF ? i : i - NI) / fps;
         const layers = await ensureSlideshowTimed(elapsed);
         drawSlideshow(elapsed, layers);
       } else {
@@ -3150,6 +3218,7 @@ export const renderVideoWebCodecs = async (
     if (keepAliveOsc) { try { keepAliveOsc.stop(); keepAliveOsc.disconnect(); } catch {} }
     sequences.forEach(s => { try { s.close(); } catch {} });
     slideBitmaps.forEach(b => { try { b.close(); } catch {} });
+    cutoutBitmaps.forEach(b => { try { b.close(); } catch {} });
     if (videoEncoder && videoEncoder.state !== 'closed') { try { videoEncoder.close(); } catch {} }
     if (audioEncoder && audioEncoder.state !== 'closed') { try { audioEncoder.close(); } catch {} }
     if (canvas) { canvas.width = 0; canvas.height = 0; }

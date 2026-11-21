@@ -234,7 +234,7 @@ export async function writeLeanScript(
     const prompt = buildWriterPrompt(data, targetWords, persona) + (attempt > 1
       ? `\n\nIMPORTANT: your previous answer was too short or skipped sections. Write ALL six sections fully, about ${targetWords} words in total.`
       : '');
-    const raw = await generateText(provider, prompt);
+    const raw = await generateText(provider, prompt, { task: 'script' });
     const sections = parseSections(raw);
     const words = countWords(joinSections(sections));
     const complete = hasDrawbacks(sections) && hasVerdict(sections);
@@ -291,7 +291,7 @@ ${marked}
 
 Return only the rewritten sections, each starting with its [[Section]] title line.`;
     try {
-      const raw = await generateText(provider, prompt);
+      const raw = await generateText(provider, prompt, { task: 'script' });
       const rewritten = parseSections(raw);
       const byName = new Map(rewritten.map((s) => [s.section.toLowerCase(), s.text]));
       const merged = current.map((s) => {
@@ -341,7 +341,7 @@ SCRIPT:
 ${marked}
 
 Return the full revised script, starting with [[Hook]].`;
-  const raw = await generateText(provider, prompt);
+  const raw = await generateText(provider, prompt, { task: 'script' });
   const sections = await enforceSpecificAudience(provider, ensureClosing(parseSections(raw), cta), data, false);
   const script = joinSections(sections);
   const result = { script, sections, wordCount: countWords(script) };

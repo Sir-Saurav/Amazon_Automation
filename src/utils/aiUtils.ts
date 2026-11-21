@@ -31,6 +31,7 @@ import {
 import { runClaimGates, toWriterSentences } from './scriptEngine/claimGates';
 import { AUDIENCE_RULES, buildPersonaAnchors } from './audienceSpecificity';
 import { buildDeterministicFactSheet } from './scriptEngine/factSheet';
+import { searchName, listingHooks, pickBestTitle } from './seoTitle';
 
 export {
   generateFullDynamicScript,
@@ -94,7 +95,8 @@ export function setAiCacheBypass(on: boolean): void {
   aiCacheBypass = on;
 }
 
-export async function generateText(provider: AIProvider, prompt: string): Promise<string> {
+/** task: 'script' | 'metadata' puts the best writer (Z.ai GLM) first on the server. */
+export async function generateText(provider: AIProvider, prompt: string, opts: { task?: 'script' | 'metadata' } = {}): Promise<string> {
   // 150-second client-side abort guard matching the server route timeout.
   const abort = new AbortController();
   const abortTimer = setTimeout(() => abort.abort(), 150_000);
@@ -105,7 +107,7 @@ export async function generateText(provider: AIProvider, prompt: string): Promis
     response = await fetch(`${apiBase}/api/generate-text`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ provider, prompt, ...(aiCacheBypass ? { noCache: true } : {}) }),
+      body: JSON.stringify({ provider, prompt, ...(opts.task ? { task: opts.task } : {}), ...(aiCacheBypass ? { noCache: true } : {}) }),
       signal: abort.signal,
     });
   } catch (err: any) {
@@ -2557,9 +2559,14 @@ export async function generateMetadata(
   channelPersona?: ChannelPersona,
   context?: MetadataContext
 ): Promise<GeneratedMetadata> {
-  const productName = getSeoProductName(productTitle);
+  // Search name: brand + model + the product noun shoppers type ("ASUS Vivobook Go 15 Laptop").
+  const sn = searchName(productTitle);
+  const snUsable = sn.base.split(/\s+/).length >= 2;
+  const productName = snUsable ? sn.full : getSeoProductName(productTitle);
+  const baseName = snUsable ? sn.base : productName;
   const brand = productName.split(/\s+/)[0] || '';
   const year = new Date().getFullYear();
+  const titleHooks = listingHooks([...(context?.bullets || []), ...(context?.specs || []), productTitle].map(String));
   const formulaInstruction = TITLE_FORMULA_PROMPTS[titleFormula || 'expert_opinion'];
   const facts = [
     ...(context?.bullets || []).slice(0, 8),
@@ -2583,6 +2590,7 @@ Return ONE JSON object:
 {
   "product_type": "what it is in 1-3 plain search words, e.g. smart speaker, gaming laptop, security camera",
   "title": "45-60 characters. Start with \\"${productName}\\" exactly as written (keep any year in it unchanged). Include the word Review or a buyer question. Add one concrete hook from the facts (a number, a use case, or the main trade-off). No emojis, no prices, no ALL CAPS, never claim testing or hands-on use.",
+  "titles": ["5 MORE title options, each 45-60 characters, each starting with \\"${productName}\\", each with a different angle: (1) the strongest number from the facts${titleHooks.length ? ` (e.g. ${titleHooks.slice(0, 2).join(', ')})` : ''}, (2) the buyer it suits, (3) an honest buyer question such as Worth It?, (4) the main trade-off, (5) pros and cons. Same rules as title."],
   "intro": "2 sentences, max 300 characters total. The first sentence contains \\"${productName}\\" and the product type and says what the viewer will learn (this is the search snippet).",
   "key_points": ["4 to 6 short factual points from FACTS, each under 90 characters, plain words"],
   "who_its_for": "one sentence naming the buyer it suits and who should skip it",
@@ -2595,7 +2603,7 @@ Return ONLY the JSON. No markdown.`;
   let ai: any = null;
   for (let attempt = 1; attempt <= 2 && !ai; attempt++) {
     try {
-      const raw = await generateText(provider, attempt === 1 ? prompt : `${prompt}\n\nYour last answer was not valid JSON. Return only the JSON object.`);
+      const raw = await generateText(provider, attempt === 1 ? prompt : `${prompt}\n\nYour last answer was not valid JSON. Return only the JSON object.`, { task: 'metadata' });
       ai = parseJsonLoose<any>(raw, 'object');
     } catch (e) {
       console.warn('[Metadata] generation attempt failed', e);
@@ -2605,14 +2613,22 @@ Return ONLY the JSON. No markdown.`;
 
   const productType = String(ai.product_type || '').replace(/[^A-Za-z0-9 \-]/g, '').trim().slice(0, 30)
     || (getCategoryBlueprint(productTitle).spokenNoun || '').replace(/gadget/i, '').trim();
-  const title = sanitizeSeoTitle(String(ai.title || ''), productName, productType);
+  // Title: the AI's options + templates from the listing, scored in code (search name first, product
+  // noun, a concrete number, 45-60 characters, no hype or testing claims). Best valid one wins.
+  const aiTitles = [String(ai.title || ''), ...(Array.isArray(ai.titles) ? ai.titles.map(String) : [])]
+    .map(t => t.replace(/\s*\b(?:in|for)\s+((?:19|20)\d{2})\b/gi, (m, y) => (Number(y) < year ? '' : m)).trim());
+  const picked = snUsable
+    ? pickBestTitle(aiTitles, { name: sn, hooks: titleHooks, year, priceCap: null })
+    : null;
+  const title = picked && picked.score > 0 ? picked.title : sanitizeSeoTitle(String(ai.title || ''), productName, productType);
+  if (picked) console.log(`[SEO title] "${title}" (score ${picked.score}); options: ${picked.all.slice(0, 5).map(x => `${x.s}:${x.t}`).join(' | ')}`);
 
   const tagsArr = buildSeoTags(Array.isArray(ai.search_phrases) ? ai.search_phrases.map(String) : [], productName, brand, productType, channelName);
   const tags = tagsArr.join(', ');
 
   const scrub = (s: any) => String(s || '').replace(EMOJI_RE, '').replace(META_FALSE_CLAIMS, '').replace(/\$\s*\d[\d,.]*/g, '').replace(/\s+/g, ' ').trim();
   let intro = scrub(ai.intro);
-  if (!intro || !intro.toLowerCase().includes(productName.toLowerCase())) {
+  if (!intro || !intro.toLowerCase().includes(baseName.toLowerCase())) {
     intro = `${productName} review: what this ${productType || 'product'} does well, where it falls short, and who should buy it.${intro ? ' ' + intro : ''}`;
   }
   const keyPoints = (Array.isArray(ai.key_points) ? ai.key_points : [])

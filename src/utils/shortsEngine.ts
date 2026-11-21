@@ -16,6 +16,7 @@ import { factLines } from './scriptEngine/factSheet';
 import type { BuyerMap } from './scriptEngine/buyerMap';
 import { generateText, type AIProvider } from './aiUtils';
 import { findVagueAudience } from './audienceSpecificity';
+import { searchName, shortsTitle, listingHooks } from './seoTitle';
 
 export const DISCLOSURE_LINE =
   'The link below is an affiliate link, so I may earn a small commission at no extra cost to you.';
@@ -424,8 +425,12 @@ export function buildShortsTitle(name: string, hook: string): string {
 
 function buildSeoMetadata(params: ShortsPlanParams, hook: string, verdict: string, affiliateLink: string) {
   const cleanTitle = String(params.title || '').replace(/\s+/g, ' ').trim();
-  const name = (params.displayName || cleanTitle.split(/[,|(\-–]/)[0]).trim().split(/\s+/).slice(0, 6).join(' ');
-  const seoTitle = buildShortsTitle(name, hook);
+  // Search name ("ASUS Vivobook Go 15 Laptop") first, then a short hook: never a bare spec fragment.
+  const sn = searchName(cleanTitle);
+  const usable = sn.base.split(' ').length >= 2;
+  const name = usable ? sn.full : (params.displayName || cleanTitle.split(/[,|(\-–]/)[0]).trim().split(/\s+/).slice(0, 6).join(' ');
+  const facts = [...(params.bullets || []), ...((params.specs || []) as any[]).map(s => typeof s === 'string' ? s : `${s?.key || ''} ${s?.value || ''}`)];
+  const seoTitle = usable ? shortsTitle(sn, hook, listingHooks(facts)) : buildShortsTitle(name, hook);
   const seoTags = Array.from(new Set(['shorts', name.toLowerCase(), `${name.toLowerCase()} review`, (params.category && params.category !== 'tech') ? params.category.toLowerCase() : '', 'amazon finds'].filter(Boolean))).slice(0, 10);
   const lead = splitSentencesForPlan(params.mainScript || '').slice(0, 2).join(' ');
   const seoDescription = [
@@ -460,7 +465,7 @@ export async function generateShortsPlan(
   const spokenName = String(params.title || '').split(/[|(-]/)[0].trim() || 'this product';
   const evidence = planEvidencePool(params);
 
-  let script = provider ? parsePlanScriptJson(await generateText(provider, buildPlanScriptPrompt(spokenName, params, evidence))) : null;
+  let script = provider ? parsePlanScriptJson(await generateText(provider, buildPlanScriptPrompt(spokenName, params, evidence), { task: 'script' })) : null;
   if (!script) {
     console.warn('[ShortsEngine] plan-script AI failed/unparseable — using mainScript fallback');
     script = fallbackPlanScript(params);

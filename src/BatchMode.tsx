@@ -13,12 +13,13 @@ import { saveFilesSafely, isDirHandleUsable, forgetSavedOutputFolder } from './u
 import { getMediaDurationSafe, withTimeout } from './utils/frameSequence';
 import { cleanAmazonImageUrl } from './utils/imageUtils';
 import { insertChaptersAfterBuyLinks } from './utils/deepLinkUtils';
-import { uploadVideoToYouTube, fetchYouTubeChannels, fetchChannelAuthUrl, disconnectYouTubeChannel, YouTubeChannelConfig } from './utils/youtubeService';
+import { uploadVideoToYouTube, fetchYouTubeChannels, fetchChannelAuthUrl, disconnectYouTubeChannel, fetchChannelFilters, YouTubeChannelConfig } from './utils/youtubeService';
 import { OWN_ASSOCIATE_TAG } from './utils/deepLinkUtils';
 import { generateThumbnailBlob } from './utils/thumbnailUtils';
 import { generateShortsPlan, fetchShortsStockAssets, type ShortsPlan } from './utils/shortsEngine';
 import { renderShortsVideoBlob } from './utils/shortsRenderer';
 import ChannelAnalyticsPanel from './components/ChannelAnalyticsPanel';
+import ChannelFilterPanel from './components/ChannelFilterPanel';
 import { routeProductToChannels, CHANNEL_PERSONAS, FOCUS_CHANNEL_IDS, pickPlaylist, youtubeCategoryFor, type ChannelPersona } from './utils/channelPersonas';
 
 // Per-channel YouTube Data API keys live in .env (VITE_YT_API_KEY_<CHANNEL_ID>), never in source.
@@ -1135,13 +1136,22 @@ export default function BatchMode({
 
       // Check product routing against channel constraints (Tope Lyrics audio check, Gadget Labs testing check)
       const explicitChannel = Boolean(group.targetChannelId && group.targetChannelId !== 'all-channels' && group.targetChannelId !== 'all');
-      const { eligibleChannels, skippedSummary } = routeProductToChannels(productTitle, scrapeData, targetChannelsToUpload, { explicitChannel });
+      // Channel filters decide the ONE channel this product belongs to (a picked channel is re-routed
+      // to the product's real channel; products no filter accepts are not uploaded).
+      const channelFilters = await fetchChannelFilters();
+      const { eligibleChannels, skippedSummary } = routeProductToChannels(productTitle, scrapeData, targetChannelsToUpload, {
+        explicitChannel,
+        filters: channelFilters,
+        allChannels: channels.length > 0 ? channels : DEFAULT_CHANNELS,
+        strict: Boolean(group.autoUploadToYouTube),
+      });
       if (skippedSummary.length > 0) {
         console.log(`[Batch Routing] Product "${productTitle}":\n` + skippedSummary.map(s => `  • ${s.reason}`).join('\n'));
       }
       // Focus plan: one product → one niche channel. No niche match = no video (never fall back to every channel).
       if (eligibleChannels.length === 0) {
-        throw new Error(`No focus channel covers this product (${productTitle.slice(0, 70)}). Pick a product in one of the 5 niches, or choose a channel for the group.`);
+        const why = skippedSummary.map(s => s.reason).join(' ');
+        throw new Error(`Skipped, no channel's filter accepts this product. ${why || productTitle.slice(0, 70)} (Edit the filters in the channel hub if this product should be allowed.)`);
       }
       const activeChannels = eligibleChannels;
 
@@ -1449,6 +1459,9 @@ export default function BatchMode({
                 asin: (item.amazonUrl.match(/(?:dp|gp\/product)\/([A-Z0-9]{10})/i) || [])[1],
                 categoryId: youtubeCategoryFor('review'),
                 playlistTitle: pickPlaylist(persona, productTitle),
+                productTitle,
+                productPrice: scrapeData.price || undefined,
+                productBreadcrumb: scrapeData.breadcrumb || undefined,
                 onProgress: (pct) => {
                   updateItem(group.id, item.id, {
                     phase: `${chName} (${pct}%)`
@@ -1609,6 +1622,9 @@ export default function BatchMode({
                       asin,
                       categoryId: youtubeCategoryFor('review'),
                       playlistTitle: pickPlaylist(activeChannels[0]?.persona, productTitle),
+                      productTitle,
+                      productPrice: scrapeData.price || undefined,
+                      productBreadcrumb: scrapeData.breadcrumb || undefined,
                       onProgress: (pct) => {
                         updateItem(group.id, item.id, { phase: `${shortChan.name} Short (${pct}%)` });
                       }
@@ -1702,7 +1718,8 @@ export default function BatchMode({
       if (items.length < 2 || items.length > 5) throw new Error(`A buying guide needs 2 to 5 product links in the group (it has ${items.length}).`);
 
       // 1. Scrape every product (best pick first: the group's order is the ranking, #1 = first link).
-      const products: GuideProduct[] = [];
+      let products: GuideProduct[] = [];
+      const productCrumbs: (string[] | undefined)[] = [];
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
         setAll({ status: 'scraping', error: undefined, phase: `Guide: reading product ${i + 1}/${items.length}...` });
@@ -1724,26 +1741,42 @@ export default function BatchMode({
           .map((src: string) => (src.startsWith('data:') ? src : cleanAmazonImageUrl(src)))
           .slice(0, 4);
         products.push(toGuideProduct(sd, it.amazonUrl, (it.affiliateLink || '').trim() || undefined, imgs));
+        productCrumbs.push(Array.isArray(sd.breadcrumb) ? sd.breadcrumb : undefined);
       }
-      const topic = buildGuideTopic(products);
-      console.log(`[Guide] ${topic.title} (${products.map(p => p.name).join(', ')})`);
 
-      // 2. Channel: the group's channel if chosen, otherwise the niche most products belong to.
+      // 2. Channel (strict channel filters): every product is classified; the guide goes to the channel
+      // most products belong to (the group's picked channel wins if at least 2 products are its type),
+      // and products that belong to another channel or to none are left out of this guide.
       const explicit = Boolean(group.targetChannelId && group.targetChannelId !== 'all-channels' && group.targetChannelId !== 'all');
-      const pool = explicit
-        ? channels.filter(c => c.id === group.targetChannelId || c.channelId === group.targetChannelId)
-        : channels.filter(c => !c.paused);
-      const votes = new Map<string, { n: number; persona: ChannelPersona; name: string }>();
-      for (const p of products) {
-        const r = routeProductToChannels(p.data.title, { price: p.price }, pool, { explicitChannel: explicit });
-        const e = r.eligibleChannels[0];
-        if (!e) continue;
-        const v = votes.get(e.id) || { n: 0, persona: e.persona, name: e.name };
+      const channelFilters = await fetchChannelFilters();
+      const activePool = channels.filter(c => !c.paused);
+      const routed = products.map((p, i) => {
+        const r = routeProductToChannels(p.data.title, { price: p.price, breadcrumb: productCrumbs[i] }, activePool, { filters: channelFilters, allChannels: channels });
+        return { p, e: r.eligibleChannels[0], why: r.skippedSummary.map(x => x.reason).join(' ') };
+      });
+      const votes = new Map<string, { n: number; persona: ChannelPersona; name: string; firstRank: number }>();
+      routed.forEach((x, i) => {
+        if (!x.e) return;
+        const v = votes.get(x.e.id) || { n: 0, persona: x.e.persona, name: x.e.name, firstRank: i };
         v.n++;
-        votes.set(e.id, v);
+        votes.set(x.e.id, v);
+      });
+      const picked = explicit ? [...votes.entries()].find(([id]) => id === group.targetChannelId || channels.find(c => c.id === id)?.channelId === group.targetChannelId) : undefined;
+      const winner = (picked && picked[1].n >= 2 ? picked : undefined)
+        || [...votes.entries()].sort((a, b) => b[1].n - a[1].n || a[1].firstRank - b[1].firstRank)[0];
+      if (!winner || winner[1].n < 2) {
+        const reasons = routed.map((x, i) => `#${i + 1} ${x.p.name}: ${x.e ? x.e.name : 'no channel'}${x.e ? '' : ` (${x.why})`}`).join('; ');
+        throw new Error(`A buying guide needs at least 2 products for the same channel. ${reasons}`);
       }
-      const winner = [...votes.entries()].sort((a, b) => b[1].n - a[1].n)[0];
-      if (!winner) throw new Error('None of these products fits a focus channel niche. Use products from one niche, or choose a channel for the group.');
+      const dropped = routed.filter(x => x.e?.id !== winner[0]);
+      if (dropped.length) {
+        console.warn(`[Guide] Left out (not ${winner[1].name} products): ${dropped.map(x => `${x.p.name} → ${x.e?.name || 'none'}`).join(', ')}`);
+        setAll({ phase: `Guide: left out ${dropped.length} product(s) that belong to another channel` });
+      }
+      if (picked && picked[0] !== winner[0]) console.warn(`[Guide] Picked channel has fewer than 2 matching products; guide goes to ${winner[1].name}.`);
+      products = routed.filter(x => x.e?.id === winner[0]).map(x => x.p);
+      const topic = buildGuideTopic(products);
+      console.log(`[Guide] ${topic.title} (${products.map(p => p.name).join(', ')}) → ${winner[1].name}`);
       const [chKey, { persona, name: chName }] = winner;
 
       // 3. Script + voiceover fitted to 6-8 minutes (outro only: guides open straight on the hook).
@@ -1868,6 +1901,7 @@ export default function BatchMode({
           videoKind: 'long',
           categoryId: youtubeCategoryFor(topic.kind === 'versus' ? 'comparison' : 'guide'),
           playlistTitle: `${topic.typePlural} Buying Guides`,
+          guideProducts: products.map(p => ({ title: p.data.title, price: p.price ? String(p.price) : undefined })),
           onProgress: (pct) => setAll({ phase: `Guide → ${chName} (${pct}%)` }),
         });
         if (up.success && up.videoUrl) {
@@ -2553,6 +2587,7 @@ export default function BatchMode({
         </div>
 
         <ChannelAnalyticsPanel />
+        <ChannelFilterPanel />
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-3 gap-3">
           {[...channels].sort((a, b) => Number(Boolean(a.paused)) - Number(Boolean(b.paused))).map((ch) => {
             const isExpired = ch.status === 'expired';
@@ -2625,7 +2660,15 @@ export default function BatchMode({
                 )}
 
                 {isConnected && !ch.isBackupProvider && (
-                  ch.hasBackup ? (
+                  ch.hasBackup && ch.backupExpired ? (
+                    <button
+                      onClick={() => setBackupGuideFor(ch.id)}
+                      className="w-full text-left text-[10px] leading-snug font-semibold rounded-lg px-2 py-1 border bg-rose-600/20 border-rose-500/60 text-rose-100 hover:bg-rose-600/30"
+                      title="Google expired this backup login. Sign in again through the backup app; waiting thumbnails are applied right after."
+                    >
+                      ✗ Thumbnail backup expired{(ch.pendingThumbnails || 0) > 0 ? `, ${ch.pendingThumbnails} thumbnail(s) missing` : ''}. Click to reconnect.
+                    </button>
+                  ) : ch.hasBackup ? (
                     <div className="flex items-center justify-between text-[10px] text-emerald-300/90 bg-emerald-500/5 border border-emerald-500/20 rounded-lg px-2 py-1">
                       <span title="Thumbnails and verdict comments fall back to this project when the channel's own quota runs out">✓ Thumbnail backup on</span>
                       {(ch.pendingThumbnails || 0) > 0 && <span className="text-amber-300">{ch.pendingThumbnails} waiting</span>}
