@@ -1,5 +1,5 @@
 /**
- * productFilter.ts — which product types each focus channel uploads.
+ * productFilter.ts — which product types each channel uploads (all 13 channels, distinct types).
  *
  * 1. classifyProduct() works out WHAT a product is from its Amazon title (and breadcrumb when the
  *    scraper has it). Amazon titles read "Brand Model <type>, feature, feature…", so the product type
@@ -83,38 +83,28 @@ export interface ChannelFilter {
 }
 export type ChannelFilterMap = Record<string, ChannelFilter>;
 
-/** Default filters for the 5 focus channels (match the niches in channelPersonas.ts). */
+/**
+ * Default filters for all 13 channels (2026-11-22). Every product type belongs to exactly ONE channel,
+ * so each channel has its own distinct product line (laptops are split by price).
+ */
+const BLOCK_WORDS = ['refurbished', 'renewed', 'like-new', 'like new', 'open box', 'pre-owned'];
+const f = (channelId: string, rules: TypeRule[], requirePriceForLimits = false): ChannelFilter =>
+  ({ channelId, rules, blockWords: [...BLOCK_WORDS], requirePriceForLimits });
+const types = (...ids: string[]): TypeRule[] => ids.map(type => ({ type }));
 export const DEFAULT_CHANNEL_FILTERS: ChannelFilterMap = {
-  'gadget-verse': {
-    channelId: 'gadget-verse',
-    rules: [{ type: 'laptop', minPrice: 500 }, { type: 'desktop' }],
-    blockWords: ['refurbished', 'renewed', 'like-new', 'like new', 'open box', 'pre-owned'],
-    requirePriceForLimits: true,
-  },
-  'gadget-scope': {
-    channelId: 'gadget-scope',
-    rules: [{ type: 'laptop', maxPrice: 499.99 }, { type: 'chromebook' }, { type: 'printer' }, { type: 'office_gear' }, { type: 'portable_monitor' }],
-    blockWords: ['refurbished', 'renewed', 'like-new', 'like new', 'open box', 'pre-owned'],
-    requirePriceForLimits: true,
-  },
-  'tech-space': {
-    channelId: 'tech-space',
-    rules: ['monitor', 'tv', 'projector', 'soundbar', 'speaker', 'amplifier', 'streaming', 'smart_display', 'security', 'smart_home', 'networking'].map(type => ({ type })),
-    blockWords: ['refurbished', 'renewed', 'like-new', 'like new', 'open box', 'pre-owned'],
-    requirePriceForLimits: false,
-  },
-  'gadget-labs': {
-    channelId: 'gadget-labs',
-    rules: ['earbuds', 'headphones', 'wearable', 'tablet', 'phone', 'power'].map(type => ({ type })),
-    blockWords: ['refurbished', 'renewed', 'like-new', 'like new', 'open box', 'pre-owned'],
-    requirePriceForLimits: false,
-  },
-  'tech-authority': {
-    channelId: 'tech-authority',
-    rules: ['webcam', 'microphone', 'camera', 'drone', 'gimbal', 'stream_gear', 'storage'].map(type => ({ type })),
-    blockWords: ['refurbished', 'renewed', 'like-new', 'like new', 'open box', 'pre-owned'],
-    requirePriceForLimits: false,
-  },
+  'gadget-verse': f('gadget-verse', [{ type: 'laptop', minPrice: 500 }, { type: 'desktop' }], true),   // laptops $500+ and PCs
+  'gadget-scope': f('gadget-scope', [{ type: 'laptop', maxPrice: 499.99 }, { type: 'chromebook' }], true), // budget laptops
+  'gadget-bits': f('gadget-bits', types('monitor', 'portable_monitor')),                              // monitors
+  'tech-space': f('tech-space', types('tv', 'projector', 'streaming')),                                 // TVs & home cinema
+  'lyrics-tope': f('lyrics-tope', types('speaker', 'soundbar', 'amplifier')),                           // home audio
+  'tech-states': f('tech-states', types('earbuds', 'headphones')),                                      // personal audio
+  'gadget-labs': f('gadget-labs', types('wearable')),                                                   // smartwatches & trackers
+  'gadget-adda': f('gadget-adda', types('tablet', 'phone')),                                            // tablets & phones
+  'tech-buddie': f('tech-buddie', types('power')),                                                      // portable power
+  'review-states': f('review-states', types('security', 'smart_home', 'smart_display', 'networking')),  // smart home & security
+  'tech-authority': f('tech-authority', types('webcam', 'microphone', 'stream_gear')),                  // streaming & calls
+  'tech-verdict': f('tech-verdict', types('camera', 'drone', 'gimbal')),                                // cameras & drones
+  'review-galaxy': f('review-galaxy', types('storage', 'printer', 'office_gear')),                      // storage & office
 };
 
 /** Merge saved edits over the defaults (unknown types dropped, missing channels filled in). */

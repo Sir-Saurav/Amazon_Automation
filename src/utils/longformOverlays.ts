@@ -1,7 +1,7 @@
 /**
  * Long-form (16:9) retention overlays for the WebCodecs renderer:
  * - script timeline (sentences + words timed against the real voice track),
- * - word-highlighted burned-in captions (lower third, max 2 lines),
+ * - plain burned-in captions (lower third, max 2 lines, no word highlight),
  * - section title cards, a sectioned progress bar and an optional Top-5 rank badge,
  * - a shot plan that changes scene every ~2.25 s and uses split screens instead of repeats.
  *
@@ -535,17 +535,8 @@ export function drawLongformCaptions(ctx: CanvasRenderingContext2D, W: number, H
       const w = sent.words[wi];
       const txt = cleanCaptionWord(w.text);
       const ww = ctx.measureText(txt).width;
-      const active = t >= w.start && t < w.end;
-      const spoken = t >= w.end;
-      if (active) {
-        ctx.fillStyle = rgba(accent, 0.95);
-        ctx.beginPath();
-        ctx.roundRect(x - 8 * L.s, y - L.fontSize * 0.62, ww + 16 * L.s, L.fontSize * 1.24, 10 * L.s);
-        ctx.fill();
-        ctx.fillStyle = '#0B1020';
-      } else {
-        ctx.fillStyle = spoken ? '#FFFFFF' : 'rgba(255,255,255,0.62)';
-      }
+      // Plain subtitles (2026-11-22): every word in white, no per-word highlight or dimming.
+      ctx.fillStyle = '#FFFFFF';
       ctx.fillText(txt, x, y);
       x += ww + space;
     });

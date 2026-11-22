@@ -538,9 +538,10 @@ const PENDING_UPLOADS_DIR = path.resolve(process.cwd(), 'data', 'pending_uploads
 const PENDING_UPLOADS_FILE = path.join(PENDING_UPLOADS_DIR, 'queue.json');
 // Self-imposed caps per channel per rolling 24h (focus plan: 3 long videos + 3 Shorts a day).
 // YOUTUBE_SAFE_DAILY_UPLOADS is the overall cap (default 6); long and Short have their own caps.
-const SAFE_DAILY_UPLOADS = Math.max(0, Number(process.env.YOUTUBE_SAFE_DAILY_UPLOADS ?? 6) || 0);
-const DAILY_LONG_UPLOADS = Math.max(0, Number(process.env.YOUTUBE_DAILY_LONG_UPLOADS ?? 3) || 0);
-const DAILY_SHORT_UPLOADS = Math.max(0, Number(process.env.YOUTUBE_DAILY_SHORT_UPLOADS ?? 3) || 0);
+// 2026-11-22: no self-imposed caps by default (0 = off); only YouTube's own upload limit applies.
+const SAFE_DAILY_UPLOADS = Math.max(0, Number(process.env.YOUTUBE_SAFE_DAILY_UPLOADS ?? 0) || 0);
+const DAILY_LONG_UPLOADS = Math.max(0, Number(process.env.YOUTUBE_DAILY_LONG_UPLOADS ?? 0) || 0);
+const DAILY_SHORT_UPLOADS = Math.max(0, Number(process.env.YOUTUBE_DAILY_SHORT_UPLOADS ?? 0) || 0);
 /** Same product never goes to two channels (or twice to one channel as the same kind) within this window. */
 const PRODUCT_REPEAT_DAYS = Math.max(0, Number(process.env.YOUTUBE_PRODUCT_REPEAT_DAYS ?? 60) || 0);
 type VideoKind = 'long' | 'short';
@@ -636,7 +637,8 @@ const parseHours = (v: string | undefined, def: number[]) => {
 };
 const LONG_PUBLISH_HOURS = parseHours(process.env.YOUTUBE_LONG_PUBLISH_HOURS, [9, 14, 19]);
 const SHORT_PUBLISH_HOURS = parseHours(process.env.YOUTUBE_SHORT_PUBLISH_HOURS, [11, 16, 21]);
-const SCHEDULE_PUBLISHING = !/^(0|false|off|no)$/i.test(String(process.env.YOUTUBE_SCHEDULE_PUBLISHING ?? 'true'));
+// Off by default (videos go public right after upload); YOUTUBE_SCHEDULE_PUBLISHING=true brings back time slots.
+const SCHEDULE_PUBLISHING = /^(1|true|on|yes)$/i.test(String(process.env.YOUTUBE_SCHEDULE_PUBLISHING ?? 'false'));
 // US audience schedule (US Eastern, by day of week). Long videos go out in the early afternoon so
 // YouTube can test them before the 6-10 PM evening peak (East coast after work = West coast
 // afternoon); weekends in the morning (Sunday ~10 AM is the strongest long-form slot in 2026 data).
@@ -1684,6 +1686,12 @@ const GEMINI_VOICE_FOR: Record<string, { voice: string; style: string }> = {
   'en-US-EmmaMultilingualNeural': { voice: 'Laomedeia', style: 'a bright, warm and upbeat friend recommending what she carries every day' },
   'en-US-ChristopherNeural': { voice: 'Iapetus', style: 'a crisp, steady studio tech explaining gear to a new creator' },
   'en-US-AvaMultilingualNeural': { voice: 'Sulafat', style: 'a kind, practical and honest teacher helping a family choose' },
+  // Voices of the other 8 channels (all channels upload again since 2026-11-22).
+  'en-US-AndrewNeural': { voice: 'Charon', style: 'an energetic, clear gamer friend' },
+  'en-GB-RyanNeural': { voice: 'Algieba', style: 'a warm, rich-voiced music lover' },
+  'en-US-AriaNeural': { voice: 'Kore', style: 'a friendly, upbeat older cousin' },
+  'en-US-JennyNeural': { voice: 'Aoede', style: 'an easy-going, beginner-friendly helper' },
+  'en-GB-SoniaNeural': { voice: 'Despina', style: 'a calm, reassuring installer' },
 };
 
 function pcmOrWavToFile(buf: Buffer, mime: string, out: string): void {
@@ -4876,6 +4884,12 @@ async function startServer() {
         return !isNaN(uploadedTime) && (now - uploadedTime) < TWENTY_FOUR_HOURS_MS;
       }).length;
 
+      // Upload counts shown in the hub (no cap): last 24h split into long videos / Shorts, plus all recorded.
+      const mine = history.filter((h) => h.channelId === c.id || h.channelId === c.channelId);
+      const recent24 = mine.filter((h) => { const t = new Date(h.uploadedAt).getTime(); return !isNaN(t) && now - t < TWENTY_FOUR_HOURS_MS; });
+      const uploadsShort24h = recent24.filter((h) => h.kind === 'short').length;
+      const uploadsLong24h = recent24.length - uploadsShort24h;
+      const uploadsTotal = mine.length;
       if (c.uploadsToday !== uploadsInLast24h) {
         c.uploadsToday = uploadsInLast24h;
         c.lastUploadDate = getTodayString();
@@ -4950,6 +4964,9 @@ async function startServer() {
         lastUploadDate: c.lastUploadDate || getTodayString(),
         hasOAuthConfig: hasConfig,
         paused: Boolean(c.paused),
+        uploadsLong24h,
+        uploadsShort24h,
+        uploadsTotal,
         isConnected,
         status,
         statusMessage,

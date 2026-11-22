@@ -2589,6 +2589,11 @@ export default function BatchMode({
           </div>
         </div>
 
+        <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-1 rounded-xl border border-emerald-800/40 bg-emerald-950/20 px-3 py-2 text-xs text-zinc-300">
+          <span className="font-bold text-emerald-300">Uploaded in the last 24h: {channels.reduce((a, c) => a + (c.uploadsToday || 0), 0)} videos</span>
+          <span className="font-mono text-zinc-400">{channels.reduce((a, c) => a + (c.uploadsLong24h || 0), 0)} long · {channels.reduce((a, c) => a + (c.uploadsShort24h || 0), 0)} Shorts</span>
+          <span className="text-zinc-500">{channels.filter(c => !c.paused).length} channels active · no daily limit</span>
+        </div>
         <ChannelAnalyticsPanel />
         <ChannelFilterPanel />
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-3 gap-3">
@@ -2634,18 +2639,14 @@ export default function BatchMode({
 
                 <div className="space-y-1 bg-black/20 p-2 rounded-lg border border-white/5">
                   <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-zinc-400">24h Uploads</span>
+                    <span className="text-zinc-400">Uploaded (last 24h)</span>
                     <span className={`font-mono font-bold ${isConnected ? 'text-emerald-400' : 'text-zinc-400'}`}>
                       {ch.uploadsToday || 0} videos
                     </span>
                   </div>
-                  <div className="w-full h-1 bg-zinc-800 rounded-full overflow-hidden">
-                    <div
-                      className={`h-full transition-all duration-500 ${
-                        isConnected ? 'bg-gradient-to-r from-emerald-500 to-teal-400' : 'bg-zinc-600'
-                      }`}
-                      style={{ width: `${Math.min(100, ((ch.uploadsToday || 0) / 10) * 100)}%` }}
-                    />
+                  <div className="flex items-center justify-between text-[10px] text-zinc-500 font-mono">
+                    <span>{ch.uploadsLong24h ?? 0} long · {ch.uploadsShort24h ?? 0} Shorts</span>
+                    <span title="All uploads recorded for this channel">{ch.uploadsTotal ?? 0} total</span>
                   </div>
                 </div>
 

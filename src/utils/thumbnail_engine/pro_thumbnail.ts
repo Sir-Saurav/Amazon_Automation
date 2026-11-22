@@ -63,22 +63,32 @@ const PALETTES: Palette[] = [
 // Focus channels each own one palette, one layout side and one hook set, so a viewer can recognise
 // the channel from the thumbnail alone (paused channels keep their old palettes).
 const CHANNEL_PALETTE: Record<string, string> = {
-  'gadget verse': 'electric-blue', 'tech space': 'violet', 'gadget labs': 'magenta', 'tech authority': 'crimson', 'gadget scope': 'emerald',
-  'gadget bits': 'emerald', 'lyrics tope': 'magenta', 'gadget adda': 'sunset', 'tech buddie': 'cyan', 'tech states': 'electric-blue',
-  'review states': 'cyan', 'review galaxy': 'violet', 'tech verdict': 'gold',
+  'gadget verse': 'electric-blue', 'gadget scope': 'emerald', 'gadget bits': 'cyan', 'tech space': 'violet',
+  'lyrics tope': 'magenta', 'tech states': 'electric-blue', 'gadget labs': 'gold', 'gadget adda': 'sunset',
+  'tech buddie': 'gold', 'review states': 'cyan', 'tech authority': 'crimson', 'tech verdict': 'crimson', 'review galaxy': 'violet',
 };
-/** true = product on the left, text on the right. */
+/** true = product on the left, text on the right (channels sharing a palette sit on opposite sides). */
 const CHANNEL_MIRRORED: Record<string, boolean> = {
-  'gadget verse': false, 'tech space': true, 'gadget labs': false, 'tech authority': true, 'gadget scope': false,
+  'gadget verse': false, 'tech states': true, 'gadget scope': false, 'gadget bits': true, 'review states': false,
+  'tech space': true, 'review galaxy': false, 'lyrics tope': true, 'gadget labs': false, 'tech buddie': true,
+  'gadget adda': false, 'tech authority': true, 'tech verdict': false,
 };
 
 const HOOKS = ['WORTH IT?', 'BUY OR SKIP?', 'HONEST REVIEW', 'BEFORE YOU BUY', 'REAL VERDICT', 'WORTH THE HYPE?'];
 const CHANNEL_HOOKS: Record<string, string[]> = {
   'gadget verse': ['WORTH IT?', 'BUY OR SKIP?', 'BEFORE YOU BUY'],
-  'tech space': ['UPGRADE OR SKIP?', 'WORTH IT?', 'BEFORE YOU BUY'],
-  'gadget labs': ['WORTH IT?', 'BUY OR SKIP?', 'DAILY CARRY?'],
-  'tech authority': ['FOR CREATORS?', 'WORTH IT?', 'BUY OR SKIP?'],
   'gadget scope': ['BUDGET PICK?', 'WORTH THE MONEY?', 'BUY OR SKIP?'],
+  'gadget bits': ['UPGRADE OR SKIP?', 'WORTH IT?', 'BEFORE YOU BUY'],
+  'tech space': ['MOVIE NIGHT?', 'WORTH IT?', 'BUY OR SKIP?'],
+  'lyrics tope': ['HOW LOUD?', 'WORTH IT?', 'BUY OR SKIP?'],
+  'tech states': ['WORTH IT?', 'BUY OR SKIP?', 'BEFORE YOU BUY'],
+  'gadget labs': ['WORTH IT?', 'BUY OR SKIP?', 'BEFORE YOU BUY'],
+  'gadget adda': ['WORTH IT?', 'BUY OR SKIP?', 'FOR STUDENTS?'],
+  'tech buddie': ['HOW MANY CHARGES?', 'WORTH IT?', 'BUY OR SKIP?'],
+  'review states': ['WORTH IT?', 'BUY OR SKIP?', 'BEFORE YOU BUY'],
+  'tech authority': ['FOR CREATORS?', 'WORTH IT?', 'BUY OR SKIP?'],
+  'tech verdict': ['WORTH IT?', 'BUY OR SKIP?', 'BEFORE YOU BUY'],
+  'review galaxy': ['WORTH IT?', 'BUY OR SKIP?', 'BEFORE YOU BUY'],
 };
 
 function hashStr(s: string): number {

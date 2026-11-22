@@ -13,6 +13,10 @@ export interface YouTubeChannelConfig {
   isQuotaExceeded?: boolean;
   /** Focus plan: paused channels get no uploads. */
   paused?: boolean;
+  /** Uploads in the last 24 h split by kind, and every upload recorded for this channel. */
+  uploadsLong24h?: number;
+  uploadsShort24h?: number;
+  uploadsTotal?: number;
   status?: 'connected' | 'expired' | 'unauthorized' | 'no_credentials';
   statusMessage?: string;
   /** Channel can set thumbnails/comments through another channel's Cloud project when its own quota runs out. */

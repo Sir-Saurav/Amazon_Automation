@@ -518,15 +518,13 @@ export async function renderShortsVideoBlob(options: RenderShortsOptions): Promi
           ctx.fill();
           ctx.stroke();
 
-          // High-contrast text with active word highlight
+          // Plain subtitles: both lines in white, no highlighted words.
           ctx.shadowBlur = 0;
           ctx.fillStyle = '#FFFFFF';
           if (line2) {
             ctx.fillText(line1.toUpperCase(), W / 2, capY);
-            ctx.fillStyle = isCon ? '#FEE2E2' : '#FFDF00';
             ctx.fillText(line2.toUpperCase(), W / 2, capY + 54);
           } else {
-            ctx.fillStyle = isCon ? '#FFFFFF' : '#FFDF00';
             ctx.fillText(line1.toUpperCase(), W / 2, capY + 12);
           }
           ctx.restore();

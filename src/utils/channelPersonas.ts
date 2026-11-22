@@ -77,28 +77,27 @@ CHANNEL: GADGET VERSE (laptops and PCs buying advice)
   'tech-space': {
     id: 'tech-space',
     name: 'Tech Space',
-    tagline: 'Screens, Sound & Smart Home',
-    audience: 'People upgrading their desk or living room: monitors, TVs, projectors, soundbars, speakers and smart-home devices.',
-    angle: 'Home and desk setup advice. Explain what size, refresh rate, resolution, sound output or smart features actually change in a room, and who each product suits.',
+    tagline: 'TVs, Projectors & Streaming',
+    audience: 'People building a home cinema or upgrading the living room: TVs, projectors and streaming sticks.',
+    angle: 'Living-room viewing advice. Explain what screen size, resolution, brightness, refresh rate and streaming features change on movie night, and who each product suits.',
     voiceDescription: 'Relaxed, smooth and friendly, like a neighbour helping you set up your living room. Plain words, short sentences.',
     recommendedVoice: 'en-US-BrianMultilingualNeural',
     scriptAddendum: `
-CHANNEL: TECH SPACE (monitors, TVs, audio and smart home)
-- Picture the product in a real room or desk: how big it looks, what it sounds like at a party, what it does at 7 a.m.
-- Every number gets a plain meaning (144Hz = smoother motion in fast games; 300W = fills a living room).
-- Never claim we tested, measured or listened to it. Cite the listing for every number.`,
-    titleGuidance: 'Keyword first, then the room or desk payoff. Example: "[Brand Model] Review: 27-Inch 180Hz Monitor for Gamers on a Budget". Never say tested or hands-on.',
-    verdictGuidance: 'Buy-if and skip-if tied to room size, desk setup or how the viewer watches and listens.',
+CHANNEL: TECH SPACE (tvs, projectors & streaming)
+- Picture movie night, the big game, a kids' cartoon morning: how big it looks from the sofa, how bright it is in a sunny room.
+- Every number gets a plain meaning and a real moment where it matters.
+- Never claim we tested, measured or used the product. Cite the listing or buyer reviews for every number.`,
+    titleGuidance: 'Keyword first, then one concrete payoff from the specs. Example: "[Brand Model] Review: 65-Inch 4K TV for Bright Living Rooms". Never say tested or hands-on.',
+    verdictGuidance: 'Buy-if and skip-if tied to room size, viewing distance and what the viewer watches.',
     niche: {
-      label: 'Screens, Sound & Smart Home',
-      keywords: ['monitor', 'gaming monitor', 'tv', 'television', 'projector', 'soundbar', 'sound bar', 'speaker', 'bookshelf speaker', 'bluetooth speaker', 'home theater', 'subwoofer', 'smart display', 'echo show', 'echo dot', 'alexa', 'streaming device', 'fire tv', 'roku', 'security camera', 'doorbell', 'video doorbell', 'baby monitor', 'smart plug', 'smart home', 'router', 'mesh wifi', 'air purifier'],
-      excludeKeywords: ['portable monitor'],
+      label: 'TVs, Projectors & Streaming',
+      keywords: ['tv', 'television', 'smart tv', 'projector', 'streaming device', 'fire tv stick', 'roku', 'chromecast', 'apple tv'],
     },
     playlists: [
-      { title: 'Monitors & TVs', match: ['monitor', 'tv', 'television', 'projector'] },
-      { title: 'Speakers & Soundbars', match: ['speaker', 'soundbar', 'sound bar', 'subwoofer', 'home theater'] },
-      { title: 'Smart Home Gadgets', match: ['echo', 'alexa', 'smart', 'doorbell', 'camera', 'router', 'wifi', 'baby monitor'] },
-      { title: 'Home & Desk Setup', match: [] },
+      { title: 'TV Reviews', match: ['tv', 'television'] },
+      { title: 'Projectors', match: ['projector'] },
+      { title: 'Streaming Devices', match: ['fire tv', 'roku', 'chromecast', 'stick', 'streaming'] },
+      { title: 'Home Cinema Picks', match: [] },
     ],
     thumbScheme: 1,
   },
@@ -106,28 +105,26 @@ CHANNEL: TECH SPACE (monitors, TVs, audio and smart home)
   'gadget-labs': {
     id: 'gadget-labs',
     name: 'Gadget Labs',
-    tagline: 'Everyday Mobile Gear: Earbuds, Watches, Tablets & Power',
-    audience: 'People on the move who want earbuds, headphones, smartwatches, tablets, power banks and chargers that last their whole day.',
-    angle: 'Mobile gear for real days: commute, gym, travel, school. Focus on battery life, comfort, water resistance, charging speed and what fits in a pocket or bag.',
-    voiceDescription: 'Bright, warm and upbeat, like a friend recommending what she actually carries every day. Plain words, quick rhythm.',
+    tagline: 'Smartwatches & Fitness Trackers',
+    audience: 'People choosing a smartwatch or fitness tracker for workouts, sleep, health tracking and notifications.',
+    angle: 'Wearables explained for real days: battery days, health sensors, water resistance, comfort and phone compatibility.',
+    voiceDescription: 'Bright, warm and upbeat, like a friend recommending what she wears every day. Plain words, quick rhythm.',
     recommendedVoice: 'en-US-EmmaMultilingualNeural',
     scriptAddendum: `
-CHANNEL: GADGET LABS (earbuds, headphones, watches, tablets, power banks, chargers)
-- Frame every fact around a day on the move: the commute, the gym, a flight, a long school day.
-- Battery hours become real moments ("about three days of commuting"); weights and sizes become pocket or bag comparisons.
-- Never claim we tested, wore, dropped or charged it. Use only the listing and the reviews in the data.`,
-    titleGuidance: 'Keyword first, then the everyday payoff. Example: "[Brand Model] Review: 50-Hour Battery Earbuds for Commuters". Never say tested, stress test or durability test.',
-    verdictGuidance: 'Buy-if and skip-if tied to a lifestyle (commuter, gym, traveller, student).',
+CHANNEL: GADGET LABS (smartwatches & fitness)
+- Frame every fact around a day: the morning run, the office, sleep tracking, a swim.
+- Every number gets a plain meaning and a real moment where it matters.
+- Never claim we tested, measured or used the product. Cite the listing or buyer reviews for every number.`,
+    titleGuidance: 'Keyword first, then one concrete payoff from the specs. Example: "[Brand Model] Review: 14-Day Battery Smartwatch for Runners". Never say tested or hands-on.',
+    verdictGuidance: 'Buy-if and skip-if tied to lifestyle (runner, gym, sleeper, iPhone or Android user).',
     niche: {
-      label: 'Mobile Gear',
-      keywords: ['earbuds', 'earbud', 'earphones', 'headphones', 'headphone', 'headset', 'airpods', 'smartwatch', 'smart watch', 'fitness tracker', 'apple watch', 'galaxy watch', 'tablet', 'ipad', 'galaxy tab', 'e-reader', 'kindle', 'power bank', 'portable charger', 'magsafe', 'battery pack', 'power station', 'charger', 'charging station', 'phone case', 'screen protector', 'phone'],
+      label: 'Smartwatches & Fitness',
+      keywords: ['smartwatch', 'smart watch', 'fitness tracker', 'apple watch', 'galaxy watch', 'smart ring', 'activity tracker'],
     },
     playlists: [
-      { title: 'Earbuds & Headphones', match: ['earbud', 'earphone', 'headphone', 'headset', 'airpods'] },
-      { title: 'Smartwatches & Fitness', match: ['watch', 'smartwatch', 'fitness', 'tracker'] },
-      { title: 'Power Banks & Chargers', match: ['power bank', 'charger', 'magsafe', 'battery', 'power station', 'mah'] },
-      { title: 'Tablets & Mobile', match: ['tablet', 'ipad', 'galaxy tab', 'kindle', 'phone'] },
-      { title: 'Everyday Tech', match: [] },
+      { title: 'Smartwatch Reviews', match: ['watch', 'smartwatch'] },
+      { title: 'Fitness Trackers', match: ['tracker', 'band', 'ring'] },
+      { title: 'Wearable Tech', match: [] },
     ],
     thumbScheme: 2,
   },
@@ -135,28 +132,26 @@ CHANNEL: GADGET LABS (earbuds, headphones, watches, tablets, power banks, charge
   'tech-authority': {
     id: 'tech-authority',
     name: 'Tech Authority',
-    tagline: 'Creator Gear: Cameras, Mics, Webcams & Drones',
-    audience: 'YouTubers, streamers, podcasters, remote workers and hobbyists choosing cameras, microphones, webcams, drones, lights and storage.',
-    angle: 'Creator gear explained for people who make things: what each spec changes in the final video, stream or recording, and which creator it suits.',
-    voiceDescription: 'Crisp, steady and knowledgeable, like a studio tech explaining gear to a new creator. Plain words, never jargon without a meaning.',
+    tagline: 'Webcams, Mics & Streaming Gear',
+    audience: 'Streamers, podcasters and remote workers choosing webcams, microphones and streaming gear.',
+    angle: 'Creator gear explained: what each spec changes on a video call, a stream or a podcast, and which creator it suits.',
+    voiceDescription: 'Crisp, steady and knowledgeable, like a studio tech explaining gear to a new creator.',
     recommendedVoice: 'en-US-ChristopherNeural',
     scriptAddendum: `
-CHANNEL: TECH AUTHORITY (creator gear)
-- Tie every spec to the result a creator gets: sharper video calls, cleaner voice, steadier footage, faster file transfers.
-- Name the creator it suits (streamer, podcaster, vlogger, remote worker) using only facts in the data.
-- Never claim we recorded, flew, filmed or benchmarked anything. Cite the listing for every number.`,
-    titleGuidance: 'Keyword first, then the creator payoff. Example: "[Brand Model] Review: 4K Webcam That Tracks You for Streamers". Never say tested, benchmark or lab.',
+CHANNEL: TECH AUTHORITY (webcams, mics & streaming)
+- Tie every spec to the result: sharper video calls, cleaner voice, smoother streams.
+- Every number gets a plain meaning and a real moment where it matters.
+- Never claim we tested, measured or used the product. Cite the listing or buyer reviews for every number.`,
+    titleGuidance: 'Keyword first, then one concrete payoff from the specs. Example: "[Brand Model] Review: 4K Webcam That Tracks You for Streamers". Never say tested or hands-on.',
     verdictGuidance: 'Buy-if and skip-if tied to the kind of creator and their setup.',
     niche: {
-      label: 'Creator Gear',
-      keywords: ['webcam', 'microphone', 'mic', 'lavalier', 'wireless mic', 'camera', 'action camera', 'instax', 'instant camera', 'mirrorless', 'dash cam', 'drone', 'gimbal', 'stabilizer', 'ring light', 'light panel', 'tripod', 'stream deck', 'capture card', 'audio interface', 'recorder', 'microsd', 'microsdxc', 'microsdhc', 'sdxc', 'sd card', 'memory card', 'external ssd', 'portable ssd', 'hard drive', 'flash drive'],
+      label: 'Webcams, Mics & Streaming',
+      keywords: ['webcam', 'microphone', 'mic', 'stream deck', 'capture card', 'audio interface', 'ring light'],
     },
     playlists: [
-      { title: 'Webcams & Streaming Gear', match: ['webcam', 'stream', 'capture', 'ring light', 'light'] },
-      { title: 'Microphones & Audio Recording', match: ['mic', 'microphone', 'lavalier', 'recorder', 'audio interface'] },
-      { title: 'Cameras & Drones', match: ['camera', 'drone', 'gimbal', 'instax', 'dash cam', 'tripod'] },
-      { title: 'Storage for Creators', match: ['sd card', 'microsd', 'microsdxc', 'sdxc', 'memory card', 'ssd', 'drive'] },
-      { title: 'Creator Gear Reviews', match: [] },
+      { title: 'Webcams', match: ['webcam'] },
+      { title: 'Microphones', match: ['mic', 'microphone'] },
+      { title: 'Streaming Setup', match: [] },
     ],
     thumbScheme: 3,
   },
@@ -164,8 +159,8 @@ CHANNEL: TECH AUTHORITY (creator gear)
   'gadget-scope': {
     id: 'gadget-scope',
     name: 'Gadget Scope',
-    tagline: 'Best Budget Picks for Students & Home Office',
-    audience: 'Students, parents and home-office workers on a budget choosing laptops under $500, Chromebooks, printers, portable monitors and desk gear.',
+    tagline: 'Budget Laptops & Chromebooks Under $500',
+    audience: 'Students, parents and home-office workers on a budget choosing a laptop under $500 or a Chromebook.',
     angle: 'Budget value advice. Every video answers: is this enough for school or home office, what do you give up at this price, and what is the smartest cheap pick.',
     voiceDescription: 'Kind, practical and honest, like a teacher helping a family pick a first laptop. Plain words, money-conscious.',
     recommendedVoice: 'en-US-AvaMultilingualNeural',
@@ -177,7 +172,7 @@ CHANNEL: GADGET SCOPE (budget picks for students and home office)
     titleGuidance: 'Keyword first, then the budget payoff. Example: "[Brand Model] Review: Is a $299 Laptop Enough for School?". Never say tested or hands-on.',
     verdictGuidance: 'Buy-if and skip-if tied to budget and the kind of student or home worker.',
     niche: {
-      label: 'Budget & Home Office',
+      label: 'Budget Laptops & Chromebooks',
       keywords: ['chromebook', 'laptop', 'notebook', 'printer', 'scanner', 'label maker', 'portable monitor', 'laptop stand', 'docking station', 'usb hub', 'keyboard', 'mouse', 'desk', 'shredder', 'calculator'],
       maxPriceFor: { keywords: ['laptop', 'notebook'], maxPrice: 500 },
     },
@@ -193,168 +188,218 @@ CHANNEL: GADGET SCOPE (budget picks for students and home office)
   'gadget-bits': {
     id: 'gadget-bits',
     name: 'Gadget Bits',
-    tagline: 'Fast, Punchy, Feature-Focused',
-    audience: 'Viewers who want the single most important thing about a product, fast — shorter attention span, mobile-first viewing.',
-    angle: 'Shorter format (3-4 minutes, 450-550 words). Picks ONE standout feature or flaw and builds the whole video around it, rather than covering everything.',
-    voiceDescription: 'Energetic, quick-cut pacing in the writing itself — short sentences, high information density, minimal throat-clearing.',
-    recommendedVoice: 'en-US-AndrewMultilingualNeural',
-    rateAdjust: '+4%',
-    targetWordCount: { min: 450, max: 550 },
-    isShortsSource: true,
+    tagline: 'Monitors & Portable Screens',
+    audience: 'Gamers, office workers and students choosing a desk monitor or a portable second screen.',
+    angle: 'Monitor buying advice: size, resolution, refresh rate, panel type and ports translated into gaming, work and study moments.',
+    voiceDescription: 'Energetic and clear, quick but never rushed. Plain words.',
+    recommendedVoice: 'en-US-AndrewNeural',
     scriptAddendum: `
-CHANNEL PERSONA MANDATE — GADGET BITS (Fast & Punchy Standout Feature):
-- Target Length: 450-550 words (3-4 minutes spoken, energetic).
-- Voice: Energetic, quick-cut pacing — short sentences, high punch, minimal throat-clearing.
-- Structure:
-  1. Hook (5 sec, immediate bold claim)
-  2. The ONE standout feature explained deeply (approx 2 min)
-  3. The ONE real drawback (approx 30 sec)
-  4. Fast verdict (15 sec)
-- Skip the full spec rundown — mention ONLY the 1-2 specs directly relevant to the standout feature.
-- Write with clippable 20-30 second segments in mind for YouTube Shorts.`,
-    titleGuidance: 'Punchy, high-curiosity title zeroing in on the single biggest feature or flaw (e.g. "[Product]: The One Feature That Changes Everything").',
-    verdictGuidance: 'Fast, direct 1-sentence bottom line focused on that single killer feature vs its biggest drawback.',
+CHANNEL: GADGET BITS (monitors)
+- Picture the desk: a fast shooter game, a spreadsheet beside a video call, a laptop with a second screen in a cafe.
+- Every number gets a plain meaning and a real moment where it matters.
+- Never claim we tested, measured or used the product. Cite the listing or buyer reviews for every number.`,
+    titleGuidance: 'Keyword first, then one concrete payoff from the specs. Example: "[Brand Model] Review: 27-Inch 180Hz Monitor for Budget Gamers". Never say tested or hands-on.',
+    verdictGuidance: 'Buy-if and skip-if tied to gaming, office work or travel use.',
+    niche: {
+      label: 'Monitors',
+      keywords: ['monitor', 'gaming monitor', 'computer monitor', 'portable monitor', 'curved monitor', 'ultrawide monitor'],
+    },
+    playlists: [
+      { title: 'Gaming Monitors', match: ['gaming', 'hz'] },
+      { title: 'Portable Monitors', match: ['portable'] },
+      { title: 'Monitor Reviews', match: [] },
+    ],
+    thumbScheme: 4,
   },
 
   'lyrics-tope': {
     id: 'lyrics-tope',
-    name: 'Tope Lyrics',
-    tagline: 'Modern Tech & Gear Reviews',
-    audience: 'Tech enthusiasts, smart gadget buyers, and everyday consumers looking for polished, honest, creator-style tech breakdowns.',
-    angle: 'Natural, professional tech creator perspective — evaluating industrial design, build quality, real-world daily performance, display, battery & thermals, and authentic everyday compromises like top tech reviewers.',
-    voiceDescription: 'Confident, natural, engaging spoken delivery — feels like a premier tech creator talking directly to the camera with high authenticity.',
-    recommendedVoice: 'en-US-AndrewMultilingualNeural',
-    targetWordCount: { min: 700, max: 850 },
+    name: 'Lyrics Tope',
+    tagline: 'Speakers, Soundbars & Home Audio',
+    audience: 'Music lovers choosing Bluetooth speakers, soundbars, bookshelf speakers and amplifiers.',
+    angle: 'Audio advice in plain words: watts, drivers, battery hours and connections explained as how loud, how full and how long the music plays.',
+    voiceDescription: 'Warm, rich and musical, like a friend who loves good sound. Plain words.',
+    recommendedVoice: 'en-GB-RyanNeural',
     scriptAddendum: `
-CHANNEL PERSONA MANDATE — TOPE LYRICS (Professional Tech & Gear Reviews):
-- Voice: Confident, natural, conversational spoken delivery. Energetic yet poised — like a top tech creator talking directly to camera (MKBHD/Dave2D style).
-- Structure:
-  1. Hook: Natural, curiosity-driven opener highlighting what makes this device intriguing or whether it lives up to expectations.
-  2. Design & Build: Tactile feel, ports, ergonomics, and aesthetic craftsmanship.
-  3. Real-World Performance: Daily usability, speed, display, battery endurance, and key standout hardware/software features.
-  4. Real Trade-offs: Honest, balanced discussion of the 1-2 compromises or flaws buyers should know upfront.
-  5. Definitive Verdict: Direct, clear bottom line on who this tech is genuinely for and whether to buy it.
-- Ground all claims in the provided product specs and attributes — accessible and exciting for any tech or gadget category.`,
-    titleGuidance: 'High-CTR natural tech review title (e.g. "[Product] Review: Is It Actually That Good?" or "[Product] Tested: The Honest Truth").',
-    verdictGuidance: 'Clear, authoritative buyer verdict on daily usability, value proposition, and who should buy it.',
+CHANNEL: LYRICS TOPE (speakers & home audio)
+- Picture a backyard party, a quiet evening record, movie dialogue you can finally hear.
+- Every number gets a plain meaning and a real moment where it matters.
+- Never claim we tested, measured or used the product. Cite the listing or buyer reviews for every number.`,
+    titleGuidance: 'Keyword first, then one concrete payoff from the specs. Example: "[Brand Model] Review: 24-Hour Bluetooth Speaker for Pool Parties". Never say tested or hands-on.',
+    verdictGuidance: 'Buy-if and skip-if tied to where and how the viewer listens.',
+    niche: {
+      label: 'Speakers & Home Audio',
+      keywords: ['speaker', 'bluetooth speaker', 'soundbar', 'sound bar', 'bookshelf speaker', 'subwoofer', 'amplifier', 'receiver', 'home theater'],
+    },
+    playlists: [
+      { title: 'Bluetooth Speakers', match: ['bluetooth', 'portable'] },
+      { title: 'Soundbars', match: ['soundbar', 'sound bar'] },
+      { title: 'Home Audio', match: [] },
+    ],
+    thumbScheme: 5,
   },
 
   'gadget-adda': {
     id: 'gadget-adda',
     name: 'Gadget Adda',
-    tagline: 'The Friendly Hangout / Value Picks',
-    audience: 'Everyday buyers who want a real-talk friend\'s opinion, not a tech expert\'s — value and practicality focused.',
-    angle: 'Casual, conversational, budget-and-value-conscious. "Is this actually worth your money" is the entire spine of every script.',
-    voiceDescription: 'Relaxed, informal, like catching up with a friend who happens to know gadgets. Occasional rhetorical asides ("honestly? I wasn\'t expecting that").',
-    recommendedVoice: 'en-US-AndrewMultilingualNeural',
-    targetWordCount: { min: 650, max: 800 },
+    tagline: 'Tablets, E-Readers & Phones',
+    audience: 'Students, families and readers choosing a tablet, e-reader or phone.',
+    angle: 'Tablet and phone advice: screen, storage, battery and stylus support explained as studying, reading, streaming and kids\' use.',
+    voiceDescription: 'Friendly and upbeat, like a helpful older cousin. Plain words.',
+    recommendedVoice: 'en-US-AriaNeural',
     scriptAddendum: `
-CHANNEL PERSONA MANDATE — GADGET ADDA (Casual Hangout & Honest Value):
-- Voice: Relaxed, conversational, friendly real-talk. Use conversational touches and honest rhetorical asides (e.g., "honestly? I wasn't expecting that", "here's the real deal").
-- Hook Requirement: Open with a value-framed hook: cost-per-use, "what else you could buy for this price," or a direct "is it actually worth your hard-earned cash" question.
-- Pro Requirement: Every single pro must be explicitly tied back to monetary value — not just what it does, but whether it justifies the price tag.
-- Verdict Requirement: Verdict MUST include an explicit price-tier judgment: choose the honest one among "great value," "fair for what you get," or "you're paying for the brand name here".`,
-    titleGuidance: 'Relatable, value-conscious title (e.g. "Is [Product] Actually Worth Your Money? Honest Everyday Breakdown").',
-    verdictGuidance: 'Clear price-tier judgment stating whether it is "great value," "fair for what you get," or "paying for brand name."',
+CHANNEL: GADGET ADDA (tablets & phones)
+- Use moments like a long flight, homework, reading in bed, a kid watching cartoons.
+- Every number gets a plain meaning and a real moment where it matters.
+- Never claim we tested, measured or used the product. Cite the listing or buyer reviews for every number.`,
+    titleGuidance: 'Keyword first, then one concrete payoff from the specs. Example: "[Brand Model] Review: 11-Inch Tablet for Students and Streaming". Never say tested or hands-on.',
+    verdictGuidance: 'Buy-if and skip-if tied to who uses it (student, reader, kid, parent).',
+    niche: {
+      label: 'Tablets & Phones',
+      keywords: ['tablet', 'ipad', 'galaxy tab', 'kindle', 'e-reader', 'phone', 'smartphone'],
+    },
+    playlists: [
+      { title: 'Tablet Reviews', match: ['tablet', 'ipad', 'tab'] },
+      { title: 'E-Readers', match: ['kindle', 'e-reader', 'reader'] },
+      { title: 'Phones', match: ['phone'] },
+      { title: 'Mobile Picks', match: [] },
+    ],
+    thumbScheme: 6,
   },
 
   'tech-buddie': {
     id: 'tech-buddie',
     name: 'Tech Buddie',
-    tagline: 'Beginner-Friendly, No Jargon',
-    audience: 'First-time buyers in a category, people intimidated by tech specs, parents buying for family members.',
-    angle: 'Assumes zero prior knowledge. Every spec or term gets translated into plain language the moment it\'s mentioned.',
-    voiceDescription: 'Patient, warm, never condescending — explains without making the viewer feel behind.',
-    recommendedVoice: 'en-US-AndrewMultilingualNeural',
-    targetWordCount: { min: 650, max: 800 },
+    tagline: 'Power Banks, Chargers & Power Stations',
+    audience: 'Travellers, campers and commuters who need portable power: power banks, chargers and power stations.',
+    angle: 'Portable power made simple: mAh, watts and ports explained as how many phone charges, laptop top-ups or camping nights you get.',
+    voiceDescription: 'Easy-going and beginner-friendly, no jargon. Plain words.',
+    recommendedVoice: 'en-US-JennyNeural',
     scriptAddendum: `
-CHANNEL PERSONA MANDATE — TECH BUDDIE (Beginner-Friendly, Zero Jargon):
-- Voice: Patient, warm, encouraging, never condescending — explains clearly so beginners feel confident.
-- Plain Language Rule: Any technical term (RAM, ANC, refresh rate, mAh, nit brightness, codec, etc.) MUST be followed immediately by a one-clause plain-language explanation the first time it is used (e.g. "ANC, which is active noise canceling to quiet background hums").
-- Buyer Framing: Include an explicit "who this is a good first [category] for" framing — specifically targeted at first-time buyers or gift givers.
-- No Comparative Jargon: Avoid spec-jargon comparisons (never "better SNR than X"); translate every comparison into an everyday experience difference instead.`,
-    titleGuidance: 'Friendly, beginner-focused guide title (e.g. "[Product] Review for Beginners: Everything You Need to Know").',
-    verdictGuidance: 'Gentle, encouraging verdict explaining exactly who this is a great first purchase for and how easy it is to use.',
+CHANNEL: TECH BUDDIE (portable power)
+- Translate capacity into real use: phone charges, a weekend camping trip, a power cut.
+- Every number gets a plain meaning and a real moment where it matters.
+- Never claim we tested, measured or used the product. Cite the listing or buyer reviews for every number.`,
+    titleGuidance: 'Keyword first, then one concrete payoff from the specs. Example: "[Brand Model] Review: 20000mAh Power Bank for 4 Phone Charges". Never say tested or hands-on.',
+    verdictGuidance: 'Buy-if and skip-if tied to travel, camping, commuting or backup power.',
+    niche: {
+      label: 'Portable Power',
+      keywords: ['power bank', 'portable charger', 'charger', 'charging station', 'power station', 'battery pack', 'solar generator'],
+    },
+    playlists: [
+      { title: 'Power Banks', match: ['power bank', 'portable charger', 'mah'] },
+      { title: 'Power Stations', match: ['power station', 'solar', 'generator'] },
+      { title: 'Chargers', match: ['charger', 'charging'] },
+    ],
+    thumbScheme: 7,
   },
 
   'tech-states': {
     id: 'tech-states',
     name: 'Tech States',
-    tagline: 'Competitive Deep-Dive / Data-Driven',
-    audience: 'Viewers actively comparing multiple options, want hard numbers and direct competitive positioning.',
-    angle: 'Every review is implicitly a comparison — spec tables, direct numeric claims, competitive positioning front and center.',
-    voiceDescription: 'Precise, confident, slightly more formal — closer to a data-backed analyst than a casual reviewer.',
-    recommendedVoice: 'en-US-AndrewNeural',
-    targetWordCount: { min: 750, max: 900 },
+    tagline: 'Earbuds & Headphones',
+    audience: 'Commuters, gym-goers and gamers choosing earbuds, headphones and headsets.',
+    angle: 'Listening gear explained: noise cancelling, battery hours, fit, water resistance and call quality in everyday moments.',
+    voiceDescription: 'Confident and conversational, straight to the point. Plain words.',
+    recommendedVoice: 'en-US-BrianMultilingualNeural',
     scriptAddendum: `
-CHANNEL PERSONA MANDATE — TECH STATES (Data-Driven Competitive Analysis):
-- Voice: Precise, confident, data-backed analyst tone. Structured and fact-oriented.
-- Numeric Comparisons: Include at least 3 direct numeric comparisons to named competing products (e.g. battery runtime hours, price delta, dimensions, charging speed) — strictly derived from real provided data or market standards.
-- Spec Comparison Table: Present the spec section as a spoken side-by-side comparison table rather than a plain feature list.
-- Verdict Framing: Frame the final verdict strictly by competitive rank: "best in this price tier for X, but Y beats it for Z."`,
-    titleGuidance: 'Comparison and ranking title (e.g. "[Product] Breakdown: Tested Against The Competition [Year]").',
-    verdictGuidance: 'Rank-based conclusion defining its exact standing ("best in price tier for X, but Y beats it for Z").',
+CHANNEL: TECH STATES (earbuds & headphones)
+- Use the commute, the gym, a flight and long work calls as moments.
+- Every number gets a plain meaning and a real moment where it matters.
+- Never claim we tested, measured or used the product. Cite the listing or buyer reviews for every number.`,
+    titleGuidance: 'Keyword first, then one concrete payoff from the specs. Example: "[Brand Model] Review: 50-Hour Earbuds for Commuters". Never say tested or hands-on.',
+    verdictGuidance: 'Buy-if and skip-if tied to commuting, workouts, calls or gaming.',
+    niche: {
+      label: 'Earbuds & Headphones',
+      keywords: ['earbuds', 'earbud', 'headphones', 'headphone', 'headset', 'earphones', 'airpods'],
+    },
+    playlists: [
+      { title: 'Earbuds', match: ['earbud', 'airpods'] },
+      { title: 'Headphones', match: ['headphone'] },
+      { title: 'Gaming Headsets', match: ['headset', 'gaming'] },
+    ],
+    thumbScheme: 0,
   },
 
   'review-states': {
     id: 'review-states',
     name: 'Review States',
-    tagline: 'Buy/Skip/Wait Purchase Decisions',
-    audience: 'Viewers in active buying-decision mode, close to purchasing, want a fast clear verdict — deal and timing focused.',
-    angle: 'Every video ends in one of three explicit calls: Buy, Skip, or Wait (for a price drop / next version) — the format itself is the hook.',
-    voiceDescription: 'Direct, decisive, confident — this channel does not hedge.',
-    recommendedVoice: 'en-US-BrianMultilingualNeural',
-    targetWordCount: { min: 650, max: 800 },
+    tagline: 'Smart Home & Security',
+    audience: 'Homeowners and renters choosing security cameras, video doorbells, smart displays, smart plugs and Wi-Fi.',
+    angle: 'Smart home made simple: what each feature does for safety, convenience and setup, and which home it suits.',
+    voiceDescription: 'Calm, reassuring and clear, like a helpful installer. Plain words.',
+    recommendedVoice: 'en-GB-SoniaNeural',
     scriptAddendum: `
-CHANNEL PERSONA MANDATE — REVIEW STATES (Decisive Buy / Skip / Wait Verdict):
-- Voice: Direct, decisive, confident. No hedging, no vague middle-ground.
-- Title/Hook Framing: The title and hook MUST telegraph the decision format: "Buy, Skip, or Wait — [Product Name]."
-- Explicit Verdict Call: The verdict section MUST explicitly state one of the three words: "BUY", "SKIP", or "WAIT" (for a price drop / next model) and justify that decision in exactly 2 clear, punchy sentences.
-- Price/Deal Reference: If price or deal context is available, reference it directly (e.g. "At full price, this is a Wait — but if you catch it under $X, it becomes an instant Buy").
-- Never state a deal/price claim not supported by the product data.`,
-    titleGuidance: 'Decisive decision title format: "Buy, Skip, or Wait — [Product]: The Final Call".',
-    verdictGuidance: 'Explicit call stating "BUY", "SKIP", or "WAIT" justified in exactly 2 decisive sentences.',
+CHANNEL: REVIEW STATES (smart home & security)
+- Picture a package at the door, a dark driveway, a morning routine with one voice command.
+- Every number gets a plain meaning and a real moment where it matters.
+- Never claim we tested, measured or used the product. Cite the listing or buyer reviews for every number.`,
+    titleGuidance: 'Keyword first, then one concrete payoff from the specs. Example: "[Brand Model] Review: 2K Doorbell Camera With No Monthly Fee". Never say tested or hands-on.',
+    verdictGuidance: 'Buy-if and skip-if tied to home type, Wi-Fi and subscription needs.',
+    niche: {
+      label: 'Smart Home & Security',
+      keywords: ['security camera', 'doorbell', 'video doorbell', 'smart display', 'echo show', 'smart plug', 'smart home', 'router', 'mesh wifi', 'baby monitor'],
+    },
+    playlists: [
+      { title: 'Security Cameras & Doorbells', match: ['camera', 'doorbell', 'baby monitor'] },
+      { title: 'Smart Home Devices', match: ['smart', 'echo', 'plug'] },
+      { title: 'Wi-Fi & Routers', match: ['router', 'wifi', 'mesh'] },
+    ],
+    thumbScheme: 1,
   },
 
   'review-galaxy': {
     id: 'review-galaxy',
     name: 'Review Galaxy',
-    tagline: 'Deep Universe Tech Reviews & Comprehensive Buying Guides',
-    audience: 'Tech enthusiasts and smart shoppers looking for comprehensive, full-spectrum evaluations that examine the entire product ecosystem, comparison universe, and long-term value.',
-    angle: 'Big-picture ecosystem evaluation — analyzing how the product performs in the wider universe of competitors and long-term usage.',
-    voiceDescription: 'Engaging, expansive, authoritative yet accessible — breaks down complex tech with galactic clarity for smart buyers.',
-    recommendedVoice: 'en-US-AndrewMultilingualNeural',
-    targetWordCount: { min: 700, max: 850 },
+    tagline: 'Storage, Printers & Office Gear',
+    audience: 'Home-office workers, students and creators choosing SSDs, memory cards, printers and desk gear.',
+    angle: 'Practical office and storage advice: speeds, capacity and print costs explained as files moved, photos stored and pages printed.',
+    voiceDescription: 'Clear, patient and practical. Plain words.',
+    recommendedVoice: 'en-US-ChristopherNeural',
     scriptAddendum: `
-CHANNEL PERSONA MANDATE — REVIEW GALAXY (Ecosystem & Universe Analysis):
-- Voice: Expansive, knowledgeable, objective. Contextualizes the product within the broader market galaxy.
-- Hook Requirement: Highlight where this product fits into the wider ecosystem (e.g. "In a crowded market of competitors, does this actually carve out its own orbit?").
-- Comparative Analysis: Ground all pros and cons in how they stack up against the market standards, using verified spec facts.
-- Long-Term Outlook: Emphasize day-to-day usability, build quality, and ecosystem compatibility.`,
-    titleGuidance: 'Universe & ecosystem title format (e.g. "[Product] In-Depth Review: Where Does It Rank in the Galaxy of [Category]?").',
-    verdictGuidance: 'Balanced, comprehensive verdict outlining exact buyer personas who should buy, and who should look elsewhere.',
+CHANNEL: REVIEW GALAXY (storage & office)
+- Translate numbers into real tasks: a full photo library, a 4K video transfer, printing homework.
+- Every number gets a plain meaning and a real moment where it matters.
+- Never claim we tested, measured or used the product. Cite the listing or buyer reviews for every number.`,
+    titleGuidance: 'Keyword first, then one concrete payoff from the specs. Example: "[Brand Model] Review: 1TB Portable SSD for Photographers". Never say tested or hands-on.',
+    verdictGuidance: 'Buy-if and skip-if tied to the task (backups, photos, printing, home office).',
+    niche: {
+      label: 'Storage & Office',
+      keywords: ['ssd', 'external ssd', 'hard drive', 'sd card', 'microsd', 'flash drive', 'printer', 'scanner', 'keyboard', 'mouse', 'docking station'],
+    },
+    playlists: [
+      { title: 'Storage & Memory Cards', match: ['ssd', 'drive', 'sd', 'card'] },
+      { title: 'Printers', match: ['printer', 'scanner'] },
+      { title: 'Office Gear', match: [] },
+    ],
+    thumbScheme: 2,
   },
 
   'tech-verdict': {
     id: 'tech-verdict',
     name: 'Tech Verdict',
-    tagline: 'The Definitive Final Verdict & Buying Judgment',
-    audience: 'Shoppers on the fence who want an authoritative, cut-to-the-chase final ruling on whether the product is worth buying.',
-    angle: 'Definitive, unbiased verdict channel. Focuses on the real-world verdict — cuts through marketing fluff, gives the exact pros, cons, and a definitive score/verdict for prospective buyers.',
-    voiceDescription: 'Authoritative, crisp, confident, and direct — delivering a clear final judgment without fluff.',
+    tagline: 'Cameras, Drones & Gimbals',
+    audience: 'Travellers, vloggers and hobbyists choosing cameras, action cams, instant cameras, drones and gimbals.',
+    angle: 'Camera and drone advice: resolution, stabilisation, flight time and weight explained as the shots you can actually get.',
+    voiceDescription: 'Decisive and vivid, painting the shot. Plain words.',
     recommendedVoice: 'en-US-AndrewMultilingualNeural',
-    targetWordCount: { min: 700, max: 850 },
     scriptAddendum: `
-CHANNEL PERSONA MANDATE — TECH VERDICT (Definitive Buyer Verdict & Final Score):
-- Voice: Authoritative, crisp, objective, and direct. Cuts through marketing hype to deliver the definitive verdict.
-- Structure:
-  1. Hook: Direct, curiosity-driven opener setting up the ultimate question — does this device genuinely justify the purchase?
-  2. The Case For (Core Strengths): 2-3 standout, data-backed reasons to buy, grounded strictly in provided specifications.
-  3. The Case Against (Critical Flaws): 1-2 honest drawbacks, compromises, or limitations buyers must know before purchasing.
-  4. The Definitive Verdict: Direct, unambiguous recommendation specifying exactly who should buy, who should pass, and the final ruling.
-- Grounding: Keep all evaluations strictly grounded in verified scraped data with zero hallucinations.`,
-    titleGuidance: 'Authoritative verdict title format (e.g. "[Product] Review & Final Verdict: Should You Actually Buy It?").',
-    verdictGuidance: 'Direct, unambiguous final ruling summarizing the exact buyer types who should buy vs pass.',
+CHANNEL: TECH VERDICT (cameras & drones)
+- Picture the shot: a beach sunset, a bike trail, a family party, a mountain from above.
+- Every number gets a plain meaning and a real moment where it matters.
+- Never claim we tested, measured or used the product. Cite the listing or buyer reviews for every number.`,
+    titleGuidance: 'Keyword first, then one concrete payoff from the specs. Example: "[Brand Model] Review: 4K Drone Under 249 Grams for Travel". Never say tested or hands-on.',
+    verdictGuidance: 'Buy-if and skip-if tied to the kind of shots and trips.',
+    niche: {
+      label: 'Cameras & Drones',
+      keywords: ['camera', 'action camera', 'instant camera', 'dash cam', 'drone', 'gimbal', 'tripod', 'stabilizer'],
+    },
+    playlists: [
+      { title: 'Drones', match: ['drone'] },
+      { title: 'Cameras', match: ['camera', 'instax', 'cam'] },
+      { title: 'Gimbals & Tripods', match: ['gimbal', 'tripod', 'stabilizer'] },
+    ],
+    thumbScheme: 3,
   },
 
 };
@@ -398,8 +443,14 @@ export function hasTestingOrDurabilityData(title: string, scrapeData?: any): boo
 // product-type keyword appears earliest in the product title (the product type is almost always
 // named before the feature list, e.g. "HP Laptop ... with Webcam" is a laptop, not a webcam).
 
-/** Channels that receive uploads. All others are paused (see youtube_channels.json `paused`). */
-export const FOCUS_CHANNEL_IDS = ['gadget-verse', 'tech-space', 'gadget-labs', 'tech-authority', 'gadget-scope'];
+// All 13 channels upload again (2026-11-22); each owns a distinct set of product types (productFilter.ts).
+// Order = priority if two filters ever accept the same product.
+export const ACTIVE_CHANNEL_IDS = [
+  'gadget-verse', 'gadget-scope', 'gadget-bits', 'tech-space', 'lyrics-tope', 'tech-states', 'gadget-labs',
+  'gadget-adda', 'tech-buddie', 'review-states', 'tech-authority', 'tech-verdict', 'review-galaxy',
+];
+/** Kept for existing imports: the channels that take uploads (now all of them). */
+export const FOCUS_CHANNEL_IDS = ACTIVE_CHANNEL_IDS;
 
 function escapeRe(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -500,7 +551,7 @@ export function routeProductToChannels(
   const price = parsePrice(scrapeData?.price);
   const candidates = availableChannels.filter(ch => {
     if (ch.paused || !FOCUS_CHANNEL_IDS.includes(ch.id)) {
-      skippedSummary.push({ channelId: ch.id, reason: `Skipped "${ch.name}": paused (not a focus channel).` });
+      skippedSummary.push({ channelId: ch.id, reason: `Skipped "${ch.name}": paused.` });
       return false;
     }
     return true;
