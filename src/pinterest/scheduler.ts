@@ -202,13 +202,13 @@ export function capForToday(s: PinSettings, now = new Date()): number {
 }
 
 // ── time-zone helpers (no external deps) ─────────────────────────────────────────────────────
-function tzParts(date: Date, tz: string) {
+export function tzParts(date: Date, tz: string) {
   const f = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short' });
   const o: Record<string, string> = {};
   for (const p of f.formatToParts(date)) o[p.type] = p.value;
   return { y: +o.year, m: +o.month, d: +o.day, h: +o.hour, min: +o.minute, wd: o.weekday };
 }
-function zonedToUtc(y: number, m: number, d: number, h: number, min: number, tz: string): Date {
+export function zonedToUtc(y: number, m: number, d: number, h: number, min: number, tz: string): Date {
   let guess = Date.UTC(y, m - 1, d, h, min);
   for (let i = 0; i < 2; i++) {
     const p = tzParts(new Date(guess), tz);

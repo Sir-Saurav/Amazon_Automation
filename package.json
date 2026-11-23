@@ -24,7 +24,8 @@
     "eval:scripts": "tsx scripts/eval_scripts.ts",
     "test:pinterest": "tsx scripts/test_pinterest_copy.ts",
     "test:zernio": "tsx scripts/test_zernio_flow.ts",
-    "pinterest:smoke": "tsx scripts/pinterest_smoke.ts editorial,threeways,moodboard,details"
+    "pinterest:smoke": "tsx scripts/pinterest_smoke.ts editorial,threeways,moodboard,details",
+    "test:youtube-shorts": "tsx scripts/test_youtube_shorts.ts"
   },
   "dependencies": {
     "@google/genai": "^1.29.0",

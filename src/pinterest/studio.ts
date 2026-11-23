@@ -24,6 +24,7 @@ import { PIN_ROOT, PRODUCTS_DIR, BRAND_DIR, MUSIC_DIR, productDir, readJson, wri
 import * as P from './api';
 import * as S from './scheduler';
 import * as Z from './zernio';
+import * as Y from './youtube';
 import { searchAmazonProducts } from '../utils/amazonDiscoveryServer';
 import { DEFAULT_OWN_TAG, fixAmazonComUrl } from '../utils/affiliateGuard';
 
@@ -464,6 +465,71 @@ export function registerPinterestRoutes(app: Express, port: number) {
     res.json({ ok: true, account: a });
   }));
 
+  // ── YouTube Shorts (BelleBliss Fashions channel, published through the same Zernio workspace) ──
+  app.get('/api/pinterest/youtube', (_req, res) => { res.json(Y.ytStatus()); });
+
+  app.get('/api/pinterest/youtube/accounts', wrap(async (_req, res) => {
+    res.json({ accounts: await Z.listAccounts('youtube'), selected: Y.loadYt().accountId || null });
+  }));
+
+  const pickYoutube = (a: Z.ZAccountFull) => Y.saveYt({ accountId: a._id, username: a.username, displayName: a.displayName, connectedAt: new Date().toISOString(), enabled: true, pausedUntil: undefined, pausedReason: undefined });
+
+  app.post('/api/pinterest/youtube/account', wrap(async (req, res) => {
+    const a = (await Z.listAccounts('youtube')).find((x) => x._id === req.body?.accountId);
+    if (!a) return res.status(404).json({ error: 'That YouTube channel is not connected in Zernio' });
+    pickYoutube(a);
+    if (Y.loadYt().autoAdd) Y.autoAddAll(listPacks());
+    res.json(Y.ytStatus());
+  }));
+
+  app.get('/api/pinterest/youtube/connect', wrap(async (_req, res) => {
+    res.json({ authUrl: await Z.youtubeConnectUrl(`http://localhost:${port}/api/pinterest/youtube/connected`) });
+  }));
+
+  app.get('/api/pinterest/youtube/connected', wrap(async (req, res) => {
+    const accountId = String(req.query.accountId || '');
+    const list = await Z.listAccounts('youtube').catch(() => [] as Z.ZAccountFull[]);
+    const a = list.find((x) => x._id === accountId) || (list.length === 1 ? list[0] : undefined);
+    if (a) { pickYoutube(a); if (Y.loadYt().autoAdd) Y.autoAddAll(listPacks()); }
+    const name = (a?.displayName || a?.username || '').replace(/[<>&"]/g, '');
+    res.send(`<html><body style="font-family:Georgia;background:#F7EDE8;color:#3A2A28;text-align:center;padding:80px">
+      <h1 style="font-weight:500">${a ? `YouTube connected 💕` : 'Almost there'}</h1>
+      <p>${a ? `Shorts will go to <b>${name || 'your channel'}</b>. You can close this tab.` : 'Zernio did not report a YouTube channel yet. Go back to the studio and pick it under YouTube Shorts.'}</p></body></html>`);
+  }));
+
+  app.post('/api/pinterest/youtube/settings', wrap(async (req, res) => {
+    const b = req.body || {};
+    const before = Y.loadYt();
+    const patch: Partial<Y.YtSettings> = {};
+    if (typeof b.enabled === 'boolean') patch.enabled = b.enabled;
+    if (typeof b.autoAdd === 'boolean') patch.autoAdd = b.autoAdd;
+    if (b.perDay !== undefined) patch.perDay = Number(b.perDay);
+    if (b.resume) { patch.pausedUntil = undefined; patch.pausedReason = undefined; }
+    const s = Y.saveYt(patch);
+    if (s.perDay !== before.perDay) Y.replanYt();
+    if (s.enabled && s.autoAdd && Y.ytReady(s)) Y.autoAddAll(listPacks());
+    res.json(Y.ytStatus());
+  }));
+
+  app.post('/api/pinterest/youtube/disconnect', wrap(async (_req, res) => {
+    Y.saveYt({ accountId: undefined, username: undefined, displayName: undefined, enabled: false });
+    res.json(Y.ytStatus());
+  }));
+
+  app.post('/api/pinterest/youtube/add-all', wrap(async (_req, res) => {
+    const added = Y.autoAddAll(listPacks());
+    res.json({ added, ...Y.ytStatus() });
+  }));
+
+  app.post('/api/pinterest/youtube/:id/publish', wrap(async (req, res) => {
+    res.json({ item: await Y.publishYtItem(req.params.id, { now: true }) });
+  }));
+
+  app.post('/api/pinterest/youtube/:id/remove', wrap(async (req, res) => {
+    if (!Y.removeYtItem(req.params.id)) return res.status(400).json({ error: 'Only waiting or failed Shorts can be removed' });
+    res.json(Y.ytStatus());
+  }));
+
   app.post('/api/pinterest/voice/preview', wrap(async (req, res) => {
     const voice = String(req.body?.voice || DEFAULT_VOICE);
     const text = String(req.body?.text || "Okay, this cardigan has pockets, and it's so soft. Tap the link on this pin, or scan the code, to shop it.").slice(0, 300);
@@ -675,6 +741,9 @@ export function registerPinterestRoutes(app: Express, port: number) {
   // ── background jobs ──
   if (process.env.DISABLE_BACKGROUND_JOBS !== 'true') {
     setInterval(() => { S.tick().catch(() => {}); }, 60_000);
+    // YouTube Shorts for the BelleBliss channel (no-op until it is connected and switched on).
+    setInterval(() => { Y.ytTick(listPacks).catch((e) => console.warn('[YouTube Shorts] tick:', e?.message || e)); }, 60_000);
+    setInterval(() => { if (Y.ytReady()) Y.refreshYtStats().catch(() => {}); }, 12 * 3600_000);
     // Analytics once every 12 h (only real, non-sandbox pins have stats).
     setInterval(() => { const st = S.loadSettings(); if (S.publisherReady(st) && !(st.publisher === 'pinterest' && P.loadAuth().sandbox)) S.refreshAnalytics().catch(() => {}); }, 12 * 3600_000);
     // Autopilot: once per local day when enabled.

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Sparkles, Loader2, Calendar, Send, Trash2, RefreshCw, Link2, Search, Wand2, BarChart3, Palette, CheckCircle2, AlertTriangle, Download, Play, Pause, Plus, Heart, Clock, ExternalLink, Image as ImageIcon, Film } from 'lucide-react';
+import { Sparkles, Loader2, Calendar, Send, Trash2, RefreshCw, Link2, Search, Wand2, BarChart3, Palette, CheckCircle2, AlertTriangle, Download, Play, Pause, Plus, Heart, Clock, ExternalLink, Image as ImageIcon, Film, Youtube } from 'lucide-react';
 
 // ── types mirrored from src/pinterest (kept loose on purpose) ────────────────────────────────
 interface PinCopy { title: string; description: string; altText: string; keywords: string[] }
@@ -37,7 +37,7 @@ async function api<T = any>(url: string, opts: RequestInit & { json?: unknown } 
   return data as T;
 }
 
-type Tab = 'create' | 'library' | 'queue' | 'discover' | 'brand' | 'insights';
+type Tab = 'create' | 'library' | 'queue' | 'youtube' | 'discover' | 'brand' | 'insights';
 
 const card = 'bg-white/[0.04] border border-white/10 rounded-2xl';
 const btn = 'inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed';
@@ -92,6 +92,7 @@ export default function PinterestStudio() {
     { key: 'create', label: 'Create', icon: <Wand2 size={15} /> },
     { key: 'library', label: 'Library', icon: <ImageIcon size={15} />, badge: packs.length },
     { key: 'queue', label: 'Schedule', icon: <Calendar size={15} />, badge: status?.queue.scheduled },
+    { key: 'youtube', label: 'YouTube Shorts', icon: <Youtube size={15} /> },
     { key: 'discover', label: 'Find products', icon: <Search size={15} /> },
     { key: 'brand', label: 'Connect & brand', icon: <Palette size={15} /> },
     { key: 'insights', label: 'Insights', icon: <BarChart3 size={15} /> },
@@ -136,7 +137,8 @@ export default function PinterestStudio() {
       {status && tab === 'create' && <CreateTab status={status} onCreate={startCreate} />}
       {status && tab === 'library' && <LibraryTab status={status} packs={packs} refresh={refresh} setError={setError} setNotice={setNotice} setJobs={setJobs} />}
       {status && tab === 'queue' && <QueueTab status={status} queue={queue} refresh={refresh} setError={setError} setNotice={setNotice} />}
-      {status && tab === 'discover' && <DiscoverTab status={status} onCreate={(url) => { startCreate(url, { autoSchedule: false }); setNotice('Started — follow progress above, designs land in Library.'); }} setError={setError} setNotice={setNotice} />}
+      {status && tab === 'youtube' && <YouTubeTab status={status} setError={setError} setNotice={setNotice} />}
+      {status && tab === 'discover' &&<DiscoverTab status={status} onCreate={(url) => { startCreate(url, { autoSchedule: false }); setNotice('Started — follow progress above, designs land in Library.'); }} setError={setError} setNotice={setNotice} />}
       {status && tab === 'brand' && <BrandTab status={status} refresh={refresh} setError={setError} setNotice={setNotice} />}
       {status && tab === 'insights' && <InsightsTab status={status} setError={setError} />}
       {!status && !error && <div className="flex items-center gap-2 text-zinc-400"><Loader2 className="animate-spin" size={16} /> Loading studio…</div>}
@@ -496,6 +498,163 @@ function QueueTab({ status, queue, refresh, setError, setNotice }: { status: Sta
   );
 }
 
+
+// ── YouTube Shorts (BelleBliss Fashions channel via Zernio) ───────────────────────────────────
+interface YtItem {
+  id: string; packId: string; assetId: string; title: string; description: string; tags: string[]; boardKey: string; firstComment: string;
+  scheduledAt: string; status: string; attempts: number; error?: string; url?: string; stats?: { views: number; likes: number; comments: number }; coverRel?: string | null;
+}
+interface YtStatus {
+  settings: { enabled: boolean; autoAdd: boolean; perDay: number; timezone: string; handoffHours: number; accountId?: string; username?: string; displayName?: string; pausedUntil?: string; pausedReason?: string; playlists: Record<string, string> };
+  ready: boolean; hasZernioKey: boolean; slots: string[]; maxPerDay: number;
+  counts: { scheduled: number; remote: number; published: number; failed: number }; today: number; views: number; lastPlannedAt: string | null; items: YtItem[];
+}
+
+function YouTubeTab({ status, setError, setNotice }: { status: Status; setError: (s: string | null) => void; setNotice: (s: string | null) => void }) {
+  const [yt, setYt] = useState<YtStatus | null>(null);
+  const [accounts, setAccounts] = useState<{ _id: string; username?: string; displayName?: string }[] | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
+  const [filter, setFilter] = useState<'upcoming' | 'published' | 'failed'>('upcoming');
+  const load = useCallback(async () => { try { setYt(await api<YtStatus>('/api/pinterest/youtube')); } catch (e: any) { setError(e.message); } }, [setError]);
+  const loadAccounts = useCallback(async () => { try { setAccounts((await api<{ accounts: any[] }>('/api/pinterest/youtube/accounts')).accounts); } catch (e: any) { setError(e.message); } }, [setError]);
+  useEffect(() => { load(); if (status.zernio.hasKey) loadAccounts(); }, [load, loadAccounts, status.zernio.hasKey]);
+  useEffect(() => {
+    const t = setInterval(load, 30_000);
+    const onFocus = () => { load(); if (status.zernio.hasKey) loadAccounts(); };
+    window.addEventListener('focus', onFocus);
+    return () => { clearInterval(t); window.removeEventListener('focus', onFocus); };
+  }, [load, loadAccounts, status.zernio.hasKey]);
+
+  const run = async (key: string, fn: () => Promise<any>, ok?: string) => {
+    setBusy(key);
+    try { const r = await fn(); if (r?.settings) setYt(r); else await load(); if (ok) setNotice(ok); } catch (e: any) { setError(e.message); } finally { setBusy(null); }
+  };
+  const connect = () => run('connect', async () => {
+    const { authUrl } = await api<{ authUrl: string }>('/api/pinterest/youtube/connect');
+    window.open(authUrl, '_blank', 'width=560,height=720');
+  }, 'Sign in with the Google account that owns BelleBliss Fashions, pick the channel, then come back here.');
+  const pick = (accountId: string) => run('pick', () => api('/api/pinterest/youtube/account', { method: 'POST', json: { accountId } }), 'YouTube channel connected. Your Pinterest videos are being scheduled as Shorts.');
+  const save = (patch: any) => run('save', () => api('/api/pinterest/youtube/settings', { method: 'POST', json: patch }));
+
+  if (!yt) return <div className="flex items-center gap-2 text-zinc-400"><Loader2 className="animate-spin" size={16} /> Loading…</div>;
+  const s = yt.settings;
+  const paused = s.pausedUntil && new Date(s.pausedUntil).getTime() > Date.now();
+  const items = yt.items.filter((i) => (filter === 'upcoming' ? ['scheduled', 'uploading', 'remote'].includes(i.status) : filter === 'failed' ? i.status === 'failed' : i.status === 'published'));
+  const daysOfBacklog = yt.counts.scheduled ? Math.ceil(yt.counts.scheduled / s.perDay) : 0;
+
+  return (
+    <div className="space-y-5">
+      <div className={`${card} p-5`}>
+        <div className="flex flex-wrap items-start gap-4">
+          <div className="w-11 h-11 rounded-xl bg-red-500/15 border border-red-400/30 flex items-center justify-center"><Youtube size={20} className="text-red-300" /></div>
+          <div className="flex-1 min-w-[260px]">
+            <div className="text-sm font-medium">BelleBliss Fashions on YouTube</div>
+            <div className="text-xs text-zinc-400 mt-0.5">Every Pinterest video is also published as a YouTube Short (vertical, under 60 s) through Zernio. No Google Cloud project is needed, and your 13 tech channels' upload quota is never touched.</div>
+            {s.accountId
+              ? <div className="text-xs text-emerald-300 mt-2 flex items-center gap-1"><CheckCircle2 size={12} /> Connected: {s.displayName || s.username || s.accountId}</div>
+              : <div className="text-xs text-amber-300 mt-2">{status.zernio.hasKey ? 'Not connected yet. Connect the channel below.' : 'Add your Zernio API key in Connect & brand first.'}</div>}
+          </div>
+          {s.accountId && (
+            <button className={s.enabled ? btnGhost : btnRose} disabled={busy === 'save'} onClick={() => save({ enabled: !s.enabled })}>
+              {s.enabled ? <><Pause size={15} /> Pause Shorts</> : <><Play size={15} /> Turn on Shorts</>}
+            </button>
+          )}
+        </div>
+
+        {status.zernio.hasKey && !s.accountId && (
+          <div className="mt-4 p-4 rounded-xl border border-white/10 bg-black/20 space-y-3 text-sm">
+            <ol className="list-decimal ml-5 space-y-1 text-zinc-300 text-xs">
+              <li>Click <b>Connect YouTube</b>. Google opens: sign in with the account that owns <b>BelleBliss Fashions</b> and choose that channel.</li>
+              <li>Come back here and pick the channel below. (You can also connect it in the Zernio dashboard: Accounts → Connect → YouTube.)</li>
+              <li>Zernio's free plan includes 2 accounts: your Pinterest + this channel.</li>
+            </ol>
+            <div className="flex flex-wrap items-center gap-2">
+              <button className={btnRose} disabled={busy === 'connect'} onClick={connect}>{busy === 'connect' ? <Loader2 size={14} className="animate-spin" /> : <Link2 size={14} />} Connect YouTube</button>
+              <button className={btnGhost} onClick={loadAccounts}><RefreshCw size={14} /> I've connected it</button>
+            </div>
+            {accounts && accounts.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {accounts.map((a) => <button key={a._id} className={btnGhost} disabled={busy === 'pick'} onClick={() => pick(a._id)}><Youtube size={14} className="text-red-300" /> Use {a.displayName || a.username || a._id}</button>)}
+              </div>
+            )}
+            {accounts && accounts.length === 0 && <div className="text-xs text-zinc-500">No YouTube channel in Zernio yet.</div>}
+          </div>
+        )}
+      </div>
+
+      {s.accountId && (
+        <>
+          {paused && (
+            <div className="p-3 rounded-xl border border-amber-400/40 bg-amber-400/10 text-amber-100 text-sm flex flex-wrap items-center gap-3">
+              <AlertTriangle size={16} />
+              <div className="flex-1 min-w-[220px]"><b>Paused</b> until {new Date(s.pausedUntil!).toLocaleString()}. <span className="text-amber-200/80">{s.pausedReason}</span></div>
+              <button className={btnGhost} onClick={() => save({ resume: true })}>Resume</button>
+            </div>
+          )}
+          <div className={`${card} p-4 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm`}>
+            <div className="font-medium flex items-center gap-2"><Clock size={14} /> Pace</div>
+            <label className="flex items-center gap-2 text-zinc-300">Shorts per day
+              <select className="px-2 py-1 bg-black/30 border border-white/10 rounded-lg text-sm" value={s.perDay} onChange={(e) => save({ perDay: Number(e.target.value) })}>
+                {Array.from({ length: yt.maxPerDay }, (_, i) => i + 1).map((n) => <option key={n} value={n}>{n}</option>)}
+              </select></label>
+            <span className="text-xs text-zinc-500">at {yt.slots.join(', ')} ET · one product per day</span>
+            <label className="flex items-center gap-2 text-zinc-300 text-xs ml-auto">
+              <input type="checkbox" checked={s.autoAdd} onChange={(e) => save({ autoAdd: e.target.checked })} /> Add every new Pinterest video automatically
+            </label>
+            {!s.autoAdd && <button className={`${btnGhost} !py-1 text-xs`} disabled={busy === 'add'} onClick={() => run('add', () => api('/api/pinterest/youtube/add-all', { method: 'POST' }), 'Added all Pinterest videos that were not on YouTube yet.')}><Plus size={12} /> Add all videos now</button>}
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            {[
+              ['Waiting', `${yt.counts.scheduled}`, daysOfBacklog ? `≈ ${daysOfBacklog} days of Shorts` : 'queue empty'],
+              ['Handed to YouTube', `${yt.counts.remote}`, 'goes public at its time, PC can be off'],
+              ['Published', `${yt.counts.published}`, `${yt.views.toLocaleString()} views so far`],
+              ['Failed', `${yt.counts.failed}`, yt.counts.failed ? 'see the Failed list' : 'all good'],
+            ].map(([k, v, sub]) => (
+              <div key={k} className={`${card} p-3`}><div className="text-xs text-zinc-500">{k}</div><div className="text-xl font-semibold">{v}</div><div className="text-[11px] text-zinc-500">{sub}</div></div>
+            ))}
+          </div>
+          <div className="text-[11px] text-zinc-500">Shorts description links are not clickable on YouTube, so every video ends with the QR code and the link is also written in the description and the first comment. Each upload: keyword-first title + #shorts, Howto &amp; Style category, a playlist per board, tags from the pin keywords, and the Amazon disclosure.</div>
+          <div className="flex gap-2">
+            {(['upcoming', 'published', 'failed'] as const).map((f) => <button key={f} onClick={() => setFilter(f)} className={`px-3 py-1.5 rounded-lg text-sm border ${filter === f ? 'border-rose-400/60 bg-rose-500/10' : 'border-white/10 text-zinc-400'}`}>{f[0].toUpperCase() + f.slice(1)}</button>)}
+          </div>
+          {!items.length && <div className={`${card} p-8 text-center text-zinc-500 text-sm`}>{filter === 'upcoming' && !s.enabled ? 'Turn on Shorts to start scheduling your Pinterest videos.' : 'Nothing here yet.'}</div>}
+          <div className="space-y-2">
+            {items.map((i) => (
+              <div key={i.id} className={`${card} p-3`}>
+                <div className="flex items-center gap-3">
+                  {i.coverRel ? <img src={fileUrl(i.coverRel)} className="w-10 h-16 object-cover rounded-lg" /> : <div className="w-10 h-16 rounded-lg bg-white/5" />}
+                  <button className="flex-1 min-w-0 text-left" onClick={() => setOpen(open === i.id ? null : i.id)}>
+                    <div className="text-sm truncate">{i.title}</div>
+                    <div className="text-xs text-zinc-500">{fmtWhen(i.scheduledAt)} · {status.boards.find((b) => b.key === i.boardKey)?.name || i.boardKey}</div>
+                    {i.status === 'remote' && <div className="text-xs text-sky-300">Uploaded to YouTube (private until this time)</div>}
+                    {i.status === 'uploading' && <div className="text-xs text-sky-300">Uploading…</div>}
+                    {i.error && i.status !== 'published' && <div className={`text-xs truncate ${i.status === 'failed' ? 'text-red-300' : 'text-amber-300'}`}>{i.error}</div>}
+                    {i.stats && <div className="text-xs text-emerald-300">{i.stats.views} views · {i.stats.likes} likes · {i.stats.comments} comments</div>}
+                  </button>
+                  {['scheduled', 'failed'].includes(i.status) && (
+                    <div className="flex gap-1">
+                      <button className={`${btnGhost} !px-2 !py-1 text-xs`} disabled={!yt.ready || busy === i.id} onClick={() => run(i.id, () => api(`/api/pinterest/youtube/${i.id}/publish`, { method: 'POST' }), 'Published to YouTube.')}>{busy === i.id ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />} Now</button>
+                      <button className={`${btnGhost} !px-2 !py-1 text-xs`} onClick={() => run(`rm${i.id}`, () => api(`/api/pinterest/youtube/${i.id}/remove`, { method: 'POST' }))}><Trash2 size={12} /></button>
+                    </div>
+                  )}
+                  {i.url && <a className="text-red-300" target="_blank" rel="noreferrer" href={i.url}><ExternalLink size={14} /></a>}
+                </div>
+                {open === i.id && (
+                  <div className="mt-3 space-y-2 text-xs">
+                    <pre className="whitespace-pre-wrap font-sans text-zinc-300 bg-black/30 border border-white/10 rounded-xl p-3">{i.description}</pre>
+                    <div className="text-zinc-400"><b className="text-zinc-300">Tags:</b> {i.tags.join(', ')}</div>
+                    <div className="text-zinc-400"><b className="text-zinc-300">First comment:</b> {i.firstComment}</div>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
 
 function PaceCard({ status, refresh, setError, setNotice }: { status: Status; refresh: () => void; setError: (s: string | null) => void; setNotice: (s: string | null) => void }) {
   const s = status.settings;

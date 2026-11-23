@@ -192,8 +192,8 @@ export interface ZPostState {
   error?: string; errorCategory?: ErrorCategory; errorSource?: string;
 }
 
-function stateOf(post: any): ZPostState {
-  const pl = (post?.platforms || []).find((p: any) => p.platform === 'pinterest') || post?.platforms?.[0] || {};
+function stateOf(post: any, platform = 'pinterest'): ZPostState {
+  const pl = (post?.platforms || []).find((p: any) => p.platform === platform) || post?.platforms?.[0] || {};
   return {
     postId: post?._id,
     status: post?.status,
@@ -239,9 +239,126 @@ export async function createPinPost(p: ZPinInput): Promise<ZPostState> {
   }
 }
 
-export async function getPost(postId: string): Promise<ZPostState> {
+export async function getPost(postId: string, platform = 'pinterest'): Promise<ZPostState> {
   const { data } = await z<any>('GET', `/posts/${postId}`);
-  return stateOf(data.post || data);
+  return stateOf(data.post || data, platform);
+}
+
+// ── YouTube (BelleBliss Fashions channel, connected in the same Zernio workspace) ──────────────
+// Zernio uploads through its own verified Google app, so this channel needs no Google Cloud project
+// of ours and never touches the quota of the 13 tech channels. Free plan: 2 connected accounts in
+// total (Pinterest + this YouTube channel). A 9:16 video ≤ 3 min becomes a Short automatically.
+
+export interface ZAccountFull extends ZAccount { profileId?: string | { _id?: string } }
+
+export async function listAccounts(platform?: string): Promise<ZAccountFull[]> {
+  const { data } = await z<any>('GET', '/accounts');
+  return (data.accounts || []).filter((a: ZAccount) => !platform || a.platform === platform);
+}
+
+/** Zernio profile the Pinterest account lives in (a new YouTube connection joins the same profile). */
+export async function defaultProfileId(): Promise<string | null> {
+  const all = await listAccounts();
+  const pin = all.find((a) => a._id === loadZernio().accountId) || all[0];
+  const p = pin?.profileId;
+  if (typeof p === 'string') return p;
+  if (p && typeof p === 'object' && p._id) return p._id;
+  try {
+    const { data } = await z<any>('GET', '/profiles');
+    return data?.profiles?.[0]?._id || null;
+  } catch { return null; }
+}
+
+/** Google sign-in link for connecting a YouTube channel to Zernio (user picks the channel there). */
+export async function youtubeConnectUrl(redirectUrl?: string): Promise<string> {
+  const profileId = await defaultProfileId();
+  if (!profileId) throw new ZernioError('Could not find your Zernio profile. Connect YouTube in the Zernio dashboard instead (Accounts → Connect → YouTube).', { category: 'account_issue' });
+  const { data } = await z<any>('GET', '/connect/youtube', undefined, { profileId, ...(redirectUrl ? { redirect_url: redirectUrl } : {}) });
+  if (!data?.authUrl) throw new ZernioError('Zernio did not return a YouTube sign-in link.', { category: 'platform_error' });
+  return data.authUrl;
+}
+
+export async function youtubeAccountState(accountId: string): Promise<AccountState> {
+  const issues: string[] = [];
+  let canPost = true;
+  let needsReconnect = false;
+  const acc = (await listAccounts('youtube')).find((a) => a._id === accountId);
+  if (!acc) return { ok: false, canPost: false, needsReconnect: true, issues: ['The BelleBliss YouTube channel is no longer connected in Zernio'], checkedAt: new Date().toISOString() };
+  if (acc.isActive === false) { canPost = false; needsReconnect = true; issues.push('YouTube account is inactive in Zernio (reconnect it there)'); }
+  try {
+    const { data } = await z<any>('GET', '/accounts/health', undefined, { platform: 'youtube' });
+    const h = (data.accounts || []).find((a: any) => a.accountId === accountId);
+    if (h) {
+      if (h.canPost === false) canPost = false;
+      if (h.needsReconnect) { needsReconnect = true; canPost = false; }
+      for (const i of h.issues || []) issues.push(typeof i === 'string' ? i : i?.message || JSON.stringify(i));
+    }
+  } catch { /* advisory */ }
+  return { ok: canPost && !needsReconnect, canPost, needsReconnect, issues, checkedAt: new Date().toISOString() };
+}
+
+export async function listYoutubePlaylists(accountId: string): Promise<{ id: string; title: string }[]> {
+  const { data } = await z<any>('GET', `/accounts/${accountId}/youtube-playlists`);
+  return (data.playlists || data.items || []).map((p: any) => ({ id: p.id || p.playlistId || p._id, title: p.title || p.snippet?.title || '' }));
+}
+
+export async function createYoutubePlaylist(accountId: string, title: string, description: string): Promise<{ id: string; title: string }> {
+  const { data } = await z<any>('POST', `/accounts/${accountId}/youtube-playlists`, { title: title.slice(0, 150), description: description.slice(0, 5000), privacy: 'public' }, undefined, `bellebliss-yt-pl-${accountId}-${title}`);
+  const p = data.playlist || data;
+  return { id: p.id || p.playlistId || p._id, title: p.title || title };
+}
+
+export interface ZYoutubeInput {
+  queueId: string;
+  attempt: number;
+  accountId: string;
+  filePath: string;
+  title: string;          // ≤ 100
+  description: string;    // ≤ 5000
+  tags: string[];
+  categoryId: string;
+  playlistId?: string;
+  firstComment?: string;
+  scheduledFor?: string;  // ISO; YouTube keeps it private until then
+  timezone: string;
+}
+
+export async function createYoutubePost(p: ZYoutubeInput): Promise<ZPostState> {
+  const mediaUrl = await uploadFile(p.filePath, 'video/mp4');
+  const psd: Record<string, unknown> = {
+    title: p.title.slice(0, 100), visibility: 'public', madeForKids: false, containsSyntheticMedia: false, categoryId: p.categoryId,
+    ...(p.playlistId ? { playlistId: p.playlistId } : {}), ...(p.firstComment ? { firstComment: p.firstComment.slice(0, 10_000) } : {}),
+  };
+  const body: Record<string, unknown> = {
+    content: p.description.slice(0, 5000),
+    tags: p.tags,
+    mediaItems: [{ type: 'video', url: mediaUrl }],
+    platforms: [{ platform: 'youtube', accountId: p.accountId, platformSpecificData: psd }],
+    timezone: p.timezone,
+  };
+  if (p.scheduledFor && new Date(p.scheduledFor).getTime() > Date.now() + 2 * 60_000) body.scheduledFor = p.scheduledFor;
+  else body.publishNow = true;
+  try {
+    const { data, status } = await z<any>('POST', '/posts', body, undefined, `bellebliss-yt-${p.queueId}-a${p.attempt}`);
+    const st = stateOf(data.post || data, 'youtube');
+    if (status === 207 || st.status === 'failed' || st.platformStatus === 'failed') {
+      throw new ZernioError(`YouTube rejected the Short: ${st.error || data.error || 'publishing failed'}`, { category: st.errorCategory || 'unknown', postId: st.postId, status });
+    }
+    return st;
+  } catch (e: any) {
+    if (e instanceof ZernioError && e.status === 409 && e.existingPostId) return getPost(e.existingPostId, 'youtube');
+    throw e;
+  }
+}
+
+export async function youtubePostStats(postId: string): Promise<{ views: number; likes: number; comments: number } | null> {
+  try {
+    const { data, status } = await z<any>('GET', '/analytics', undefined, { postId });
+    if (status === 202) return null;
+    const a = data?.analytics || data?.platformAnalytics?.[0]?.analytics;
+    if (!a) return null;
+    return { views: a.views || a.impressions || 0, likes: a.likes || 0, comments: a.comments || 0 };
+  } catch { return null; }
 }
 
 export async function deletePost(postId: string): Promise<void> {
