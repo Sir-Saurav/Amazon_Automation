@@ -881,7 +881,14 @@ function buildStory(key: VideoTemplateKey, ctx: TemplateCtx): BuiltVideo {
     }
   }
   const leaks = [S[1], S[Math.floor(plan.length / 2)], S[plan.length - 1]].filter((x) => x !== undefined && x > 0);
-  const html = page(baseCss(p, ctx.fontCss, 1080, 1920), `<div class="cam">${body}</div>${captions({ ...ctx, voice: secs ? ctx.voice : undefined }, tl)}${filmLayer(leaks)}`, 1080, 1920);
+  // "Where do I buy it?" answered while she's interested: a small tag from ~1/3 in until the end card.
+  const endAt = S[plan.length - 1] ?? tl.total;
+  const tagAt = Math.min(endAt - 4, Math.max(6, tl.total * 0.33));
+  const shopTag = tagAt > 0 && endAt - tagAt > 4
+    ? `<div class="abs" style="left:56px;top:1488px;opacity:0;animation:${a('riseSm', 0.5, tagAt, 'ease-out')}, hide 0.2s linear ${r2(endAt)}s forwards">
+        <span style="display:inline-block;background:rgba(255,248,242,.94);color:#2A1C18;font:600 30px 'Jost',sans-serif;padding:12px 26px;border-radius:999px;box-shadow:0 6px 24px rgba(0,0,0,.18)">Shop the link on this pin ↗</span></div>`
+    : '';
+  const html = page(baseCss(p, ctx.fontCss, 1080, 1920), `<div class="cam">${body}</div>${shopTag}${captions({ ...ctx, voice: secs ? ctx.voice : undefined }, tl)}${filmLayer(leaks)}`, 1080, 1920);
   const coverTime = key === 'moodboard' ? Math.min(4.2, Math.max(1.5, S[2] ?? 1.5)) : 1.5;
   return { html, duration: tl.total, coverTime, voiceStarts: tl.voiceAt };
 }
@@ -893,6 +900,29 @@ export function buildVideoTemplate(key: VideoTemplateKey, ctx: TemplateCtx): Bui
 
 // ── Static image pins (1000×1500, 2:3) ──────────────────────────────────────────────────────
 const STATIC_CSS_OFF = `.w,.scene{opacity:1!important} *{animation:none!important}`;
+
+/**
+ * The video's cover (what shows in search and the home feed before anyone taps). Full-bleed best photo,
+ * the search phrase as a big readable headline, the product, and a clear "tap to shop" cue. The old
+ * cover was a mid-animation frame: small text on a flat top third and a caption fragment ("picture this").
+ */
+export function buildVideoCover(ctx: TemplateCtx, kicker: string, headline: string, imageIndex = 0): string {
+  const p = PALETTES[ctx.pack.palette];
+  const W = 1080, H = 1920;
+  const css = baseCss(p, ctx.fontCss, W, H) + STATIC_CSS_OFF;
+  const img = pick(ctx.images, imageIndex);
+  const body = `<div class="paper"></div>
+    ${photo(img, { box: { x: 0, y: 0, w: W, h: H }, shape: 'rect', photoBg: photoBgFor(p), pos: 'center 18%' })}
+    <div class="abs" style="left:0;right:0;bottom:0;height:900px;background:linear-gradient(180deg,rgba(20,12,10,0) 0%,rgba(20,12,10,.55) 38%,rgba(20,12,10,.86) 100%)"></div>
+    <div class="abs" style="left:0;right:0;top:0;height:260px;background:linear-gradient(180deg,rgba(20,12,10,.38),rgba(20,12,10,0))"></div>
+    <div class="abs center" style="top:70px;font:500 30px 'Jost',sans-serif;letter-spacing:.34em;text-transform:uppercase;color:#FFF6EE" >${esc(BRAND.short)}</div>
+    <div class="abs center label onphoto" style="top:1290px;color:#F3D9C8;font-size:30px">${esc(kicker)}</div>
+    <div class="abs center serif onphoto" style="top:1345px;padding:0 70px;color:#FFFFFF;font-size:${fit(headline, 104, 26)}px;line-height:1.02;font-weight:600">${esc(headline)}</div>
+    <div class="abs center" style="top:1735px;display:flex;justify-content:center">
+      <span style="display:inline-block;background:#FFF8F2;color:#2A1C18;font:600 34px 'Jost',sans-serif;padding:18px 42px;border-radius:999px;letter-spacing:.02em">Tap to see colours &amp; price ↗</span>
+    </div>`;
+  return page(css, body, W, H);
+}
 
 export function buildImageTemplate(key: ImageTemplateKey, ctx: TemplateCtx, headline: string): string {
   const p = PALETTES[ctx.pack.palette];
@@ -912,8 +942,9 @@ export function buildImageTemplate(key: ImageTemplateKey, ctx: TemplateCtx, head
     body += photo(pick(I, 2), { box: { x: 590, y: 510, w: 360, h: 440 }, shape: 'round', radius: 26, photoBg: pb });
     body += `<div class="abs" style="left:50px;right:50px;top:990px;height:460px;background:${p.bg2};border-radius:26px"></div>
       <div class="abs center label" style="top:1040px;color:${p.accent}">Style notes · ${esc(BRAND.short)}</div>
-      <div class="abs center serif" style="top:1095px;padding:0 100px;font-size:${fit(headline, 76, 30)}px;line-height:1.05;font-weight:500">${esc(headline)}</div>
-      <div class="abs center" style="top:1330px;font-size:26px;letter-spacing:.28em;text-transform:uppercase;color:${p.soft}">${ctx.pack.styling.map((s) => esc(s.occasion)).join(' · ')}</div>`;
+      <div class="abs center serif" style="top:1085px;padding:0 100px;font-size:${fit(headline, 72, 30)}px;line-height:1.05;font-weight:500">${esc(headline)}</div>
+      <div class="abs center" style="top:1195px;padding:0 110px;font-size:27px;line-height:1.45;color:${p.ink}">${ctx.pack.details.slice(0, 2).map((d) => `<div>✓ ${esc(d.headline)}</div>`).join('')}</div>
+      <div class="abs center" style="top:1350px;font-size:24px;letter-spacing:.28em;text-transform:uppercase;color:${p.soft}">${ctx.pack.styling.map((s) => esc(s.occasion)).join(' · ')}</div>`;
   } else {
     body += photo(pick(I, 0), { box: { x: 0, y: 0, w: 560, h: 1500 }, shape: 'rect', photoBg: pb });
     body += `<div class="abs label" style="top:110px;left:610px;color:${p.accent}">Style notes</div>

@@ -181,13 +181,14 @@ const server = http.createServer((req, res) => {
     it = S.loadQueue().find((i) => i.id === fifth.id)!;
     check('5th pin inside one hour → rescheduled, 0 posts', it.status === 'scheduled' && new Date(it.scheduledAt).getTime() > t0 && posts().length === 0, `${it.status} ${it.scheduledAt} posts=${posts().length}`);
 
-    // 10b. Fast schedule: 4 designs of one product all land within a few hours, gap ≥ setting
+    // 10b. One pin per product per day: a product's 4 designs land on 4 different days
     reset();
     S.saveSettings({ minGapMinutes: 20, samePackGapMinutes: 60, activeStart: '00:00', activeEnd: '23:55' });
     const four = [1, 2, 3, 4].map((n) => S.enqueue({ ...base, packId: 'fast', boardKey: ['holiday', 'dresses', 'date_night', 'amazon_finds'][n - 1] }));
     const ft = four.map((x) => new Date(S.loadQueue().find((i) => i.id === x.id)!.scheduledAt).getTime()).sort((a, b) => a - b);
     const spanH = (ft[3] - ft[0]) / H;
-    check('4 designs of one product scheduled within ~3 h (60 min apart)', spanH <= 3.2 && ft.slice(1).every((t, i) => t - ft[i] >= 60 * 60_000 - 1000), `span=${spanH.toFixed(2)}h ${ft.map((t) => new Date(t).toISOString().slice(11, 16)).join(' ')}`);
+    const days = new Set(ft.map((t) => S.localDayKey(new Date(t), 'America/New_York')));
+    check('4 designs of one product go out on 4 different days (never the same link twice a day)', days.size === 4 && spanH <= 4 * 24, `span=${spanH.toFixed(2)}h days=${[...days].join(',')}`);
     const other = S.enqueue({ ...base, packId: 'other', boardKey: 'cozy' });
     const ot = new Date(S.loadQueue().find((i) => i.id === other.id)!.scheduledAt).getTime();
     const gapMs = S.effectiveGapMinutes(S.loadSettings()) * 60_000;

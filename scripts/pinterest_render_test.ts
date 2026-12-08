@@ -6,7 +6,9 @@
  */
 import fs from 'fs';
 import path from 'path';
-import { buildVideoTemplate, voiceScript, type VideoTemplateKey } from '../src/pinterest/templates';
+import { buildVideoTemplate, buildVideoCover, voiceScript, type VideoTemplateKey } from '../src/pinterest/templates';
+import { renderStill } from '../src/pinterest/renderer';
+import { searchPhrases, descriptor, fixCase, seoTitle, seoDescription } from '../src/pinterest/pinSeo';
 import { loadImages, renderVideo } from '../src/pinterest/renderer';
 import { getFontCss } from '../src/pinterest/fonts';
 import axios from 'axios';
@@ -58,6 +60,11 @@ fs.mkdirSync(out, { recursive: true });
     const f = path.join(out, `story_${pack.id}_${t}.mp4`);
     fs.writeFileSync(f.replace(/\.mp4$/, '.html'), built.html);
     const r = await renderVideo(built.html, { duration: built.duration, coverTime: built.coverTime, outPath: f, musicSeed: 3 + variant, musicBed: true, voice });
+    const k = searchPhrases(packV, packV.boards[0] || 'amazon_finds')[variant % 3] || `${packV.productType} outfit idea`;
+    await renderStill(buildVideoCover(ctx, `${k} idea`, fixCase(descriptor(packV)), variant), { width: 1080, height: 1920, outPath: r.coverPath });
+    const title = seoTitle(packV, variant, packV.boards[0] || 'amazon_finds');
+    console.log(`TITLE: ${title}
+${seoDescription(packV, variant, title, packV.boards[0] || 'amazon_finds', packV.link)}`);
     console.log(`${t}: ${built.duration.toFixed(1)}s, ${lines.length} beats, ${r.frames} frames in ${(r.renderMs / 1000).toFixed(0)}s, voice ${r.voiceLines}/${lines.length}, music ${r.music}`);
     lines.forEach((l, i) => console.log(`   ${built.voiceStarts[i]?.toFixed(1).padStart(5)}s  ${l}`));
   }

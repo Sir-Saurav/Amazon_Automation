@@ -85,6 +85,8 @@ export interface PinSettings {
   linkInDescription: boolean;
   /** Soft generated background music when the music folder is empty. */
   musicBed: boolean;
+  /** At most one pin of a product per local day (its designs go out on different days). */
+  oneProductPerDay?: boolean;
 }
 
 export const DEFAULT_SETTINGS: PinSettings = {
@@ -102,8 +104,9 @@ export const DEFAULT_SETTINGS: PinSettings = {
   accountStart: new Date().toISOString().slice(0, 10),
   saveToExtraBoards: true,
   autopilot: { enabled: false, perDay: 2 },
-  defaultVideoTemplates: 2,
+  defaultVideoTemplates: 1,
   defaultImageTemplates: 2,
+  oneProductPerDay: true,
   voiceEnabled: true,
   voice: 'en-US-AvaMultilingualNeural',
   captions: true,
@@ -192,13 +195,35 @@ export function publisherReady(s = loadSettings()): boolean {
 const INACTIVE: QueueStatus[] = ['failed', 'paused', 'skipped'];
 function saveQueue(q: QueueItem[]) { writeJson(QUEUE_FILE, q); }
 
-/** Pins per day by account age: gentle ramp, then steady. */
-export function capForToday(s: PinSettings, now = new Date()): number {
+/**
+ * Reach per pin: average impressions of pins published 3-30 days ago that have stats.
+ * Pinterest's spam rules target "scaled activity" that floods it with repetitive content; a 1-follower
+ * account posting 24 affiliate pins/day got ~0 impressions (2026-12). So volume is EARNED from reach.
+ */
+export function traction(q: QueueItem[] = loadQueue(), now = Date.now()): { pins: number; avgImpressions: number; saves: number; clicks: number } {
+  const rows = q.filter((i) => i.status === 'published' && i.stats && i.kind !== 'save').filter((i) => {
+    const age = now - new Date(i.publishedAt || i.scheduledAt).getTime();
+    return age >= 3 * 86_400_000 && age <= 30 * 86_400_000;
+  });
+  const imp = rows.reduce((a, i) => a + (i.stats!.IMPRESSION || 0), 0);
+  return { pins: rows.length, avgImpressions: rows.length ? Math.round(imp / rows.length) : 0, saves: rows.reduce((a, i) => a + (i.stats!.SAVE || 0), 0), clicks: rows.reduce((a, i) => a + (i.stats!.OUTBOUND_CLICK || 0), 0) };
+}
+
+/** Daily pins the account has earned: few, distinct pins until Pinterest shows them, then more. */
+export function earnedCap(q?: QueueItem[]): number {
+  const t = traction(q);
+  if (t.pins < 15 || t.avgImpressions < 25) return 5;
+  if (t.avgImpressions < 100) return 8;
+  if (t.avgImpressions < 300) return 12;
+  return 18;
+}
+let capCache: { at: number; cap: number } | null = null;
+
+/** Pins per day: a fixed number when chosen, otherwise earned from reach ('auto'). */
+export function capForToday(s: PinSettings, _now = new Date()): number {
   if (typeof s.dailyCap === 'number' && s.dailyCap > 0) return s.dailyCap;
-  const age = Math.max(0, (now.getTime() - new Date(s.accountStart).getTime()) / 86_400_000);
-  if (age < 14) return Math.min(10, ZERNIO_SAFE_DAILY);
-  if (age < 45) return Math.min(15, ZERNIO_SAFE_DAILY);
-  return ZERNIO_SAFE_DAILY;
+  if (!capCache || Date.now() - capCache.at > 10 * 60_000) capCache = { at: Date.now(), cap: earnedCap() };
+  return Math.min(ZERNIO_SAFE_DAILY, capCache.cap);
 }
 
 // ── time-zone helpers (no external deps) ─────────────────────────────────────────────────────
@@ -278,6 +303,8 @@ function scanSlot(q: QueueItem[], opts: { packId: string; boardKey: string }, s:
     if (times.filter((x) => x.i.boardKey === opts.boardKey && localDayKey(new Date(x.t), s.timezone) === dayKey).length >= 6) { t = nextDayStart(t); continue; }
     const clash = times.find((x) => Math.abs(x.t - t) < gap);
     if (clash) { t = Math.ceil((clash.t + gap) / STEP) * STEP; continue; }
+    // One pin per product per day: the same product (same link) is never repeated in a day's feed.
+    if (s.oneProductPerDay !== false && times.some((x) => x.i.packId === opts.packId && localDayKey(new Date(x.t), s.timezone) === dayKey)) { t = nextDayStart(t); continue; }
     const packClash = times.find((x) => x.i.packId === opts.packId && Math.abs(x.t - t) < packGap);
     if (packClash) { t = Math.ceil((packClash.t + packGap) / STEP) * STEP; continue; }
     return new Date(t);
@@ -727,21 +754,19 @@ export async function refreshAnalytics(): Promise<{ updated: number; errors: str
     const age = Date.now() - new Date(item.publishedAt || item.createdAt).getTime();
     if (age < 86_400_000 || age > 90 * 86_400_000) continue;
     try {
-      if (item.via === 'zernio' && item.remotePostId) {
-        const st = await Z.postStats(item.remotePostId);
-        if (!st) continue;
-        item.stats = st;
-      } else if (item.pinId) {
-        item.stats = await P.pinAnalytics(item.pinId, item.kind === 'video');
-      } else continue;
-      item.statsAt = new Date().toISOString();
+      let stats: Record<string, number> | null = null;
+      if (item.via === 'zernio' && item.remotePostId) stats = await Z.postStats(item.remotePostId);
+      else if (item.pinId) stats = await P.pinAnalytics(item.pinId, item.kind === 'video');
+      if (!stats) continue;
+      // Patch just this pin: the refresh takes minutes and must not overwrite status changes made meanwhile.
+      updateItem(item.id, { stats, statsAt: new Date().toISOString() });
       updated++;
       await new Promise((r) => setTimeout(r, 1100)); // Zernio free plan: 60 requests/min
     } catch (e: any) {
       errors.push(`${item.pinId || item.remotePostId}: ${e?.message || e}`);
     }
   }
-  saveQueue(q);
+  capCache = null;
   return { updated, errors: errors.slice(0, 10) };
 }
 

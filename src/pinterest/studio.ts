@@ -14,10 +14,10 @@ import axios from 'axios';
 import type { Express, Request, Response } from 'express';
 import { BRAND, BOARDS, PALETTES, PROFILE_KIT, DISCLOSURE, boardByKey } from './brand';
 import { activeThemes, discoverySearches } from './seasonal';
-import { buildPinPack, deriveVoice, type PinPack, type ScrapedFashion } from './copyEngine';
+import { buildPinPack, deriveVoice, detectProductType, type PinPack, type ScrapedFashion } from './copyEngine';
 import { cuteQrSvg } from './qr';
 import { synthScript, FEMALE_VOICES, DEFAULT_VOICE } from './voice';
-import { buildVideoTemplate, voiceScript, buildImageTemplate, buildProfilePicture, buildProfileCover, buildBoardCover, VIDEO_TEMPLATES, IMAGE_TEMPLATES, type VideoTemplateKey, type ImageTemplateKey, type RenderImage } from './templates';
+import { buildVideoTemplate, voiceScript, buildImageTemplate, buildVideoCover, buildProfilePicture, buildProfileCover, buildBoardCover, VIDEO_TEMPLATES, IMAGE_TEMPLATES, type VideoTemplateKey, type ImageTemplateKey, type RenderImage } from './templates';
 import { loadImages, renderVideo, renderStill, fetchClip, ASSET_ORIGIN, type VoicePlacement } from './renderer';
 import { getFontCss } from './fonts';
 import { PIN_ROOT, PRODUCTS_DIR, BRAND_DIR, MUSIC_DIR, productDir, readJson, writeJson, safeResolve, publicRel, slugify } from './store';
@@ -25,6 +25,7 @@ import * as P from './api';
 import * as S from './scheduler';
 import * as Z from './zernio';
 import * as Y from './youtube';
+import { seoTitle, seoDescription, searchPhrases, descriptor, fixCase } from './pinSeo';
 import { searchAmazonProducts } from '../utils/amazonDiscoveryServer';
 import { DEFAULT_OWN_TAG, fixAmazonComUrl } from '../utils/affiliateGuard';
 
@@ -126,8 +127,10 @@ function seedOf(s: string): number { return [...s].reduce((a, c) => (a * 31 + c.
 
 function imageHeadline(pack: PinPack, t: ImageTemplateKey): string {
   if (t === 'hero') return pack.hooks[1] || pack.hooks[0];
-  if (t === 'collage') return `How to style the ${pack.productType}`;
-  return pack.shortName;
+  // Words on the image count too (Pinterest reads pin text): lead with the search phrase.
+  const k = searchPhrases(pack, pack.boards[0] || 'amazon_finds')[0];
+  if (t === 'collage') return k ? `${k.charAt(0).toUpperCase()}${k.slice(1)} idea` : `How to style the ${pack.productType}`;
+  return fixCase(descriptor(pack));
 }
 
 const imageCache = new Map<string, RenderImage[]>();
@@ -188,6 +191,11 @@ async function renderAsset(pack: StoredPack, kind: 'video' | 'image', template: 
     placements = clipsVo.map((c, i) => (c.file ? { file: c.file, at: built.voiceStarts[i] } : null)).filter((x): x is VoicePlacement => !!x);
     const out = path.join(dir, `video_${template}_${id}.mp4`);
     const r = await renderVideo(built.html, { duration: built.duration, coverTime: built.coverTime, outPath: out, musicSeed: seedOf(pack.id) + variant, musicBed: settings.musicBed, voice: placements, assets, onProgress });
+    // Search cover (replaces the extracted mid-animation frame): photo + search phrase + "tap to shop".
+    try {
+      const k = searchPhrases(pack, boardKey)[variant % 3] || `${pack.productType} outfit idea`;
+      await renderStill(buildVideoCover(ctx, `${k} idea`, fixCase(descriptor(pack)), variant), { width: 1080, height: 1920, outPath: r.coverPath });
+    } catch (e: any) { console.warn('[Pinterest] cover render failed, keeping the video frame:', e?.message || e); }
     console.log(`[Pinterest] Rendered ${template} video for ${pack.shortName}: ${built.duration.toFixed(1)}s, ${r.frames} frames in ${(r.renderMs / 1000).toFixed(1)}s, voice lines ${r.voiceLines}/${lines.length}${r.music ? `, music ${r.music}` : ''}${ctx.clips ? ', real clip' : ''}${ctx.qrSvg ? ', QR' : ''}`);
     return { id, kind, template, file: publicRel(out), cover: publicRel(r.coverPath), coverTime: built.coverTime, seconds: built.duration, copyIndex, boardKey, createdAt: new Date().toISOString() };
   }
@@ -279,9 +287,13 @@ export function scheduleAssets(pack: StoredPack, assetIds: string[], at?: Record
     const copy = pack.pins[a.copyIndex % pack.pins.length];
     const file = safeResolve(a.file);
     if (!file || !copy) continue;
+    // Search copy: unique title per design (different search angle per design), keyword-first description.
+    const used = S.loadQueue().map((i) => i.title);
+    const title = seoTitle(pack, a.copyIndex, a.boardKey, used);
+    const description = seoDescription(pack, a.copyIndex, title, a.boardKey, pack.link, S.loadSettings().linkInDescription);
     const item = S.enqueue({
       packId: pack.id, kind: a.kind, template: a.template, file, cover: a.cover ? safeResolve(a.cover) || undefined : undefined, coverTime: a.coverTime,
-      title: copy.title, description: withShopLink(copy.description, pack.link), altText: copy.altText, link: pack.link, boardKey: a.boardKey,
+      title, description, altText: copy.altText, link: pack.link, boardKey: a.boardKey,
       extraBoards: pack.boards.filter((b) => b !== a.boardKey).slice(0, 2), at: at?.[aid],
     });
     a.queueId = item.id;
@@ -303,7 +315,8 @@ function startJob(opts: CreateOptions): Job {
 
 // ── discovery + autopilot ───────────────────────────────────────────────────────────────────
 export async function discoverFashion(query?: string, page = 1) {
-  const terms = query ? [query] : discoverySearches(new Date(), 3);
+  // Seasonal searches + rotating evergreen ones (only the first 3 were used before: 59 of 102 products were dresses).
+  const terms = query ? [query] : discoverySearches(new Date(), 6);
   const products: any[] = [];
   const errors: string[] = [];
   for (const term of terms) {
@@ -332,7 +345,16 @@ export async function runAutopilot(count: number): Promise<string[]> {
   const made: string[] = [];
   try {
     const { products } = await discoverFashion();
-    const picks = products.filter((p) => !p.alreadyMade).slice(0, count);
+    // Demand first (Amazon sales rank, already sorted), but never two of the same product type in a run and
+    // avoid types made a lot in the last 10 days, so the feed doesn't look like one product repeated.
+    const recent = listPacks().filter((p) => Date.now() - new Date(p.createdAt).getTime() < 10 * 86_400_000);
+    const recentTypes = new Map<string, number>();
+    for (const p of recent) recentTypes.set(p.productType, (recentTypes.get(p.productType) || 0) + 1);
+    const typeOf = (p: any) => detectProductType(String(p.title || p.productTitle || ''));
+    const fresh = products.filter((p) => !p.alreadyMade);
+    const ranked = fresh.map((p, i) => ({ p, score: i + 12 * (recentTypes.get(typeOf(p)) || 0) })).sort((a, b) => a.score - b.score).map((x) => x.p);
+    const picks: any[] = [];
+    for (const p of ranked) { if (picks.length >= count) break; if (!picks.some((x) => typeOf(x) === typeOf(p))) picks.push(p); }
     for (const p of picks) {
       const job = startJob({ url: p.canonicalUrl || `https://www.amazon.com/dp/${p.asin}`, autoSchedule: true });
       // wait for completion before the next (renderer is serial anyway)
@@ -745,13 +767,19 @@ export function registerPinterestRoutes(app: Express, port: number) {
     setInterval(() => { Y.ytTick(listPacks).catch((e) => console.warn('[YouTube Shorts] tick:', e?.message || e)); }, 60_000);
     setInterval(() => { if (Y.ytReady()) Y.refreshYtStats().catch(() => {}); }, 12 * 3600_000);
     // Analytics once every 12 h (only real, non-sandbox pins have stats).
-    setInterval(() => { const st = S.loadSettings(); if (S.publisherReady(st) && !(st.publisher === 'pinterest' && P.loadAuth().sandbox)) S.refreshAnalytics().catch(() => {}); }, 12 * 3600_000);
+    // Stats drive the earned daily cap, so refresh soon after start (the app restarts often) and every 6 h.
+    const refreshStats = () => { const st = S.loadSettings(); if (S.publisherReady(st) && !(st.publisher === 'pinterest' && P.loadAuth().sandbox)) S.refreshAnalytics().catch(() => {}); };
+    setTimeout(refreshStats, 10 * 60_000);
+    setInterval(refreshStats, 6 * 3600_000);
     // Autopilot: once per local day when enabled.
     setInterval(() => {
       const s = S.loadSettings();
       if (!s.autopilot.enabled || autopilotRunning) return;
       const today = S.localDayKey(new Date(), s.timezone);
       if (s.autopilot.lastRun && S.localDayKey(new Date(s.autopilot.lastRun), s.timezone) === today) return;
+      // Enough fresh pins already waiting (≥ 3 days at today's pace): don't pile up more products.
+      const waiting = S.loadQueue().filter((i) => i.status === 'scheduled' || i.status === 'remote').length;
+      if (waiting >= S.capForToday(s) * 3) { S.saveSettings({ autopilot: { ...s.autopilot, lastRun: new Date().toISOString() } }); return; }
       runAutopilot(s.autopilot.perDay).catch((e) => console.warn('[Pinterest] Autopilot:', e?.message || e));
     }, 30 * 60_000);
   }

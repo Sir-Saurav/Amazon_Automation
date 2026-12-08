@@ -664,6 +664,10 @@ function PaceCard({ status, refresh, setError, setNotice }: { status: Status; re
   return (
     <div className={`${card} p-4 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm`}>
       <div className="font-medium flex items-center gap-2"><Clock size={14} /> Pace</div>
+      <label className="flex items-center gap-2 text-zinc-300">Pins per day
+        <select className={sel} value={String(s.dailyCap)} onChange={(e) => save({ dailyCap: e.target.value === 'auto' ? 'auto' : Number(e.target.value) })}>
+          <option value="auto">Auto (earned from reach)</option>{[3, 5, 8, 12, 18, 24].map((n) => <option key={n} value={n}>{n}</option>)}
+        </select></label>
       <label className="flex items-center gap-2 text-zinc-300">Gap between pins
         <select className={sel} value={s.minGapMinutes} onChange={(e) => save({ minGapMinutes: Number(e.target.value) })}>{[10, 15, 20, 30, 45, 60].map((m) => <option key={m} value={m}>{m} min</option>)}</select></label>
       <label className="flex items-center gap-2 text-zinc-300">Same product
