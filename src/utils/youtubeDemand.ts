@@ -69,6 +69,13 @@ const KNOWN_BRANDS = [
   'roku', 'vizio', 'ring', 'arlo', 'wyze', 'eufy', 'blink', 'govee', 'philips hue', 'baseus', 'ecoflow', 'jackery', 'roborock', 'ecovacs',
   'irobot', 'roomba', 'shark', 'dyson', 'ninja', 'instant pot', 'cosori', 'breville', 'nikon', 'fujifilm', 'panasonic', 'jabra', 'hp omen',
   'chuwi', 'teclast', 'jumper', 'gateway', 'framework', 'machenike', 'thunderobot', 'blackview', 'ulefone', 'oukitel', 'fire tv',
+  // Consumer electronics beyond PCs (2026-12-16): these were scored "0 searches" only because the brand was unknown.
+  'nintendo', 'meta', 'levoit', 'noco', 'insignia', 'viofo', 'rove', 'oura', 'whoop', 'shokz', 'bluetti', 'gooloo', 'wolfbox', 'oral-b',
+  'kodak', 'kobo', 'aqara', 'august', 'schlage', 'yale', 'ultraloq', 'bissell', 'tineco', 'dreame', 'mova', 'narwal', 'ecobee', 'valve',
+  'polaroid', 'akaso', '70mai', 'flashforge', 'elegoo', 'anycubic', 'liene', 'xreal', 'ray-ban', 'waterpik', 'therabody', 'tapo',
+  'reolink', 'lorex', 'aosu', 'iniu', 'aurzen', 'nebula', 'xgimi', 'yaber', 'delonghi', 'keurig', 'cuisinart', 'chefman', 'dreo', 'winix',
+  'coway', 'lefant', 'tikom', 'klipsch', 'polk', 'yamaha', 'denon', 'audioengine', 'victrola', 'tile', 'chipolo', 'life360', 'vtech',
+  'owala', 'braun', 'norelco', 'conair', 'carpuride', 'atoto', 'pioneer', 'kenwood', 'potensic', 'holy stone', 'hoverair',
 ];
 const BRAND_RE = new RegExp(`^(${KNOWN_BRANDS.map(b => b.replace(/[.*+?^${}()|[\]\\-]/g, '\\$&')).join('|')})\\b`, 'i');
 
@@ -99,6 +106,7 @@ const SERIES = new Set(`
   airpods beats solo powerbeats wh-1000xm4 wh-1000xm5 wf-1000xm5 linkbuds soundcore liberty
   echo kindle paperwhite oasis scribe firestick
   odyssey viewfinity ultragear ultrafine
+  go pulse partybox quest vivoactive forerunner venu fenix instinct inspire versa charge sense osmo mavic mini neo avata hero
   mx master anywhere keys ergo pebble lift g502 g305 superlight deathadder basilisk viper huntsman blackwidow
   `.trim().split(/\s+/));
 
@@ -123,7 +131,7 @@ function isRealModel(model: string[]): boolean {
   return identifying.length > 0 && !model.every(w => SIZE_RE.test(w) || YEAR_RE.test(w));
 }
 
-const norm = (s: string) => s.toLowerCase().replace(/[™®©]/g, '').replace(/[“”"]/g, '"').replace(/\s+/g, ' ').trim();
+const norm = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[™®©]/g, '').replace(/[“”"]/g, '"').replace(/\s+/g, ' ').trim();
 
 /**
  * "Lenovo IdeaPad Slim 3 15.6" FHD Laptop, Ryzen 5…" → { name: "lenovo ideapad slim 3" }.
@@ -167,6 +175,62 @@ export function extractBrandModel(title: string, brand?: string): BrandModel | n
   }
   const modelStr = model.join(' ');
   return { brand: b, model: modelStr, name: `${b} ${modelStr}`, tokens: [b, ...model], fallbacks };
+}
+
+/** Products everyone calls by a short name that the title does not spell that way. */
+const COMMON_NAMES: Array<[RegExp, string]> = [
+  [/playstation ?5 pro|ps5 pro/, 'ps5 pro'], [/playstation ?(5 )?portal/, 'playstation portal'], [/dualsense edge/, 'dualsense edge'], [/dualsense/, 'ps5 controller'],
+  [/^(?:sony )?(?:playstation ?5|ps5)\b/, 'ps5'], [/nintendo switch ?2/, 'nintendo switch 2'], [/nintendo switch lite/, 'nintendo switch lite'],
+  [/nintendo switch.*oled/, 'nintendo switch oled'], [/xbox series x/, 'xbox series x'], [/xbox series s/, 'xbox series s'], [/xbox ally/, 'rog xbox ally'],
+  [/steam deck/, 'steam deck'], [/nex playground/, 'nex playground'], [/quest 3s/, 'meta quest 3s'], [/quest 3\b/, 'meta quest 3'], [/quest pro/, 'meta quest pro'],
+  [/ray-?ban.*meta|meta.*ray-?ban/, 'ray ban meta glasses'], [/oura ring 5/, 'oura ring 5'], [/oura ring 4/, 'oura ring 4'], [/whoop 5/, 'whoop 5.0'],
+  [/roku.*select series/, 'roku select series'], [/insignia.*f50/, 'insignia f50'], [/apple tv 4k/, 'apple tv 4k'],
+];
+const NOT_A_MODEL = /^(\d+k|\d+p|\d+in\d+|\d+-in-\d+|\d+(st|nd|rd|th)|wifi\d|usb\w*|ip[x\d]\d|bt\d|h\.?26\d|mp\d|\d+x|x\d+|\d+d|\d+(ml|qt|cup|pack|pcs|mp|fps|nits|dpi|pa|db|mins?|hrs?|h|ch|k|ah|psi|cc|l)|[hm]d\d+)$/i;
+const PC_TITLE = /\b(laptop|notebook|chromebook|desktop computer|desktop pc)\b/i;
+
+/**
+ * More names to try when the simple "brand + next words" reading finds nothing: TVs, monitors,
+ * cameras and gadgets put the model after the size ("LG 65 inch Class OLED evo AI C6" → "lg c6",
+ * "Dell 24 Monitor - SE2426H" → "dell se2426h"). Each is still checked against real YouTube
+ * suggestions, so a wrong guess simply finds nothing. PCs are left to the stricter rule above.
+ */
+export function alternativeNames(title: string, brand?: string): Array<{ name: string; tokens: string[] }> {
+  const full = norm(String(title || ''));
+  const out: Array<{ name: string; tokens: string[] }> = [];
+  const add = (name: string) => { if (!out.some(o => o.name === name)) out.push({ name, tokens: name.split(' ') }); };
+  const common = COMMON_NAMES.find(([re]) => re.test(full));
+  if (common) add(common[1]);
+  if (PC_TITLE.test(full)) return out;
+
+  const bm = full.match(BRAND_RE);
+  const apiBrand = norm(brand || '');
+  const b = bm ? bm[1].toLowerCase() : apiBrand && full.startsWith(apiBrand + ' ') && !GENERIC.has(apiBrand) ? apiBrand : '';
+  if (!b) return out;
+  const words = full.slice(b.length).split(/[\s,|()\[\]\/:;–—]+/).map(w => w.replace(/^[^a-z0-9]+|[^a-z0-9+]+$/g, '')).filter(Boolean).slice(0, 26);
+
+  // 1. A model code anywhere in the name (size prefix removed: 65c6 → c6).
+  for (const raw of words) {
+    const w = raw.replace(/^(?:2[4-9]|3[0-9]|4[0-9]|5[05]|6[05]|7[057]|8[0356]|98)(?=[a-z]{1,3}\d)/, '');
+    if (w.length < 2 || w.length > 12 || !/[a-z]/.test(w) || !/\d/.test(w)) continue;
+    if (NOT_A_MODEL.test(w) || SPEC_RE.test(w) || SIZE_RE.test(w) || /inch/.test(w) || GENERIC.has(w)) continue;
+    add(`${b} ${w}`);
+    break;
+  }
+  // 2. The brand plus its next identifying words, with their number ("jbl go 4", "noco boost gb40").
+  const named: string[] = [];
+  for (const w of words.slice(0, 9)) {
+    const filler = (GENERIC.has(w) && !SERIES.has(w)) || YEAR_RE.test(w) || /inch/.test(w) || w === 'class' || (SPEC_RE.test(w) && !named.length);
+    if (filler) { if (named.length) break; continue; }
+    if (/^\d/.test(w) && !named.length) continue;
+    named.push(w);
+    if (named.length >= 3) break;
+  }
+  if (named.some(w => /[a-z]{2,}/.test(w))) {
+    add(`${b} ${named.join(' ')}`);
+    if (named.length > 2) add(`${b} ${named.slice(0, 2).join(' ')}`);
+  }
+  return out.slice(0, 4);
 }
 
 /** Plain product type for the "best X under $Y" topic query, from the title. */
@@ -287,13 +351,16 @@ export function noDemand(queryName = '', reason = 'No real brand + model in the 
 
 /** Full demand check for one product (1–3 cached autocomplete requests). */
 export async function scoreYouTubeDemand(input: DemandInput): Promise<YouTubeDemand> {
-  const bm = extractBrandModel(input.title, input.brand);
+  const alts = alternativeNames(input.title, input.brand);
+  const bm = extractBrandModel(input.title, input.brand)
+    || (alts.length ? { brand: '', model: '', name: alts[0].name, tokens: alts[0].tokens, fallbacks: [] } as BrandModel : null);
   if (!bm) return noDemand();
 
   // Full name first; if a part-number tail hides it, retry shorter names (still a real model).
   let s1 = await youtubeSuggestions(bm.name);
   let productMatches = s1.filter(s => namesProduct(s, bm.tokens)).length;
-  for (const fb of productMatches ? [] : bm.fallbacks) {
+  const tried = bm.name;
+  for (const fb of productMatches ? [] : [...bm.fallbacks, ...alts.filter(a => a.name !== tried)]) {
     s1 = await youtubeSuggestions(fb.name);
     productMatches = s1.filter(s => namesProduct(s, fb.tokens)).length;
     if (productMatches) { bm.name = fb.name; bm.tokens = fb.tokens; break; }

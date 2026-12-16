@@ -14,11 +14,19 @@
  * 10 items × 10 pages per search, so one category can expose several thousand listings.
  */
 
+import { HANDPICKED_GROUPS, handpickedSeeds } from './handpickedElectronics';
+
 export interface SeedSpec {
   q: string;
   /** Override the category's browse node for this search (e.g. PC Gaming mixes nodes). */
   node?: string;
   index?: string;
+  /** Amazon sort for this search only (Handpicked uses "Featured" = popularity). */
+  sort?: string;
+  /** Cheapest price worth showing for this search (keeps accessories out). */
+  minPrice?: number;
+  /** Handpicked product family the search is for. */
+  family?: string;
 }
 
 export interface CategorySubtype {
@@ -71,23 +79,13 @@ export const COMPUTER_CATEGORIES: ComputerCategory[] = [
     key: 'handpicked_electronics',
     label: 'Handpicked Electronics',
     icon: '⭐',
-    node: NODE.computers,
+    node: '', // no node: all of Electronics, not just Computers
     searchIndex: 'Electronics',
     commissionRate: 0.03,
     sweetSpot: [30, 1500],
-    // Top sellers across the whole Computers department: the strongest product of each store.
-    seeds: [
-      'laptop', 'monitor', 'tablet', 'ssd', 'wifi router', 'wireless mouse', 'keyboard', 'webcam',
-      'desktop computer', 'gaming headset', 'external hard drive', 'usb c hub', 'mesh wifi', 'gaming monitor',
-      'portable ssd', 'docking station', 'ipad', 'macbook', 'graphics card', 'printer', 'microsd card',
-      'flash drive', 'laptop stand', 'monitor arm', 'gaming mouse', 'mechanical keyboard', 'ups battery backup',
-      'wifi extender', 'chromebook', 'mini pc', 'cpu processor', 'ram memory', 'nas', 'portable monitor',
-    ],
-    subtypes: [
-      t('under50', 'Under $50 impulse', ['wireless mouse', 'usb c hub', 'flash drive', 'microsd card', 'webcam', 'keyboard', 'laptop stand', 'wifi extender']),
-      t('flagship', 'Flagship / high-ticket', ['macbook pro', 'gaming laptop', 'oled monitor', 'ipad pro', 'graphics card rtx', 'gaming desktop']),
-      t('creator', 'Creator & WFH', ['webcam', 'docking station', 'monitor arm', 'portable monitor', 'usb microphone', 'ergonomic mouse', 'standing desk converter']),
-    ],
+    // Every kind of electronics, one search per product family: see handpickedElectronics.ts.
+    seeds: handpickedSeeds(),
+    subtypes: HANDPICKED_GROUPS.map((g) => ({ key: g.key, label: g.label, queries: handpickedSeeds([g.key]).map((x) => x.q) })),
   },
   {
     key: 'desktops',
@@ -427,6 +425,7 @@ export function normalizeSeed(seed: string | SeedSpec): SeedSpec {
 
 /** Searches for a category; with types selected, only those types' focused queries (then the rest for depth). */
 export function computerSearchSeeds(cat: ComputerCategory, subtypeKeys: string[] = []): SeedSpec[] {
+  if (cat.key === 'handpicked_electronics') return handpickedSeeds(subtypeKeys);
   const out: SeedSpec[] = [];
   const seen = new Set<string>();
   const push = (s: SeedSpec) => { const k = `${s.q.toLowerCase()}|${s.node || ''}`; if (!seen.has(k)) { seen.add(k); out.push(s); } };

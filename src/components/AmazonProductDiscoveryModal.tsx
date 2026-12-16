@@ -37,6 +37,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { COMPUTER_CATEGORIES, COMPUTER_MENU, getComputerCategory } from '../utils/computerCategories';
+import { capPerFamily, handpickedProductKey } from '../utils/handpickedElectronics';
 
 export interface AmazonDiscoveredProduct {
   asin: string;
@@ -67,6 +68,8 @@ export interface AmazonDiscoveredProduct {
   viralHook: string;
   badge?: string;
   trendSource?: string;
+  family?: string;
+  familyLabel?: string;
   opportunity?: {
     score: number;
     tier: 'film_first' | 'strong' | 'maybe' | 'skip';
@@ -469,8 +472,8 @@ export default function AmazonProductDiscoveryModal({
             }).then(r => r.json());
             if (seq !== requestSeqRef.current || !more.success) break;
             setProducts(prev => {
-              const have = new Set(prev.map(p => p.asin));
-              return [...prev, ...(more.products || []).filter((p: AmazonDiscoveredProduct) => !have.has(p.asin))];
+              const have = new Set(prev.flatMap(p => [p.asin, handpickedProductKey(p)]));
+              return [...prev, ...(more.products || []).filter((p: AmazonDiscoveredProduct) => !have.has(p.asin) && !have.has(handpickedProductKey(p)))];
             });
             setCurrentPage(page);
             currentPageRef.current = page;
@@ -538,8 +541,8 @@ export default function AmazonProductDiscoveryModal({
       const data = await res.json();
       if (data.success && Array.isArray(data.products) && (data.products.length > 0 || data.hasMore)) {
         setProducts((prev) => {
-          const existingAsins = new Set(prev.map((p) => p.asin));
-          const newItems = data.products.filter((p: AmazonDiscoveredProduct) => !existingAsins.has(p.asin));
+          const existing = new Set(prev.flatMap((p) => [p.asin, handpickedProductKey(p)]));
+          const newItems = data.products.filter((p: AmazonDiscoveredProduct) => !existing.has(p.asin) && !existing.has(handpickedProductKey(p)));
           return [...prev, ...newItems];
         });
         setCurrentPage(nextPage);
@@ -601,10 +604,11 @@ export default function AmazonProductDiscoveryModal({
 
   // Plan ahead: select the N best products to film (highest opportunity, not already queued).
   const selectTopToFilm = (n: number) => {
-    const ranked = [...products]
+    const candidates = [...products]
       .filter(p => !inBatchAsins.has(p.asin.toUpperCase()) && !queuedAsins.has(p.asin.toUpperCase()) && !p.opportunity?.skip)
-      .sort((a, b) => (b.opportunity?.score || 0) - (a.opportunity?.score || 0))
-      .slice(0, n);
+      .sort((a, b) => (b.opportunity?.score || 0) - (a.opportunity?.score || 0));
+    // Handpicked: at most 2 per product type, so the 10 videos cover different products.
+    const ranked = capPerFamily(candidates, p => p.family, 2, n);
     setSelectedAsins(new Set(ranked.map(p => p.asin)));
     setModalToast({ message: `Selected the top ${ranked.length} products to film by opportunity score. Use "Add Selected" to queue them.`, type: 'info' });
   };

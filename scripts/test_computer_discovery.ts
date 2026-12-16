@@ -5,6 +5,8 @@
 
 import { COMPUTER_CATEGORIES, COMPUTER_MENU, getComputerCategory, computerSearchSeeds, matchesSubtypes } from '../src/utils/computerCategories';
 import { computeVideoOpportunity } from '../src/utils/videoOpportunity';
+import { HANDPICKED_FAMILIES, HANDPICKED_GROUPS, handpickedSeeds, handpickedFamilyOf, isProvenSeller, spreadFamilies, capPerFamily, handpickedProductKey } from '../src/utils/handpickedElectronics';
+import { alternativeNames, extractBrandModel } from '../src/utils/youtubeDemand';
 
 let passed = 0;
 let failed = 0;
@@ -18,7 +20,7 @@ const menuKeys = [...COMPUTER_MENU.shopByStore, ...COMPUTER_MENU.bestSellers, ..
 check('every menu entry has a category', menuKeys.every(k => getComputerCategory(k)), menuKeys.filter(k => !getComputerCategory(k)).join(','));
 check('Amazon menu has 11 stores, 9 best-seller lists, 3 related', COMPUTER_MENU.shopByStore.length === 11 && COMPUTER_MENU.bestSellers.length === 9 && COMPUTER_MENU.related.length === 3);
 for (const c of COMPUTER_CATEGORIES) {
-  check(`${c.label}: node + ≥20 searches`, /^\d+$/.test(c.node) && c.seeds.length >= 20, `${c.seeds.length} searches`);
+  check(`${c.label}: node + ≥20 searches`, (c.key === 'handpicked_electronics' ? c.node === '' : /^\d+$/.test(c.node)) && c.seeds.length >= 20, `${c.seeds.length} searches`);
   for (const st of c.subtypes) check(`${c.label} › ${st.label}: has queries`, st.queries.length > 0);
 }
 const monitors = getComputerCategory('monitors')!;
@@ -38,6 +40,40 @@ check('slow seller, tiny payout, unknown brand → low priority', weak.tier === 
 check('commission per sale computed', hit.estCommission === 7.48, String(hit.estCommission));
 check('reasons explain the score', hit.reasons.some(r => /#2 in Monitors/.test(r)) && hit.reasons.some(r => /22% off/.test(r)), hit.reasons.join(' | '));
 check('unknown rank is flagged, not invented', computeVideoOpportunity({ price: 100, commissionRate: 0.025, title: 'Dell monitor', brand: 'Dell', featureCount: 5, imageCount: 5 }).reasons.some(r => /No Amazon sales rank/.test(r)));
+
+console.log('\n🧪 Handpicked Electronics: every kind of electronics');
+const fam = (t: string, pref?: string) => handpickedFamilyOf(t, pref)?.key;
+const firstThree = handpickedSeeds().slice(0, 36).map(x => x.family);
+check('first 3 pages search 36 different product types', new Set(firstThree).size === 36);
+check('keyboards/mice and routers are 2 of the families, not the bulk', HANDPICKED_FAMILIES.filter(f => ['pc_gear', 'mesh_router'].includes(f.key)).length === 2 && HANDPICKED_FAMILIES.length >= 40);
+check('every type chip has products', HANDPICKED_GROUPS.every(g => handpickedSeeds([g.key]).length > 0));
+check('a type chip searches only its own families', handpickedSeeds(['tv']).every(x => ['tv', 'streaming', 'projector'].includes(x.family)));
+const FAMS: Array<[string, string | undefined, string?]> = [
+  ['Apple AirPods Pro 3 Wireless Earbuds with Active Noise Cancellation', 'earbuds'],
+  ['LG 65 inch Class OLED evo AI C6 4K Smart TV (65C6, 2026 Model)', 'tv'],
+  ['Amazon Echo Show 21 (newest model), Full HD 21" kitchen hub for home organization with Fire TV', 'smart_speaker', 'tv'],
+  ['Ring Battery Doorbell 2K (newest model), Speckled Gray', 'doorbell', 'security_camera'],
+  ['PlayStation®5 Digital Edition – 825GB', 'console'],
+  ['Nintendo Switch 2 System', 'console'],
+  ['Meta Quest 3S 128GB | VR Headset — Golf+ Included', 'vr', 'console'],
+  ['Anker 140W Max 4-Port GaN Charging Blocks,Smart Display for MacBook', 'charger', 'smart_speaker'],
+  ['Screen Protector for Apple Watch SE 3 40mm', undefined, 'smartwatch'],
+  ['Amazfit Bip 6 Smartwatch, 46mm, GPS, 14 Day Battery', 'smartwatch'],
+];
+for (const [t, want, pref] of FAMS) check(`${t.slice(0, 48)} → ${want || 'dropped'}`, fam(t, pref) === want, String(fam(t, pref)));
+check('slow or unranked sellers are left out', isProvenSeller(9) && isProvenSeller(undefined, 5) && !isProvenSeller(91336) && !isProvenSeller());
+const demo = [...Array(5).fill('mouse').map((f, i) => ({ f, s: 90 - i })), { f: 'tv', s: 86 }, { f: 'drone', s: 85 }];
+check('the top of the page mixes product types', new Set(spreadFamilies(demo, x => x.f, x => x.s).slice(0, 3).map(x => x.f)).size === 3);
+check('"pick top 10" takes at most 2 of a type', capPerFamily(demo, x => x.f, 2, 10).filter(x => x.f === 'mouse').length === 2);
+check('sizes of one product count once', handpickedProductKey({ asin: 'A', brand: 'INSIGNIA', family: 'tv', websiteSalesRank: 14 }) === handpickedProductKey({ asin: 'B', brand: 'Insignia', family: 'tv', websiteSalesRank: 14 }));
+
+console.log('\n🧪 YouTube names for non-PC products');
+const names = (t: string, b?: string) => [extractBrandModel(t, b)?.name, ...alternativeNames(t, b).map(a => a.name)].filter(Boolean);
+check('PS5', names('PlayStation®5 Digital Edition – 825GB', 'PlayStation').includes('ps5'));
+check('LG C6 from "LG 65 inch Class OLED evo AI C6"', names('LG 65 inch Class OLED evo AI C6 4K Smart TV (65C6)', 'LG').includes('lg c6'));
+check('Dell SE2426H from "Dell 24 Monitor - SE2426H"', names('Dell 24 Monitor - SE2426H - 23.8-inch FHD', 'Dell').includes('dell se2426h'));
+check('JBL Go 4', names('JBL Go 4 - Ultra-Portable Speaker', 'JBL').includes('jbl go 4'));
+check('a no-name laptop still has no searchable name', names('HP 2027 Everyday Laptop, Intel CPU, 128GB Storage', 'HP').length === 0 && names('15.6 Inch Laptop Computer, N4020, 4GB DDR4 RAM', 'NoBrand').length === 0);
 
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

@@ -5,6 +5,7 @@ import dotenv from 'dotenv';
 import { cleanAmazonImageUrl } from './imageUtils';
 import { parseLaptopSpecs, matchesLaptopFilters, laptopSearchTerms, hasLaptopFilters, type LaptopSpecs, type LaptopFilters } from './laptopSpecs';
 import { COMPUTER_CATEGORIES, getComputerCategory, computerSearchSeeds, matchesSubtypes, type SeedSpec } from './computerCategories';
+import { handpickedProductKey, handpickedFamilyOf, isProvenSeller, spreadFamilies, capPerFamily } from './handpickedElectronics';
 import { computeVideoOpportunity, type VideoOpportunity, type OpportunityInput } from './videoOpportunity';
 import { scoreDemandBatch, competitionCheckEnabled, competitionTopN, checkYouTubeCompetition, describeCompetition, type YouTubeDemand } from './youtubeDemand';
 
@@ -43,6 +44,9 @@ export interface AmazonDiscoveredProduct {
   firstDiscoveredAt?: string;
   /** Parsed from title + bullets for laptops (brand, CPU, RAM, storage, GPU, screen, OS, type). */
   laptopSpecs?: LaptopSpecs;
+  /** Handpicked Electronics product family (earbuds, tv, robot_vacuum...). */
+  family?: string;
+  familyLabel?: string;
   /** "Should we film this next?" score from real Amazon demand, payout, price fit, deals and brand trust. */
   opportunity?: VideoOpportunity;
   /** YouTube search demand for the brand + model (autocomplete; optional competition check). */
@@ -751,7 +755,7 @@ for (const c of COMPUTER_CATEGORIES) {
     seeds: [], // dynamic: computerSearchSeeds(category, subtypes)
     searchIndex: c.searchIndex,
     browseNodeId: c.node,
-    seedsPerPage: 10,
+    seedsPerPage: c.key === 'handpicked_electronics' ? 12 : 10,
     maxPerBrand: 8,
     sweetSpot: c.sweetSpot,
     estimatedCommissionRate: c.commissionRate,
@@ -1031,6 +1035,9 @@ function normalizeAmazonItem(
 const opportunityInputs = new WeakMap<AmazonDiscoveredProduct, OpportunityInput>();
 
 function applyYouTubeDemand(p: AmazonDiscoveredProduct, d: YouTubeDemand) {
+  // Handpicked items are proven Amazon best sellers, so "no suggestions for this name" counts as
+  // few searches (they rank lower), not as a reason to bury them as "skip".
+  if (p.family && d.score === 0) d = { ...d, score: 15, skip: undefined, label: `Few YouTube searches found${d.queryName ? ` for "${d.queryName}"` : ' for this name'}: sells on Amazon, so title the video by its product type` };
   p.youtubeDemand = d;
   const input = opportunityInputs.get(p);
   if (!input) return;
@@ -1118,7 +1125,8 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
   if (filters.sortBy === 'AvgCustomerReviews') apiSort = 'AvgCustomerReviews';
 
   // Which searches this page runs
-  const jobs: Array<{ kw: string; itemPage: number; node?: string; index?: string }> = [];
+  const isHandpicked = categoryKey === 'handpicked_electronics' && !query;
+  const jobs: Array<{ kw: string; itemPage: number; node?: string; index?: string; sort?: string; minPrice?: number; family?: string }> = [];
   if (query) {
     for (const p of [page * 2 - 1, page * 2]) if (p <= MAX_AMAZON_PAGE) jobs.push({ kw: query, itemPage: p });
   } else {
@@ -1129,7 +1137,7 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
       const itemPage = Math.floor(idx / seeds.length) + 1;
       if (itemPage > MAX_AMAZON_PAGE) break;
       const seed = seeds[idx % seeds.length];
-      jobs.push({ kw: seed.q, itemPage, node: seed.node, index: seed.index });
+      jobs.push({ kw: seed.q, itemPage, node: seed.node, index: seed.index, sort: seed.sort, minPrice: seed.minPrice, family: seed.family });
     }
   }
   const hasMore = query ? page * 2 < MAX_AMAZON_PAGE : jobs.length === seedsPerPage;
@@ -1141,8 +1149,10 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
   }
 
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'x-marketplace': 'www.amazon.com' };
-  const buildPayload = (kw: string, itemPage: number, node?: string, index?: string) => {
-    const browseNodeId = node || catDef.browseNodeId;
+  const buildPayload = ({ kw, itemPage, node, index, sort, minPrice: seedMin }: (typeof jobs)[number]) => {
+    const browseNodeId = node ?? catDef.browseNodeId;
+    const sortBy = apiSort || sort;
+    const floor = Math.max(minPrice || 0, seedMin || 0);
     const payload: any = {
       keywords: kw,
       partnerTag: creds.associateTag,
@@ -1151,7 +1161,7 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
       ...(browseNodeId ? { browseNodeId } : {}),
       itemCount: 10,
       itemPage,
-      ...(apiSort ? { sortBy: apiSort } : {}),
+      ...(sortBy ? { sortBy } : {}),
       resources: [
         'itemInfo.title',
         'itemInfo.features',
@@ -1167,24 +1177,24 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
         'customerReviews.count',
       ],
     };
-    if (typeof minPrice === 'number' && minPrice > 0) payload.minPrice = Math.round(minPrice * 100);
+    if (floor > 0 && !(maxPrice && maxPrice <= floor)) payload.minPrice = Math.round(floor * 100);
     if (typeof maxPrice === 'number' && maxPrice > 0) payload.maxPrice = Math.round(maxPrice * 100);
     if (typeof filters.minRating === 'number' && filters.minRating > 0) payload.minReviewsRating = Math.floor(filters.minRating);
     if (minSavingPercent) payload.minSavingPercent = minSavingPercent;
     return payload;
   };
 
-  const rawItems: Array<{ item: any; kw: string }> = [];
+  const rawItems: Array<{ item: any; kw: string; family?: string }> = [];
   let totalResultCount = 0;
   const errors: string[] = [];
   for (const job of jobs) {
     try {
       const res = await executeThrottledAmazonRequest(() =>
-        axios.post('https://creatorsapi.amazon/catalog/v1/searchItems', buildPayload(job.kw, job.itemPage, job.node, job.index), { headers, timeout: 15000 })
+        axios.post('https://creatorsapi.amazon/catalog/v1/searchItems', buildPayload(job), { headers, timeout: 15000 })
       );
       const items = res.data?.searchResult?.items || [];
       totalResultCount += Number(res.data?.searchResult?.totalResultCount) || 0;
-      for (const item of items) rawItems.push({ item, kw: job.kw });
+      for (const item of items) rawItems.push({ item, kw: job.kw, family: job.family });
     } catch (e: any) {
       const msg = e.response?.data?.message || e.response?.data?.errors?.[0]?.message || e.message;
       errors.push(`${job.kw}: ${msg}`);
@@ -1199,7 +1209,7 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
   const seen = new Set<string>();
   let notLaptopCount = 0;
   let products: AmazonDiscoveredProduct[] = [];
-  for (const { item, kw } of rawItems) {
+  for (const { item, kw, family } of rawItems) {
     if (!item.asin || seen.has(item.asin)) continue;
     seen.add(item.asin);
     const p = normalizeAmazonItem(item, categoryKey, creds.associateTag, trendSource);
@@ -1211,6 +1221,24 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
       // titles say "Dual Band WiFi" or "Backlit Keyboard").
       if (!p.laptopSpecs?.isLaptop) { notLaptopCount++; continue; }
     } else if (!computerCat && !query && !ACCESSORY_NOISE.test(kw) && ACCESSORY_NOISE.test(p.title.split(/[,(|]/)[0])) continue;
+    if (isHandpicked) {
+      // File it under the family it really is; drop accessories, off-type items and slow sellers.
+      const fam = handpickedFamilyOf(p.title, family);
+      if (!fam || (subtypes.length && !subtypes.includes(fam.group))) continue;
+      if (p.numericPrice > 0 && p.numericPrice < fam.minPrice && !(maxPrice && maxPrice > 0)) continue;
+      if (!isProvenSeller(p.websiteSalesRank, p.salesRank?.rank)) continue;
+      p.family = fam.key;
+      p.familyLabel = fam.label;
+      p.category = fam.label;
+      const input = opportunityInputs.get(p);
+      if (input) {
+        // Payout and price range of THIS family (a TV pays 2%, a camera 4%), not one flat rate.
+        input.commissionRate = fam.rate;
+        input.sweetSpot = [fam.minPrice, fam.maxSweet];
+        p.opportunity = computeVideoOpportunity(input);
+        if (p.opportunity.estCommission > 0) p.estimatedCommission = `$${p.opportunity.estCommission.toFixed(2)} / sale`;
+      }
+    }
     // (Computers-department searches are pinned to Amazon's own category node, so no keyword guessing.)
     products.push(p);
   }
@@ -1227,7 +1255,7 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
       return r.ok;
     });
   }
-  if (computerCat && subtypes.length) {
+  if (computerCat && subtypes.length && !isHandpicked) {
     products = products.filter(p => {
       const ok = matchesSubtypes(computerCat, subtypes, `${p.title} ${p.features.join(' ')}`);
       if (!ok) specFilteredCount++;
@@ -1246,6 +1274,8 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
     const keyOf = (p: AmazonDiscoveredProduct) => {
       const nameKey = (computerCat ? p.title.split(/[|]/)[0] : p.shortTitle).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().slice(0, computerCat ? 60 : 32);
       const base = `${(p.brand || '').toLowerCase()}|${nameKey}`;
+      // Handpicked: sizes/colours of one product share Amazon's overall rank, so show it once.
+      if (isHandpicked && p.websiteSalesRank) return handpickedProductKey(p);
       const ls = p.laptopSpecs;
       return ls ? `${base}|${(ls.cpuLabel || '').toLowerCase()}|${ls.ramGB || ''}|${ls.storageGB || ''}|${ls.gpuLabel || ''}|${ls.screenInches || ''}` : base;
     };
@@ -1271,6 +1301,18 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
   // Brand cap keeps one seller from flooding a page; skipped when the user picked brands.
   if (!query && !(laptopFilters?.brands && laptopFilters.brands.length)) products = enforceBrandDiversity(products, catDef.maxPerBrand || 3);
 
+  // Handpicked: an equal share for every product family, best sellers first.
+  if (isHandpicked) {
+    const byScore = [...products].sort((a, b) => (b.opportunity?.score || 0) - (a.opportunity?.score || 0));
+    // Families searched on this page get 4 places; strays from other searches only 1, so they
+    // cannot pile up page after page.
+    const searched = new Set(jobs.map(j => j.family));
+    products = [
+      ...capPerFamily(byScore.filter(p => searched.has(p.family)), p => p.family, subtypes.length ? 10 : 4),
+      ...(subtypes.length ? [] : capPerFamily(byScore.filter(p => !searched.has(p.family)), p => p.family, 1)),
+    ];
+  }
+
   // YouTube search demand: the modal (sortBy set) gets it; internal callers (Pinterest) skip it.
   const wantDemand = filters.youtubeDemand ?? (Boolean(filters.sortBy) && categoryKey !== 'women_fashion');
   if (wantDemand) {
@@ -1294,6 +1336,11 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
       else if (trendSource === 'deals_discounts') products.sort((a, b) => ((b.discountPercent || 0) + b.viralScore) - ((a.discountPercent || 0) + a.viralScore));
       else if (trendSource === 'high_ticket') products.sort((a, b) => (b.numericPrice * b.viralScore) - (a.numericPrice * a.viralScore));
       else products.sort((a, b) => b.viralScore - a.viralScore);
+  }
+
+  // Default view: mix the families so the top of the page is never one product type.
+  if (isHandpicked && (filters.sortBy === 'Opportunity' || !filters.sortBy)) {
+    products = spreadFamilies(products, p => p.family, p => (p.opportunity?.score || 0) - (p.opportunity?.skip ? 100 : 0));
   }
 
   recordDiscoveryItems(products.map(p => ({ asin: p.asin, title: p.title })), 'shown');
