@@ -323,6 +323,8 @@ export interface DesignatedResult {
   reason: string;
   /** Verdict per channel (for the filter tester in the UI and logs). */
   perChannel: Record<string, FilterVerdict>;
+  /** Every channel whose filter accepts the product (exactly one is required). */
+  accepting: string[];
 }
 
 /**
@@ -337,16 +339,46 @@ export function designatedChannel(
   const cls = classifyProduct(product.title, { breadcrumb: product.breadcrumb });
   const price = parsePriceValue(product.price);
   const perChannel: Record<string, FilterVerdict> = {};
-  let chosen: string | null = null;
+  const accepting: string[] = [];
   for (const id of channelIds) {
     const v = channelAccepts(filters[id], product.title, cls, price);
     perChannel[id] = v;
-    if (v.ok && !chosen) chosen = id;
+    if (v.ok) accepting.push(id);
   }
+  // Fail closed: a product must belong to exactly ONE channel. When several filters accept it the
+  // filters overlap; never "first wins" (that once sent every product to Gadget Verse).
+  const chosen = accepting.length === 1 ? accepting[0] : null;
   const reason = chosen
     ? `${cls.typeLabel} → ${chosen} (${cls.reason})`
-    : cls.typeId ? `${cls.typeLabel}: no active channel accepts it${price !== null ? ` at $${price}` : ''}.` : cls.reason;
-  return { channelId: chosen, classification: cls, price, reason, perChannel };
+    : accepting.length > 1
+      ? `${cls.typeLabel} is accepted by ${accepting.length} channels (${accepting.join(', ')}), so the filters overlap. Not uploaded: give ${cls.typeLabel.toLowerCase()} to one channel only.`
+      : cls.typeId ? `${cls.typeLabel}: no active channel accepts it${price !== null ? ` at $${price}` : ''}.` : cls.reason;
+  return { channelId: chosen, classification: cls, price, reason, perChannel, accepting };
+}
+
+/**
+ * Product types claimed by more than one channel with overlapping price ranges
+ * (laptops ≥ $500 on one channel and < $500 on another is fine; laptops on two channels is not).
+ */
+export function findFilterOverlaps(filters: ChannelFilterMap, channelIds: string[] = Object.keys(filters)): { type: string; label: string; channels: string[] }[] {
+  const byType = new Map<string, { id: string; lo: number; hi: number }[]>();
+  for (const id of channelIds) {
+    for (const r of filters[id]?.rules || []) {
+      const list = byType.get(r.type) || [];
+      list.push({ id, lo: r.minPrice ?? -Infinity, hi: r.maxPrice ?? Infinity });
+      byType.set(r.type, list);
+    }
+  }
+  const out: { type: string; label: string; channels: string[] }[] = [];
+  for (const [type, list] of byType) {
+    const clash = new Set<string>();
+    for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
+      const a = list[i], b = list[j];
+      if (a.id !== b.id && a.lo <= b.hi && b.lo <= a.hi) { clash.add(a.id); clash.add(b.id); }
+    }
+    if (clash.size > 0) out.push({ type, label: TYPE_BY_ID.get(type)?.label || type, channels: [...clash] });
+  }
+  return out;
 }
 
 export const PRODUCT_TYPE_OPTIONS = PRODUCT_TYPES.map(t => ({ id: t.id, label: t.label }));

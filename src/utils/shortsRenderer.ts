@@ -2,6 +2,7 @@
 import { VideoPreBufferManager } from './videoPreBufferManager';
 import { finalizeRecordedVideo } from './frameSequence';
 import { generateQRCode } from './qrUtils';
+import { CAPTION_DELAY_SEC } from './longformOverlays';
 import type { ShortsShot, ShortsPlan } from './shortsEngine';
 
 export interface RenderShortsOptions {
@@ -485,7 +486,10 @@ export async function renderShortsVideoBlob(options: RenderShortsOptions): Promi
         }
 
         // ── I. CENTER SAFE-ZONE HORMOZI-STYLE DYNAMIC SUBTITLES ──
-        const captionRaw = activeShot.onScreenText || activeShot.spokenLine;
+        // Subtitles trail the voice by CAPTION_DELAY_SEC (shared with long videos, tunable in .env)
+        // so the text never appears before the words are spoken.
+        const captionShot = getActiveShot(Math.max(0, elapsedSec - CAPTION_DELAY_SEC)).shot;
+        const captionRaw = elapsedSec < CAPTION_DELAY_SEC ? '' : (captionShot.onScreenText || captionShot.spokenLine);
         const inOutroCta = elapsedSec >= Math.max(0, duration - 5.0);
         if (captionRaw && !inOutroCta) {
           ctx.save();

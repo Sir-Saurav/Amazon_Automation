@@ -17,6 +17,7 @@ import { guardAffiliateLinks } from './src/utils/affiliateGuard';
 import { designatedChannel, normalizeChannelFilters, classifyProduct, type ChannelFilterMap } from './src/utils/productFilter';
 import { FOCUS_CHANNEL_IDS } from './src/utils/channelPersonas';
 import { registerPinterestRoutes } from './src/pinterest/studio';
+import { registerGadgetPinRoutes } from './src/pinterest/gadget/gadgetStudio';
 import {
   prepSpeech,
   buildSpeechChunks,
@@ -157,6 +158,8 @@ export interface YouTubeChannelRecord {
   uploadBlockedUntil?: number;
   /** YouTube channel the saved main login actually belongs to (verified with channels.list mine=true). */
   tokensChannelId?: string;
+  /** OAuth client that issued `tokens` (must be the shared project's client to be used). */
+  tokensClientId?: string;
   tokensChannelTitle?: string;
   lastUploadBlockAt?: number;
   uploadBlockCount?: number;
@@ -300,16 +303,31 @@ function findDuplicateUpload(channelId: string, title: string, amazonUrl?: strin
   });
 }
 
+// ── ONE Google Cloud project for every channel (2026-11-22) ────────────────────────────────────
+// Google restricts apps that spread one app's YouTube API use over several projects. Every channel
+// therefore calls YouTube through Gadget Verse's project (override: YOUTUBE_SHARED_PROJECT_CHANNEL,
+// or YOUTUBE_SHARED_CLIENT_ID + YOUTUBE_SHARED_CLIENT_SECRET). A channel's other clientId is never used.
+const SHARED_PROJECT_CHANNEL = process.env.YOUTUBE_SHARED_PROJECT_CHANNEL || 'gadget-verse';
+function getSharedOAuthApp(): { clientId: string; clientSecret: string; ownerId: string } {
+  if (process.env.YOUTUBE_SHARED_CLIENT_ID && process.env.YOUTUBE_SHARED_CLIENT_SECRET) {
+    return { clientId: process.env.YOUTUBE_SHARED_CLIENT_ID, clientSecret: process.env.YOUTUBE_SHARED_CLIENT_SECRET, ownerId: 'env' };
+  }
+  const owner = loadYouTubeChannels().find(c => c.id === SHARED_PROJECT_CHANNEL);
+  return { clientId: owner?.clientId || '', clientSecret: owner?.clientSecret || '', ownerId: SHARED_PROJECT_CHANNEL };
+}
+/** The channel's login was issued by the shared project (a login from any other project is never used). */
+function hasSharedLogin(channel?: YouTubeChannelRecord | null): boolean {
+  if (!channel?.tokens || !(channel.tokens.refresh_token || channel.tokens.access_token)) return false;
+  return Boolean(channel.tokensClientId) && channel.tokensClientId === getSharedOAuthApp().clientId;
+}
+
 function getOAuth2Client(channel?: YouTubeChannelRecord) {
-  const clientId = channel?.clientId || process.env.YOUTUBE_CLIENT_ID || process.env.GOOGLE_CLIENT_ID || '';
-  const clientSecret = channel?.clientSecret || process.env.YOUTUBE_CLIENT_SECRET || process.env.GOOGLE_CLIENT_SECRET || '';
+  const shared = getSharedOAuthApp();
   const redirectUri = process.env.YOUTUBE_REDIRECT_URI || `http://localhost:${process.env.PORT || 4000}/api/youtube/oauth2callback`;
 
-  const oauth2 = new google.auth.OAuth2(clientId, clientSecret, redirectUri);
-  if (channel?.tokens) {
+  const oauth2 = new google.auth.OAuth2(shared.clientId, shared.clientSecret, redirectUri);
+  if (channel?.tokens && hasSharedLogin(channel)) {
     oauth2.setCredentials(channel.tokens);
-  } else if (process.env.YOUTUBE_REFRESH_TOKEN) {
-    oauth2.setCredentials({ refresh_token: process.env.YOUTUBE_REFRESH_TOKEN });
   }
 
   oauth2.on('tokens', (tokens) => {
@@ -334,6 +352,8 @@ function getBackupProviderChannel(channels: YouTubeChannelRecord[], preferId?: s
 
 /** OAuth client that calls YouTube for `channel` but bills `channel.backupClientOf`'s project. */
 function getBackupOAuthClient(channel: YouTubeChannelRecord): any | null {
+  // Single project: there is no other project to fall back to.
+  if (channel) return null;
   if (!channel?.backupTokens || !channel.backupClientOf) return null;
   const channels = loadYouTubeChannels();
   const provider = channels.find(c => c.id === channel.backupClientOf);
@@ -378,7 +398,13 @@ async function withYouTubeQuotaFallback<T>(channel: YouTubeChannelRecord, label:
 // ── Channel product filters (data/channel_filters.json; defaults in src/utils/productFilter.ts) ──
 const CHANNEL_FILTERS_FILE = path.resolve(process.cwd(), 'data', 'channel_filters.json');
 function loadChannelFilters(): ChannelFilterMap {
-  try { if (fs.existsSync(CHANNEL_FILTERS_FILE)) return normalizeChannelFilters(JSON.parse(fs.readFileSync(CHANNEL_FILTERS_FILE, 'utf8'))); } catch (e: any) { console.warn('[Channel filter] Could not read channel_filters.json:', e.message); }
+  try {
+    if (fs.existsSync(CHANNEL_FILTERS_FILE)) {
+      const saved = normalizeChannelFilters(JSON.parse(fs.readFileSync(CHANNEL_FILTERS_FILE, 'utf8')));
+      // Filters are guidance: overlaps are allowed (routing spreads ties to the least-used channel).
+      return saved;
+    }
+  } catch (e: any) { console.warn('[Channel filter] Could not read channel_filters.json:', e.message); }
   return normalizeChannelFilters(null);
 }
 /** Active focus channels in routing priority order. */
@@ -479,6 +505,13 @@ function msUntilQuotaReset(): number {
   return Math.max(60_000, 24 * 3600_000 - elapsed) + 10 * 60_000;
 }
 
+/** Next midnight in America/Los_Angeles (when YouTube Data API quotas reset), as epoch ms. */
+function nextPacificMidnight(from = Date.now()): number {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hour12: false, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(new Date(from)).map(p => [p.type, p.value]));
+  const secsIntoDay = (Number(parts.hour) % 24) * 3600 + Number(parts.minute) * 60 + Number(parts.second);
+  return from + (86400 - secsIntoDay) * 1000;
+}
+
 function isQuotaError(err: any): boolean {
   const reasons = (err?.response?.data?.error?.errors || err?.errors || []).map((e: any) => e.reason);
   const msg = String(err?.response?.data?.error?.message || err?.message || '');
@@ -543,7 +576,7 @@ const SAFE_DAILY_UPLOADS = Math.max(0, Number(process.env.YOUTUBE_SAFE_DAILY_UPL
 const DAILY_LONG_UPLOADS = Math.max(0, Number(process.env.YOUTUBE_DAILY_LONG_UPLOADS ?? 0) || 0);
 const DAILY_SHORT_UPLOADS = Math.max(0, Number(process.env.YOUTUBE_DAILY_SHORT_UPLOADS ?? 0) || 0);
 /** Same product never goes to two channels (or twice to one channel as the same kind) within this window. */
-const PRODUCT_REPEAT_DAYS = Math.max(0, Number(process.env.YOUTUBE_PRODUCT_REPEAT_DAYS ?? 60) || 0);
+const PRODUCT_REPEAT_DAYS = Math.max(0, Number(process.env.YOUTUBE_PRODUCT_REPEAT_DAYS ?? 20) || 0);
 type VideoKind = 'long' | 'short';
 function normalizeVideoKind(v: unknown, title?: string): VideoKind {
   const s = String(v || '').toLowerCase();
@@ -605,8 +638,14 @@ function uploadHoldReason(channel: YouTubeChannelRecord, kind?: VideoKind): { un
   if (channel.tokensChannelId && channel.channelId && channel.tokensChannelId !== channel.channelId) {
     return { until: now + 365 * 24 * 3600_000, reason: `login belongs to "${channel.tokensChannelTitle || channel.tokensChannelId}": Re-auth and choose ${channel.name}` };
   }
+  // An unverified login is NOT held: the upload response names the channel that received the video,
+  // which verifies the login (and the wrong-channel tripwire stops it after one video if it is wrong).
   if (channel.uploadBlockedUntil && channel.uploadBlockedUntil > now) {
     return { until: channel.uploadBlockedUntil, reason: 'YouTube upload limit' };
+  }
+  const apiQuotaUntil = Number((channel as any).apiQuotaUntil) || 0;
+  if (apiQuotaUntil > now) {
+    return { until: apiQuotaUntil, reason: "the shared YouTube API quota is used up until the midnight-Pacific reset" };
   }
   const recentRecs = loadUploadHistory()
     .filter(h => (h.channelId === channel.id || h.channelId === channel.channelId) && now - Date.parse(h.uploadedAt) < 24 * 3600_000);
@@ -739,7 +778,9 @@ function markUploadBlocked(channelId: string): number {
 async function verifyLoginChannel(channel: YouTubeChannelRecord): Promise<void> {
   if (channel.tokensChannelId || !channel.tokens) return;
   try {
-    const r = await google.youtube({ version: 'v3', auth: getOAuth2Client(channel) }).channels.list({ part: ['snippet'], mine: true });
+    // channels.list(mine) on the backup client still answers for THIS channel's login (backup tokens
+    // were granted by the same Google account), so it is a valid check when the own project is out of quota.
+    const r: any = await withYouTubeQuotaFallback(channel, 'login check', (yt) => yt.channels.list({ part: ['snippet'], mine: true }));
     const it = r.data.items?.[0];
     if (!it?.id) return;
     const all = loadYouTubeChannels();
@@ -750,7 +791,10 @@ async function verifyLoginChannel(channel: YouTubeChannelRecord): Promise<void> 
     if (channel.channelId && it.id !== channel.channelId) {
       console.error(`[YouTube API] ✗ "${channel.name}" is logged in as "${it.snippet?.title}" (${it.id}), not ${channel.name}. Uploads to it are stopped until you Re-auth and choose ${channel.name}.`);
     }
-  } catch (_) { /* quota/network: cannot verify now; try again next upload */ }
+  } catch (e: any) {
+    // Quota/network: cannot verify now. The upload still goes ahead; its response verifies the login.
+    console.log(`[YouTube API] Could not pre-check ${channel.name}'s login (${isQuotaError(e) ? "this channel's Google Cloud project is out of YouTube API quota today" : e?.response?.data?.error?.message || e?.message}); the upload response will confirm the channel.`);
+  }
 }
 
 function queuePendingUpload(channelId: string, fields: Record<string, any>, video: { path: string; originalname?: string; mimetype?: string }, thumb?: { path: string } | null): PendingUpload | null {
@@ -2460,6 +2504,7 @@ async function startServer() {
 
   // BelleBliss Fashions — Pinterest studio (video/image pins, queue, analytics).
   registerPinterestRoutes(app, PORT);
+  registerGadgetPinRoutes(app, PORT);
   
   app.get('/api/ping', (req, res) => {
     res.json({ status: 'ok', timestamp: Date.now() });
@@ -3258,7 +3303,7 @@ async function startServer() {
     }
   });
 
-  // Record ASIN as used (added to batch/single) to enforce 15-day strict cooldown
+  // Record ASIN as used (added to batch/single) to start its 20-day discovery cooldown
   app.post('/api/amazon/record-use', (req, res) => {
     try {
       const { items, action = 'added_batch' } = req.body;
@@ -4843,6 +4888,23 @@ async function startServer() {
     res.json({ timezone: PUBLISH_TZ, scheduling: SCHEDULE_PUBLISHING, plan: US_PUBLISH_SCHEDULE, staggerMinutesPerChannel: 6, next });
   });
 
+  // Pre-render check: would uploading this product to this channel repeat an earlier upload?
+  // The batch asks BEFORE rendering, so no time is spent on a video the upload step would refuse.
+  app.get('/api/youtube/product-repeat', (req, res) => {
+    const asin = extractAsin(req.query.asin, req.query.url);
+    const channels = loadYouTubeChannels();
+    const q = String(req.query.channelId || '').toLowerCase();
+    const ch = channels.find(c => c.id.toLowerCase() === q || c.channelId.toLowerCase() === q);
+    if (!asin || !ch) return res.json({ repeat: false, days: PRODUCT_REPEAT_DAYS });
+    const kind = normalizeVideoKind(req.query.kind);
+    const r = findProductRepeat(ch.id, asin, kind);
+    if (!r) return res.json({ repeat: false, days: PRODUCT_REPEAT_DAYS });
+    const other = channels.find(c => c.id === r.channelId);
+    const freeOn = new Date(Date.parse(r.uploadedAt) + PRODUCT_REPEAT_DAYS * 24 * 3600_000).toISOString().slice(0, 10);
+    return res.json({ repeat: true, days: PRODUCT_REPEAT_DAYS, channelId: r.channelId, channelName: other?.name || r.channelId, uploadedAt: r.uploadedAt, videoUrl: r.videoUrl, freeOn,
+      message: `This product was uploaded to ${other?.name || r.channelId} on ${r.uploadedAt.slice(0, 10)}. Each product goes to one channel within ${PRODUCT_REPEAT_DAYS} days; it can be used again from ${freeOn}.` });
+  });
+
   // Channel product filters: which product types each focus channel uploads.
   app.get('/api/channel-filters', (_req, res) => {
     res.json({ filters: loadChannelFilters(), activeChannelIds: activeFilterChannelIds() });
@@ -4875,7 +4937,8 @@ async function startServer() {
     let modified = false;
 
     const sanitized = await Promise.all(channels.map(async (c) => {
-      const hasConfig = Boolean(c.clientId && c.clientSecret) || Boolean(process.env.YOUTUBE_CLIENT_ID && process.env.YOUTUBE_CLIENT_SECRET);
+      const sharedApp = getSharedOAuthApp();
+      const hasConfig = Boolean(sharedApp.clientId && sharedApp.clientSecret);
       
       // Calculate exact rolling 24-hour uploads from history
       const uploadsInLast24h = history.filter((h) => {
@@ -4900,7 +4963,11 @@ async function startServer() {
       let status: 'connected' | 'expired' | 'unauthorized' | 'no_credentials' = 'no_credentials';
       let statusMessage = 'Not Connected';
 
-      const hasTokens = Boolean(c.tokens?.refresh_token || c.tokens?.access_token || process.env.YOUTUBE_REFRESH_TOKEN);
+      const hasTokens = hasSharedLogin(c);
+      if (!hasTokens && (c.tokens?.refresh_token || c.tokens?.access_token)) {
+        status = 'expired';
+        statusMessage = 'Re-auth needed: channels now upload through the one Gadget Verse project';
+      }
 
       if (hasTokens) {
         if (!hasConfig) {
@@ -4974,7 +5041,7 @@ async function startServer() {
         backupExpired: Boolean(c.backupExpiredAt),
         backupClientOf: c.backupClientOf,
         isBackupProvider: getBackupProviderChannel(channels)?.id === c.id,
-        cloudProject: (c.clientId || '').split('-')[0] || undefined,
+        cloudProject: (sharedApp.clientId || '').split('-')[0] || undefined,
         wrongChannelLogin: Boolean(c.tokensChannelId && c.channelId && c.tokensChannelId !== c.channelId),
         loginChannelTitle: c.tokensChannelTitle,
         pendingThumbnails: loadPendingThumbnails().filter(p => p.channelId === c.id).length,
@@ -5018,6 +5085,8 @@ async function startServer() {
   // GET /api/youtube/backup-auth-url → authorise a channel through another channel's OAuth app,
   // so thumbnails/comments can bill that project when the channel's own project is out of quota.
   app.get('/api/youtube/backup-auth-url', (req, res) => {
+    // Single project: every channel already uses Gadget Verse's project, so there is no backup to connect.
+    if (req.query) return res.status(410).json({ success: false, error: 'Not needed any more: every channel now uses the one Gadget Verse project. Use Re-auth instead.' });
     reloadEnv();
     const channels = loadYouTubeChannels();
     const channel = channels.find((c) => c.id === String(req.query.channelId || ''));
@@ -5262,7 +5331,8 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
 
     try {
       const channels = loadYouTubeChannels();
-      const channel = channels.find((c) => c.id === stateChannelId || c.channelId === stateChannelId || c.name.toLowerCase() === stateChannelId.toLowerCase()) || channels[0];
+      const channel = channels.find((c) => c.id === stateChannelId || c.channelId === stateChannelId || c.name.toLowerCase() === stateChannelId.toLowerCase());
+      if (!channel) return res.status(400).send(`<h3>Unknown channel "${String(stateChannelId).replace(/</g, '&lt;')}". Nothing was saved.</h3>`);
 
       const oauth2 = getOAuth2Client({ ...channel, tokens: undefined } as any);
       const { tokens } = await oauth2.getToken(code);
@@ -5288,7 +5358,12 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
 <p>Close this window, click Re-auth on ${channel.name} again, and pick <b>${channel.name}</b> on Google's channel list.</p></div></body></html>`);
         }
         channel.tokens = tokens;
+        const sharedNow = getSharedOAuthApp();
+        channel.tokensClientId = sharedNow.clientId;
+        channel.clientId = sharedNow.clientId; channel.clientSecret = sharedNow.clientSecret;
+        delete channel.backupTokens; delete channel.backupClientOf; delete (channel as any).apiQuotaUntil;
         if (gotId) { channel.tokensChannelId = gotId; channel.tokensChannelTitle = gotTitle; if (!channel.channelId) channel.channelId = gotId; }
+        else { delete channel.tokensChannelId; delete channel.tokensChannelTitle; } // new login: the old check no longer applies
         delete channel.uploadBlockedUntil; channel.uploadBlockCount = 0; delete (channel as any).statusMessage;
         saveYouTubeChannels(channels);
         console.log(`[YouTube API] ✓ OAuth token saved for "${channel.name}" (verified channel: ${gotTitle || 'unverified'})`);
@@ -5344,10 +5419,14 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
       return res.status(404).json({ error: `Channel not found: ${channelId}` });
     }
 
+    const sharedApp = getSharedOAuthApp();
+    if (clientId && clientId !== sharedApp.clientId) {
+      return res.status(400).json({ error: 'All channels use the one Gadget Verse project; a different OAuth client cannot be saved for a channel. Use Re-auth instead.' });
+    }
     if (tokens) channel.tokens = tokens;
     else if (refreshToken) channel.tokens = { refresh_token: refreshToken };
-    if (clientId) channel.clientId = clientId;
-    if (clientSecret) channel.clientSecret = clientSecret;
+    if (tokens || refreshToken) { channel.tokensClientId = sharedApp.clientId; delete channel.tokensChannelId; }
+    void clientSecret;
 
     saveYouTubeChannels(channels);
     return res.json({ success: true, message: `Updated configuration for channel "${channel.name}"` });
@@ -5619,7 +5698,7 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
         ? rawMime
         : (originalName.endsWith('.webm') || rawMime.includes('webm') ? 'video/webm' : 'video/mp4');
 
-      const { channelId = 'gadget-verse', title, description = '', privacyStatus = 'public', amazonUrl, allowDuplicate, pinnedComment, comment } = req.body;
+      const { channelId = '', title, description = '', privacyStatus = 'public', amazonUrl, allowDuplicate, pinnedComment, comment } = req.body;
       const videoKind = normalizeVideoKind(req.body.videoKind, title);
       const productAsin = extractAsin(req.body.asin, amazonUrl);
       const requestedCategory = /^\d{1,3}$/.test(String(req.body.categoryId || '')) ? String(req.body.categoryId) : '28';
@@ -5655,11 +5734,12 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
         c.channelId.toLowerCase() === targetQuery || 
         c.name.toLowerCase() === targetQuery ||
         c.name.toLowerCase().replace(/[^a-z0-9]/g, '') === targetQuery.replace(/[^a-z0-9]/g, '')
-      ) || channels[0];
+      );
 
-      if (!channel) {
+      // Never guess a channel: a missing or unknown channel id is refused (it used to fall back to Gadget Verse).
+      if (!targetQuery || !channel) {
         cleanupTempFiles();
-        return res.status(404).json({ error: `Target YouTube channel "${channelId}" not found in youtube_channels.json` });
+        return res.status(404).json({ success: false, error: `Target YouTube channel "${channelId}" not found in youtube_channels.json. Nothing was uploaded.` });
       }
       targetChannel = channel;
 
@@ -5672,12 +5752,10 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
       // Channel filter (last line of defence): the product must be one this channel's filter accepts.
       // The batch already routes by the same filter; this catches any other path (old queue items, CI, manual).
       {
+        // Guidance only (user decision 2026-11-22): the user picks channels by hand, so a product type that
+        // differs from the channel's filter is noted in the log and the upload goes ahead.
         const verdict = checkUploadAgainstChannelFilter(channel.id, req.body);
-        if (!verdict.ok) {
-          cleanupTempFiles();
-          console.warn(`[Channel filter] ✗ Refused "${title}" for ${channel.name}: ${verdict.reason}`);
-          return res.status(409).json({ success: false, offNiche: true, channelId: channel.id, channelName: channel.name, designatedChannelId: verdict.designated, error: `Not uploaded: ${verdict.reason}` });
-        }
+        if (!verdict.ok) console.log(`[Channel filter] Note: "${title}" on ${channel.name}: ${verdict.reason} (filters are guidance; uploading anyway).`);
       }
 
       // Check duplicate upload prevention (24h window)
@@ -5744,12 +5822,12 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
       console.log(`[YouTube API] Uploading "${title}" (${(fileSize / (1024 * 1024)).toFixed(2)} MB) to channel "${channel.name}" (${channel.id})...`);
 
       const oauth2 = getOAuth2Client(channel);
-      const isConnected = Boolean(channel.tokens?.refresh_token || channel.tokens?.access_token || process.env.YOUTUBE_REFRESH_TOKEN);
+      const isConnected = hasSharedLogin(channel);
 
       if (!isConnected) {
         cleanupTempFiles();
         return res.status(401).json({
-          error: `Channel "${channel.name}" is not connected to YouTube OAuth 2.0. Please click "Connect Channel" in the YouTube banner to authorize.`,
+          error: `Channel "${channel.name}" needs a Re-auth (all channels now upload through the one Gadget Verse project). Click Re-auth on ${channel.name} in the channel hub. Nothing was uploaded.`,
           needAuth: true,
           channelId: channel.id,
           authUrl: `/api/youtube/auth-url?channelId=${channel.id}`,
@@ -5875,6 +5953,33 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
 
       const videoId = uploadResponse.data.id;
       const videoUrl = `https://youtu.be/${videoId}`;
+
+      // Tripwire: YouTube says which channel actually received the video. If it is not this channel,
+      // the login belongs to another channel: stop all uploads to this record until a Re-auth.
+      const landedOn = String(uploadResponse.data.snippet?.channelId || '');
+      if (landedOn && channel.channelId && landedOn !== channel.channelId) {
+        const wrong = channels.find(c => c.channelId === landedOn);
+        try {
+          const all = loadYouTubeChannels();
+          const cur = all.find(c => c.id === channel.id);
+          if (cur) { cur.tokensChannelId = landedOn; cur.tokensChannelTitle = wrong?.name || landedOn; saveYouTubeChannels(all); }
+        } catch (_) {}
+        console.error(`[YouTube API] ✗✗ WRONG CHANNEL: "${title}" was meant for ${channel.name} but YouTube put it on ${wrong?.name || landedOn} (${videoUrl}). Uploads to ${channel.name} are now stopped until you Re-auth it with the right account. Delete that video from ${wrong?.name || 'the other channel'}.`);
+        const payload = { success: false, wrongChannel: true, videoId, videoUrl, channelId: channel.id, channelName: channel.name, landedOn: wrong?.name || landedOn, status: 409, error: `WRONG CHANNEL: the video went to ${wrong?.name || landedOn}, not ${channel.name} (${videoUrl}). Uploads to ${channel.name} are stopped until you Re-auth it.` };
+        cleanupTempFiles();
+        if (resolveFlightLock) resolveFlightLock(payload);
+        if (flightLockKey) activeUploadLocks.delete(flightLockKey);
+        return res.status(409).json(payload);
+      }
+
+      if (landedOn && landedOn === channel.channelId && channel.tokensChannelId !== landedOn) {
+        try {
+          const all = loadYouTubeChannels();
+          const cur = all.find(c => c.id === channel.id);
+          if (cur) { cur.tokensChannelId = landedOn; cur.tokensChannelTitle = channel.name; saveYouTubeChannels(all); }
+          console.log(`[YouTube API] ✓ ${channel.name}'s login verified (the upload landed on ${channel.name}).`);
+        } catch (_) {}
+      }
 
       // YouTube accepted an upload: clear any upload-limit pause so saved videos flow again.
       if (channel.uploadBlockedUntil || channel.uploadBlockCount) {
@@ -6056,6 +6161,29 @@ p{color:#a1a1aa;font-size:14px;line-height:1.55}</style></head><body><div class=
 
       const channelName = targetChannel?.name || 'YouTube Channel';
       const channelIdStr = targetChannel?.id || req.body?.channelId || '';
+
+      // The channel's Google Cloud project is out of YouTube API quota (resets at midnight Pacific):
+      // keep the video in the queue and retry after the reset instead of losing it.
+      if (!isUploadLimitExceeded && isQuotaError(err)) {
+        const resumeAt = nextPacificMidnight() + 5 * 60_000;
+        let queuedItem: PendingUpload | null = null;
+        try {
+          const chId = targetChannel?.id || String(req.body?.channelId || '');
+          // One shared project: when its quota is used up, every channel waits for the reset.
+          const all = loadYouTubeChannels();
+          for (const c of all) (c as any).apiQuotaUntil = resumeAt;
+          saveYouTubeChannels(all);
+          if (!req.body?._queueId && uploadedVideoFile?.path && fs.existsSync(uploadedVideoFile.path)) {
+            queuedItem = queuePendingUpload(chId, req.body, uploadedVideoFile, uploadedThumbnailFile);
+          }
+        } catch {}
+        cleanupTempFiles();
+        const when = new Date(resumeAt).toLocaleString();
+        console.warn(`[YouTube API] ⏸ The shared Gadget Verse project is out of YouTube API quota for today (seen on "${channelName}"); all channels wait for the reset. ${queuedItem || req.body?._queueId ? 'Video saved; it uploads automatically' : 'Retry'} after the reset (${when}).`);
+        const payload = { success: false, queued: Boolean(queuedItem) || Boolean(req.body?._queueId), isQuotaExceeded: true, resumeAt, channelId: channelIdStr, channelName, status: 202, error: `The shared YouTube API quota is used up for today. The video for "${channelName}" is saved and uploads automatically after ${when}.` };
+        if (resolveFlightLock) resolveFlightLock(payload);
+        return res.status(202).json(payload);
+      }
 
       if (isUploadLimitExceeded) {
         let resumeAt = Date.now() + 24 * 3600_000;

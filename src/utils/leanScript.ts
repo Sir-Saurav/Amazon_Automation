@@ -15,6 +15,9 @@ import { generateText, type AIProvider } from './aiUtils';
 import type { ChannelPersona } from './channelPersonas';
 import { buildSpokenName, cleanRawScrapeText, normalizeSpecValue } from './dynamicScriptEngine';
 import { AUDIENCE_RULES, personaAnchorBlock, findVagueAudience, dropVagueAudienceSentences } from './audienceSpecificity';
+import { studentCodingBlock, detectComputingKind, trimCodingSentences } from './studentCodingGuide';
+import { productKind, playbookBlock } from './categoryPlaybook';
+import { dropUngroundedComponentSentences } from './componentGuard';
 
 /** Build the writer's input from scraped data, with a clean spoken name ("the Samsung S90H"). */
 export function buildLeanProductData(src: {
@@ -24,9 +27,10 @@ export function buildLeanProductData(src: {
   description?: string;
   reviewsSummary?: string;
   reviewSnippets?: string[];
+  breadcrumb?: string | string[];
 }): LeanProductData {
   const cleanTitle = normalizeSpecValue(cleanRawScrapeText(src.title || '')) || src.title || 'this product';
-  const spoken = buildSpokenName(cleanTitle) || 'this product';
+  const spoken = speakableName(buildSpokenName(cleanTitle) || 'this product', cleanTitle, src.breadcrumb);
   return {
     title: src.title,
     spokenName: spoken.replace(/^the\s+/i, 'the '),
@@ -35,6 +39,7 @@ export function buildLeanProductData(src: {
     description: src.description,
     reviewsSummary: src.reviewsSummary,
     reviewSnippets: src.reviewSnippets,
+    breadcrumb: src.breadcrumb,
   };
 }
 
@@ -46,6 +51,8 @@ export interface LeanProductData {
   description?: string;
   reviewsSummary?: string;
   reviewSnippets?: string[];
+  /** Amazon category path, sharpens product-type detection. */
+  breadcrumb?: string | string[];
 }
 
 export interface LeanScriptSection {
@@ -77,14 +84,79 @@ export function countWords(text: string): number {
   return String(text || '').split(/\s+/).filter(Boolean).length;
 }
 
+const PART_NUMBER = /\b\d{2,}(?:-\d{2,})+\b|\b\d{6,}\b|\b[A-Z]{1,4}\d{3,}[A-Z0-9]*-[A-Z0-9-]{3,}\b/;
+
+const NOUN_STOP = /^(laptops?|notebook|chromebook|computer|desktop|pc|monitor|display|tv|television|projector|soundbar|speakers?|subwoofer|amplifier|amp|receiver|turntable|earbuds|earphones|headphones|headset|watch|smartwatch|tracker|tablet|phone|smartphone|charger|batteries|battery|bank|station|webcam|microphone|mic|camera|drone|gimbal|tripod|light|router|extender|keyboard|mouse|combo|plug|outlet|bulb|lock|thermostat|doorbell|sensor|strip|printer|scanner|drive|ssd|card|hub|dock|stand|vacuum|purifier)$/i;
+const DESCRIPTOR = /^(wireless|smart|powered|rechargeable|universal|stereo|portable|bluetooth|gaming|mini|hi-?fi|sequential|large|active|slim|ultra-?slim|lightweight|compact|digital|fast|outdoor|indoor|true|curved|mechanical|ergonomic|silent|quiet|cordless|waterproof|magnetic|foldable|multi-?device|dual|one|two|three|four|five|six|pack|set|kit|by|with|for|and|&|new|latest|premium|professional|pro-?grade|2\.0|4k|fhd|hd|uhd|oled|qled|led|ips)$/i;
+
+/**
+ * A name the narrator can say 3-4 times without stumbling. Keeps a good brand + model name
+ * ("the Edifier R1280T", "the ASUS Vivobook Go 15"). Rebuilds bad ones from the title head:
+ * part numbers ("the Milwaukee 48-59-1806" -> "the Milwaukee M18 charger"), generic fallbacks
+ * ("this Energizer gadget" -> "the Energizer Recharge batteries"), wrong brand ("this Google smart
+ * home gadget" for a Kasa plug -> "the Kasa smart plug"), bare sizes ("the Dell 27" -> "the Dell 27 monitor").
+ */
+export function speakableName(spoken: string, title: string, breadcrumb?: string | string[]): string {
+  const head = String(title || '').split(/[,|(\[:]| - | – /)[0].trim();
+  const words = head.split(/\s+/).filter(Boolean);
+  const brand = (words[0] || '').replace(/[^\w&+.-]/g, '');
+  const bad = !spoken || /gadget|\bthis this\b|^this\b/i.test(spoken) || PART_NUMBER.test(spoken)
+    || /^(?:the|this)\s+\S+\s+\d{1,2}$/i.test(spoken.trim()) || (brand.length > 1 && !spoken.toLowerCase().includes(brand.toLowerCase()));
+  if (!bad) return spoken;
+  const noun = productKind(title, breadcrumb).play.noun;
+  const generic = noun === 'product';
+  // No brand in front ("Laptop Keyboard, Wireless ..."): just "this keyboard".
+  if (!brand || NOUN_STOP.test(brand) || DESCRIPTOR.test(brand)) return generic ? 'this product' : `this ${noun}`;
+  const model: string[] = [];
+  for (const w of words) {
+    const clean = w.replace(/[™®©]/g, '');
+    if (!clean || PART_NUMBER.test(clean)) continue;
+    if (model.length > 0 && NOUN_STOP.test(clean)) { if (generic) model.push(clean); break; }
+    if (model.length > 0 && (DESCRIPTOR.test(clean) || /\d+(?:\.\d+)?(?:["”]|-?inch)/i.test(clean))) break;
+    model.push(clean);
+    if (model.length >= 4) break;
+  }
+  const nounWords = generic ? [] : noun.split(' ');
+  // "Anker Power" + "power bank" -> "Anker power bank"; "AirPods Pro 2" + "earbuds" stays.
+  while (model.length > 1 && nounWords.length && model[model.length - 1].toLowerCase() === nounWords[0].toLowerCase()) model.pop();
+  const base = model.join(' ');
+  const hasNoun = nounWords.length > 0 && base.toLowerCase().includes(nounWords[nounWords.length - 1].toLowerCase());
+  return ['the', base, hasNoun ? '' : nounWords.join(' ')].filter(Boolean).join(' ');
+}
+
+/** Catalogue rows that mean nothing to a buyer (ids, sellers, internal counts). */
+const JUNK_SPEC = /^(asin|upc|ean|gtin|global trade identification number|mfr part number|manufacturer part number|part number|item model number|model number|manufacturer|unit count|number of items|item package quantity|package quantity|external testing certification|best sellers rank|customer reviews|date first available|country of origin|department|is discontinued by manufacturer|generic name|included components count|import designation|specific uses for product|product dimensions per unit)\b/i;
+
+/** Listing specs minus junk rows and duplicates, most useful first (keeps rows like RAM that sit far down). */
+export function usefulSpecs(specs: string[] = []): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of specs) {
+    const s = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!s || s.length > 220) continue;
+    const key = s.split(':')[0].trim();
+    if (JUNK_SPEC.test(key) || /n[aã]o aplic[aá]vel|not applicable|^\s*-\s*$/i.test(s)) continue;
+    const norm = s.toLowerCase().replace(/[^a-z0-9]+/g, '');
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(s);
+  }
+  return out;
+}
+
+/** Everything the listing says, unabridged: what the component guard checks claims against. */
+export function fullEvidence(d: LeanProductData): string {
+  return [d.title, ...(d.bullets || []), ...(d.specs || []), d.description || '', d.reviewsSummary || '', ...(d.reviewSnippets || [])].join(' | ');
+}
+
 export function evidenceBlock(d: LeanProductData): string {
   const lines: string[] = [];
   lines.push(`PRODUCT TITLE: ${d.title}`);
-  const bullets = (d.bullets || []).map((b) => b.trim()).filter(Boolean).slice(0, 12);
+  const bullets = (d.bullets || []).map((b) => b.trim()).filter(Boolean).slice(0, 15);
   if (bullets.length) lines.push(`KEY FEATURES FROM THE LISTING:\n- ${bullets.join('\n- ')}`);
-  const specs = (d.specs || []).map((s) => s.trim()).filter(Boolean).slice(0, 25);
+  const specs = usefulSpecs(d.specs).slice(0, 50);
   if (specs.length) lines.push(`SPECIFICATIONS:\n- ${specs.join('\n- ')}`);
-  if (d.description) lines.push(`DESCRIPTION:\n${d.description.replace(/\s+/g, ' ').slice(0, 1500)}`);
+  if (d.description) lines.push(`DESCRIPTION:\n${d.description.replace(/\s+/g, ' ').slice(0, 2200)}`);
   if (d.reviewsSummary) lines.push(`WHAT BUYERS SAY (summary): ${d.reviewsSummary.slice(0, 600)}`);
   const reviews = (d.reviewSnippets || []).map((r) => r.replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 6);
   if (reviews.length) lines.push(`BUYER REVIEW SNIPPETS:\n- ${reviews.map((r) => r.slice(0, 240)).join('\n- ')}`);
@@ -96,44 +168,71 @@ function buildWriterPrompt(d: LeanProductData, targetWords: number, persona?: Ch
   const personaLine = persona?.voiceDescription
     ? `\n- Channel voice: ${persona.voiceDescription.replace(/\b\d+\s*[-–]\s*\d+\s*(?:words|minutes?|mins?)\b/gi, '').slice(0, 300)}`
     : '';
-  const featureCount = targetWords >= 800 ? '7 to 9' : '5 to 7';
-  return `You write spoken voiceover scripts for a friendly YouTube product review channel.
-Write the full script for a review of ${d.spokenName}. It will be read aloud by a narrator.
+  const { play } = productKind(d.title, d.breadcrumb);
+  const long = targetWords >= 800;
+  const hasReviews = !!(d.reviewsSummary || (d.reviewSnippets || []).length);
+  const w = (share: number) => Math.round((targetWords * share) / 5) * 5;
+  const mainFeatures = long ? '6 to 8' : '5 or 6';
+  const extras = long ? '6 to 8' : '4 to 6';
+  return `You are the scriptwriter for a fast-growing YouTube product review channel. Your scripts sell: viewers finish the video feeling they understand the product completely and that it solves a real problem in their life, so they click the link. You do it with real facts and vivid everyday benefits, never with hype or invented claims.
 
-LENGTH: about ${targetWords} words (between ${Math.round(targetWords * 0.95)} and ${Math.round(targetWords * 1.05)}). This is important — the video must run the full length, so write every section fully.
+Write the full voiceover for a review of ${d.spokenName}, a ${play.noun}. It will be read aloud by a narrator.
 
-LANGUAGE LEVEL: simple, warm, conversational words that a teenager, a parent or a grandparent can all follow. (This is about wording only; the "Who It's For" people must be specific, see below.)
-For EVERY technical term or spec, follow this pattern:
-  1) say what it is in plain words,
-  2) say what that actually means for the viewer,
-  3) give a real-life moment where it helps (for example: a video call that doesn't freeze, a long flight, a busy morning, a kid doing homework, a movie night).
-Never leave a spec unexplained. Talk about the viewer's real problems and how this product solves them.
+LENGTH: about ${targetWords} words (between ${Math.round(targetWords * 0.95)} and ${Math.round(targetWords * 1.05)}). The video must run the full length, so write every section fully.
 
-STRUCTURE — write these sections in this exact order. Put each section title alone on its own line inside double square brackets, like [[Hook]], then the spoken text below it:
-[[Hook]] exactly 3 short sentences, about 35 words in total. This decides whether people keep watching, so make every word count:
-  1) the buyer's real problem plus ONE concrete number from the data (for example "Most laptops at this size die by lunch; this one lists 19 hours.");
-  2) name ${d.spokenName} and promise the payoff: by the end they will know exactly who should buy it and who should skip it;
-  3) an open loop: tease the one drawback that matters most, which you reveal in Honest Drawbacks (for example "and there is one catch most buyers miss, I'll get to it").
+${playbookBlock(d.title, d.breadcrumb)}
+
+HOW TO EXPLAIN A FEATURE (use this rhythm, but vary the wording every time):
+  what it is in plain words, then what that means for the viewer, then a real moment in their day where they feel it.
+  Example spirit (shape only, never copy it): "It charges over [connector]. That means the same cable as your phone. So one charger in your bag covers both."
+Every spec gets translated into a benefit. Never list specs without saying why they matter.
+
+STRUCTURE: write these sections in this exact order. Put each section title alone on its own line inside double square brackets, like [[Hook]], then the spoken text below it.
+[[Hook]] (~${w(0.06)} words) exactly 3 short sentences:
+  1) the buyer's real problem or wish plus ONE striking fact or number from the data;
+  2) name ${d.spokenName} and promise the payoff (by the end they will know if it is right for them);
+  3) a curiosity line: tease the most useful detail or the one catch, which you pay off later.
   Never open with "hey guys", "welcome back", "in this video" or the channel name.
-[[Who It's For]] 3-4 specific people, one or two sentences each: who they are, the exact task or moment they use it for, and the listed spec (with its number) that makes it fit. Follow the WHO IT'S FOR rules below.
-[[Key Features]] the ${featureCount} most useful features from the data, each explained with the 3-step pattern above. Use natural transitions between them.
-[[Honest Drawbacks]] open by paying off the hook's teased catch ("Now, that catch I mentioned..."). Then 2-3 honest limitations, explained fairly, plus who should skip it. Base them on the data: either a limit the listing states, or a trade-off that follows directly from a listed spec (for example "integrated graphics, so it is not made for heavy gaming"). Do not claim the product lacks a part or feature unless the listing says so. Then one sentence that moves on to the verdict.
-[[Verdict]] a clear wrap-up: "buy it if you're…" and "skip it if you're…" naming specific people and the spec that decides it (never "students and professionals"), and how it fits into everyday life.
+[[Who It's For]] (~${w(0.12)} words) 3 specific people, one or two sentences each: who they are, the exact moment they use it, and the listed feature that makes it fit. The viewer should think "that's me".
+[[Key Features]] (~${w(long ? 0.38 : 0.36)} words) the ${mainFeatures} features buyers care about most (follow the buyer priority list above), each with the feature rhythm. Use smooth spoken transitions ("Next up", "Here's where it gets interesting", "Now, the part you'll use every day").
+[[Everything Else It Does]] (~${w(0.15)} words) a quick rapid-fire run through ${extras} more features, functions, modes, controls, compatibility notes or in-the-box items from the data that were not covered yet: one punchy benefit sentence each. This is where the viewer realises how much they get. Never repeat a feature from Key Features.
+${hasReviews ? `[[What Buyers Say]] (~${w(0.07)} words) 2 or 3 sentences paraphrasing what buyers praise most, from the review data only ("Buyers keep mentioning..."). No star ratings or counts unless the data gives them.\n` : ''}[[Honest Drawbacks]] (~${w(0.09)} words) open by paying off the hook's tease if it was a catch. Then 1 or 2 honest limits, each followed by who it won't bother or a simple workaround. Base them on the data: a limit the listing states, or a trade-off that follows directly from a listed spec. Keep it fair and short; never claim the product lacks something unless the listing says so. Never invent vague weaknesses ("power consumption", "it is heavy", "some users may") that the data does not support; if the data has no real limit, say plainly who it is not designed for instead.
+[[Verdict]] (~${w(0.11)} words) confident wrap-up: recap the 2 or 3 biggest reasons to buy in one breath, then "buy it if you're..." (specific people and the feature that decides it) and one "skip it if you're..." line. End with a line that makes the viewer picture owning it.
 [[Closing]] exactly these two sentences and nothing else:
 ${EXACT_DISCLOSURE}
 ${DEFAULT_CTA}
 
+SELLING RULES:
+- Benefits before specs. Talk about the viewer's life ("you", "your desk", "your commute"), not about the product in the abstract.
+- Use as many DIFFERENT facts from the product data as you can: features, specs, modes, materials, compatibility, accessories, what is in the box. A viewer should not need to read the listing after watching.
+- Use the "Real-life moments" for this product type; make each moment specific and visual.
+- Positive and confident: drawbacks are at most a tenth of the script. No hedging words like "decent", "okay", "fine", "not bad", "might be".
+- Answer the obvious buyer question for this product type before they ask it (setup, compatibility, comfort, durability), using the data.
+- Say the product name naturally 3 or 4 times across the script; otherwise "it".
+
 FACT RULES:
-- Use only facts from the product data below. Do not invent numbers, features, prices, ratings, awards or comparisons with other brands.
+- Use only facts from the product data below. Do not invent numbers, features, parts, prices, ratings, awards or comparisons with other brands, other models or "other chargers/laptops/speakers".
+- Keep the qualifier the data gives: "300W peak" stays "300 watts peak", "up to 10 hours" stays "up to".
+- If the data is thin, do NOT pad: never read dimensions one by one, never restate the same fact twice, never invent filler. A shorter, punchy script beats a padded one; spend the spare words on real-life moments for the facts you have.
+- If the data contradicts itself (for example a catalogue row disagrees with the title or the key features), trust the title and key features and leave the conflicting row out.
+- Skip boring catalogue details (model numbers, part numbers, manufacturer or seller names, exact box dimensions digit by digit). Mention size or weight only as a benefit ("light enough to carry in one hand at 4.8 pounds").
+- Only claim it works with a specific device, accessory or system if the data says so (for example, do not say a turntable plugs straight in unless a phono input is listed).
+- Only talk about parts and specs this product actually has according to the data. A keyboard has no RAM; a wired device has no battery; an amplifier has no app unless listed.
 - Never say a price or a dollar amount.
-- Write numbers as digits with units (for example 16GB, 4.8GHz, 17.3 inch); they are converted to speech later.
+- Write numbers as digits with units, exactly as the data gives them; they are converted to speech later.
+- Every number you say must appear in the product data. Examples in these instructions are NOT product facts.
 
 ${AUDIENCE_RULES}
 ${personaAnchorBlock(d.title, d.bullets || [], d.specs || [])}
+${studentCodingBlock(d.title, d.bullets || [], d.specs || [], d.breadcrumb)}
 
 STYLE RULES:
-- Short, clear sentences. Vary the rhythm. Speak directly to the viewer ("you").
+- Short, clear sentences, mostly 8 to 16 words. Vary the rhythm: a short punchy line after two longer ones.
+- Simple, warm words anyone can follow, from a teenager to a grandparent.
+- Speak directly to the viewer ("you"). Contractions always.
 - No markdown, no bullet points, no stage directions, no emojis. Only the section title lines and the spoken words.
+- Vary sentence length: mix short punchy lines with longer flowing ones. Never stack many 4-word sentences in a row.
+- Write for the ear: no symbols (/ ≤ ≥ × ~ + |), no codec or spec lists longer than 3 items (say "LDAC, aptX and more"), no model or chip part numbers, and no exact dimensions read as a list of numbers.
 - Avoid these words: perfect, great, solid, reliable, immersive, impressive, seamless, game changer, powerhouse, unparalleled, revolutionary, sponsored. Avoid the phrases "let's dive", "in conclusion", "when it comes to", "in terms of".${personaLine}
 
 PRODUCT DATA:
@@ -242,9 +341,51 @@ export async function writeLeanScript(
     console.log(`[LeanScript] draft ${attempt}: ${words} words, ${sections.length} sections${complete ? '' : ' (missing drawbacks/verdict)'}`);
     if (complete && words >= targetWords * 0.8) break;
   }
-  const sections = await enforceSpecificAudience(provider, ensureClosing(best || []), data);
+  const audienceFixed = await enforceSpecificAudience(provider, ensureClosing(best || []), data);
+  const sections = finalizeLeanSections(audienceFixed, data);
   const script = joinSections(sections);
   return { script, sections, wordCount: countWords(script) };
+}
+
+/**
+ * Code-only polish after writing (no AI calls):
+ *  - drops sentences that mention parts/specs the listing never mentions (RAM in a keyboard video),
+ *  - computers/monitors: keeps the students & coding moment short (max 3 sentences) and positive.
+ */
+/** Make text speakable: symbols the voice would read oddly or skip ("≤0.003%", "LDAC/aptX/AAC"). */
+export function speakableText(text: string): string {
+  return String(text || '')
+    .replace(/≤\s*/g, 'as low as ')
+    .replace(/≥\s*/g, 'over ')
+    .replace(/(^|[\s(])[–−-](\d)/g, '$1minus $2')
+    .replace(/\s*[~≈]\s*(?=\d)/g, ' about ')
+    // Slash lists: "LDAC/aptX Lossless/aptX HD/AAC" -> "LDAC, aptX Lossless and more"; "A/B" -> "A and B".
+    .replace(/\b[\w+.-]+(?:\s[A-Z][A-Za-z]{1,9})?(?:\/[\w+.-]+(?:\s[A-Z][A-Za-z]{1,9})?)+\b/g, (m) => {
+      if (/^\d+\/\d+\b/.test(m)) return m; // fractions like 1/2 are handled by speech prep
+      if (/^(?:https?|www)/i.test(m)) return m;
+      const parts = m.split('/').map((x) => x.trim()).filter(Boolean);
+      if (parts.length === 2) return parts.every((x) => /\d/.test(x)) ? parts.join(', ') : `${parts[0]} and ${parts[1]}`;
+      return `${parts[0]}, ${parts[1]} and more`;
+    })
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function finalizeLeanSections(sections: LeanScriptSection[], data: LeanProductData): LeanScriptSection[] {
+  let out = dropUngroundedComponentSentences(sections, fullEvidence(data), data.title)
+    .map((s) => (/closing/i.test(s.section) ? s : { ...s, text: speakableText(s.text) }));
+  if (detectComputingKind(data.title, data.breadcrumb)) out = trimCodingSentences(out, 3);
+  return out;
+}
+
+/** @deprecated kept for older imports; the coding moment is now handled in the prompt + finalizeLeanSections. */
+export async function enforceCodingCoverage(
+  _provider: AIProvider,
+  sections: LeanScriptSection[],
+  data: LeanProductData,
+  _allowAiRewrite = true,
+): Promise<LeanScriptSection[]> {
+  return finalizeLeanSections(sections, data);
 }
 
 const AUDIENCE_SECTIONS = /who.?it.?s.?for|who should|audience|verdict|drawback|limit|skip/i;
@@ -330,8 +471,8 @@ export async function resizeLeanScript(
   const prompt = `Here is a spoken YouTube review script for ${data.spokenName}. It is ${now} words and must become about ${targetWords} words (${longer ? 'add' : 'remove'} about ${Math.abs(targetWords - now)} words).
 
 ${longer
-    ? 'Make it longer by adding more plain-language explanation and real-life examples to the Key Features, Who It\'s For and Honest Drawbacks sections. In Who It\'s For, every person must stay specific: who they are, their exact task, and the listed spec that makes it fit (never "students, professionals, etc."). Use only facts from the product data. Do not repeat points.'
-    : 'Make it shorter by tightening wordy sentences and removing the weakest repeated points. Keep every section, keep the drawbacks and the verdict.'}
+    ? 'Make it longer by covering MORE features, functions and in-the-box items from the product data (add them to Key Features and Everything Else It Does), each with a plain benefit and a real-life moment. In Who It\'s For, every person must stay specific: who they are, their exact task, and the listed spec that makes it fit (never "students, professionals, etc."). Use only facts from the product data. Do not repeat points.'
+    : 'Make it shorter by tightening wordy sentences and removing the weakest repeated points. Keep every section, keep the drawbacks and the verdict.'}${detectComputingKind(data.title, data.breadcrumb) ? ' Keep the one short students and coding moment as it is; do not add more coding talk.' : ''}
 Keep the same section order and the [[Section]] title lines. Keep the [[Closing]] section exactly as it is. Simple words for any age group. No markdown.
 
 PRODUCT DATA:
@@ -342,7 +483,7 @@ ${marked}
 
 Return the full revised script, starting with [[Hook]].`;
   const raw = await generateText(provider, prompt, { task: 'script' });
-  const sections = await enforceSpecificAudience(provider, ensureClosing(parseSections(raw), cta), data, false);
+  const sections = finalizeLeanSections(await enforceSpecificAudience(provider, ensureClosing(parseSections(raw), cta), data, false), data);
   const script = joinSections(sections);
   const result = { script, sections, wordCount: countWords(script) };
   // A broken rewrite (dropped sections / far off) is worse than the original.

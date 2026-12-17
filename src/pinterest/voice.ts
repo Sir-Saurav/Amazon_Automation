@@ -11,6 +11,7 @@ import path from 'path';
 import crypto from 'crypto';
 import axios from 'axios';
 import { probe } from './preflight';
+import { ws } from './store';
 
 export const FEMALE_VOICES = [
   { id: 'en-US-AvaMultilingualNeural', label: 'Ava (US): warm, caring, very natural', default: true },
@@ -28,12 +29,14 @@ export async function synthLine(text: string, voice: string, cacheDir: string, p
   const clean = String(text || '').trim();
   if (!clean) return { text: clean, file: null, seconds: null };
   fs.mkdirSync(cacheDir, { recursive: true });
-  const v = FEMALE_IDS.includes(voice) ? voice : DEFAULT_VOICE;
+  // Allowed voices come from the brand workspace (BelleBliss: female only; Gadget Space: its own list).
+  const allowed = ws().voices?.length ? ws().voices! : FEMALE_IDS;
+  const v = allowed.includes(voice) ? voice : allowed[0];
   const key = crypto.createHash('sha1').update(`${v}|${clean}`).digest('hex').slice(0, 16);
   const file = path.join(cacheDir, `vo_${key}.mp3`);
   if (!fs.existsSync(file) || fs.statSync(file).size < 2000) {
     const r = await axios.post(`http://127.0.0.1:${port}/api/tts`, {
-      text: clean, voice: v, fallbackVoices: [v, ...FEMALE_IDS.filter((x) => x !== v)],
+      text: clean, voice: v, fallbackVoices: [v, ...allowed.filter((x) => x !== v)],
     }, { responseType: 'arraybuffer', timeout: 180_000, validateStatus: () => true });
     if (r.status !== 200) {
       let msg = `HTTP ${r.status}`;

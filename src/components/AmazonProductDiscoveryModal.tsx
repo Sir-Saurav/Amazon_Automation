@@ -676,7 +676,7 @@ export default function AmazonProductDiscoveryModal({
         dups.forEach(a => next.add(a));
         return next;
       });
-      // Start the 15-day cooldown only for products that were really added.
+      // Start the 20-day cooldown only for products that were really added.
       if (recordItems.length > 0) {
         fetch('/api/amazon/record-use', {
           method: 'POST',
@@ -971,14 +971,14 @@ export default function AmazonProductDiscoveryModal({
           </div>
 
           <div className="flex items-center gap-2">
-            {/* 15-Day Anti-Repeat Cooldown Pill */}
+            {/* 20-Day Anti-Repeat Cooldown Pill */}
             <div
               className="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-950/50 border border-emerald-500/30 text-emerald-300 text-xs shadow-sm"
-              title="Anti-Repetition Engine guarantees no product will be repeated within 15 days of being shown or uploaded"
+              title="Products you added to a video (or that were uploaded) are hidden for 20 days. Products that were only shown are never hidden."
             >
               <ShieldCheck size={14} className="text-emerald-400 shrink-0" />
               <span className="font-semibold text-[11px]">
-                15-Day Cooldown: <strong className="text-emerald-300 font-mono">{cooldownStats?.totalInCooldown || 0} Excluded</strong>
+                {cooldownStats?.cooldownPeriodDays || 20}-Day Cooldown: <strong className="text-emerald-300 font-mono">{cooldownStats?.totalInCooldown || 0} Excluded</strong>
               </span>
             </div>
 

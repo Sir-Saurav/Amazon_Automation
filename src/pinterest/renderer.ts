@@ -10,7 +10,7 @@ import axios from 'axios';
 import ffmpegStatic from 'ffmpeg-static';
 import type { Browser } from 'playwright';
 import type { RenderImage } from './templates';
-import { MUSIC_DIR } from './store';
+import { wsMusicDir } from './store';
 import { musicBed } from './musicBed';
 
 const FFMPEG = (ffmpegStatic as unknown as string) || 'ffmpeg';
@@ -134,6 +134,7 @@ export async function loadImages(urls: string[], max = 7): Promise<RenderImage[]
 
 function pickMusic(seed: number, bed = false): string | null {
   try {
+    const MUSIC_DIR = wsMusicDir(); // the active brand's music folder
     let files: string[] = [];
     try { files = fs.readdirSync(MUSIC_DIR).filter((f) => /\.(mp3|m4a|wav|aac|ogg)$/i.test(f)).sort(); } catch { /* no folder */ }
     if (!files.length) return bed ? musicBed(seed) : null;

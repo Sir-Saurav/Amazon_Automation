@@ -143,7 +143,9 @@ if (!fs.existsSync(DATA_DIR)) {
 const DISCOVERY_HISTORY_FILE = path.join(DATA_DIR, 'discovery_history.json');
 const UPLOADED_HISTORY_FILE = path.resolve(process.cwd(), 'uploaded_history.json');
 
-const FIFTEEN_DAYS_MS = 15 * 24 * 60 * 60 * 1000;
+/** Products added to a video (or uploaded) are hidden from discovery for this long. Being SHOWN never starts or extends it. */
+export const PRODUCT_COOLDOWN_DAYS = 20;
+const FIFTEEN_DAYS_MS = PRODUCT_COOLDOWN_DAYS * 24 * 60 * 60 * 1000; // name kept; value is 20 days
 
 export interface DiscoveryHistoryEntry {
   asin: string;
@@ -230,10 +232,8 @@ export function isAsinOn15DayCooldown(asin: string): boolean {
   const entry = store.products[cleanAsin];
   if (entry) {
     // If the product was added to a batch/project/single, strictly lock it for 15 days
+    // Only real use counts (added to a group/single video). Merely showing it never locks it.
     if (entry.lastUsedAt && (now - entry.lastUsedAt < FIFTEEN_DAYS_MS)) {
-      return true;
-    }
-    if (entry.action !== 'shown' && (now - entry.lastDiscoveredAt < FIFTEEN_DAYS_MS)) {
       return true;
     }
   }
@@ -265,7 +265,7 @@ export function isAsinOn15DayCooldown(asin: string): boolean {
 
 /**
  * Marks products as discovered/shown or used (added to single/batch).
- * Starts or refreshes their 15-day cooldown.
+ * Only 'added_*' (real use) starts the 20-day cooldown; 'shown' just records the product.
  */
 export function recordDiscoveryItems(
   items: Array<{ asin: string; title?: string }>,
@@ -284,7 +284,7 @@ export function recordDiscoveryItems(
       asin: cleanAsin,
       title: item.title || existing?.title || 'Trending Product',
       lastDiscoveredAt: now,
-      lastUsedAt: action !== 'shown' ? now : (existing?.lastUsedAt || undefined),
+      lastUsedAt: action !== 'shown' ? now : (existing?.lastUsedAt || undefined), // shown: keep the real-use date
       action: action !== 'shown' ? action : (existing?.action || 'shown'),
     };
   }
@@ -306,8 +306,6 @@ export function getDiscoveryCooldownStats(): {
 
   for (const entry of Object.values(store.products)) {
     if (entry.lastUsedAt && now - entry.lastUsedAt < FIFTEEN_DAYS_MS) {
-      uniqueCooldownAsins.add(entry.asin);
-    } else if (entry.action !== 'shown' && now - entry.lastDiscoveredAt < FIFTEEN_DAYS_MS) {
       uniqueCooldownAsins.add(entry.asin);
     }
   }
@@ -332,7 +330,7 @@ export function getDiscoveryCooldownStats(): {
   return {
     totalInCooldown: uniqueCooldownAsins.size,
     lastDailyRefresh: store.lastDailyRefresh || getTodayKey(),
-    cooldownPeriodDays: 15,
+    cooldownPeriodDays: PRODUCT_COOLDOWN_DAYS,
   };
 }
 
@@ -1363,14 +1361,14 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
   return result;
 }
 
-/** ASINs used in a video or uploaded in the last 15 days (read once per search, not per product). */
+/** ASINs used in a video or uploaded in the last 20 days (read once per search, not per product). */
 function buildCooldownSet(): Set<string> {
   const set = new Set<string>();
   const now = Date.now();
   try {
     const store = loadDiscoveryHistory();
     for (const e of Object.values(store.products)) {
-      if ((e.lastUsedAt && now - e.lastUsedAt < FIFTEEN_DAYS_MS) || (e.action !== 'shown' && now - e.lastDiscoveredAt < FIFTEEN_DAYS_MS)) set.add(e.asin.toUpperCase());
+      if (e.lastUsedAt && now - e.lastUsedAt < FIFTEEN_DAYS_MS) set.add(e.asin.toUpperCase());
     }
   } catch (_) {}
   try {

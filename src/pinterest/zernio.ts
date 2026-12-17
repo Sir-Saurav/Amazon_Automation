@@ -21,17 +21,18 @@
 import fs from 'fs';
 import path from 'path';
 import axios from 'axios';
-import { PIN_ROOT, readJson, writeJson } from './store';
+import { readJson, writeJson, wsFile, ws } from './store';
 
 const BASE = process.env.ZERNIO_BASE_URL || 'https://zernio.com/api/v1'; // override only for tests
-const CONF_FILE = path.join(PIN_ROOT, 'zernio.json');
 const MAX_REQ_PER_MIN = 40;
 
 export interface ZernioConf { accountId?: string; username?: string; displayName?: string; connectedAt?: string }
 
-export function loadZernio(): ZernioConf { return readJson<ZernioConf>(CONF_FILE, {}); }
-export function saveZernio(c: ZernioConf): void { writeJson(CONF_FILE, c); }
-export function zernioKey(): string { return (process.env.ZERNIO_API_KEY || '').trim(); }
+// Each brand workspace has its own Zernio login → its own API key (.env) and account file.
+export function loadZernio(): ZernioConf { return readJson<ZernioConf>(wsFile('zernio.json'), {}); }
+export function saveZernio(c: ZernioConf): void { writeJson(wsFile('zernio.json'), c); }
+export function zernioKeyEnv(): string { return ws().zernioKeyEnv; }
+export function zernioKey(): string { return (process.env[ws().zernioKeyEnv] || '').trim(); }
 export function zernioReady(): boolean { return !!zernioKey() && !!loadZernio().accountId; }
 
 export type ErrorCategory = 'auth_expired' | 'user_content' | 'user_abuse' | 'account_issue' | 'platform_rejected' | 'platform_error'
@@ -54,8 +55,11 @@ export class ZernioError extends Error {
 }
 
 // ── request pacing (sliding window) ──────────────────────────────────────────────────────────
-const stamps: number[] = [];
-async function pace(): Promise<void> {
+// One window per API key: each Zernio team has its own request limit.
+const stampsByKey = new Map<string, number[]>();
+async function pace(key: string): Promise<void> {
+  if (!stampsByKey.has(key)) stampsByKey.set(key, []);
+  const stamps = stampsByKey.get(key)!;
   for (;;) {
     const now = Date.now();
     while (stamps.length && now - stamps[0] > 60_000) stamps.shift();
@@ -86,10 +90,10 @@ function toError(e: any, method: string, p: string): ZernioError {
 
 async function z<T = any>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', p: string, body?: unknown, params?: Record<string, any>, idem?: string): Promise<{ data: T; status: number }> {
   const key = zernioKey();
-  if (!key) throw new ZernioError('ZERNIO_API_KEY is missing. Paste your Zernio API key in Connect & brand.', { category: 'auth_expired' });
+  if (!key) throw new ZernioError(`${ws().zernioKeyEnv} is missing. Paste the ${ws().label} Zernio API key in Connect & brand.`, { category: 'auth_expired' });
   let last: ZernioError | null = null;
   for (let attempt = 0; attempt < 4; attempt++) {
-    await pace();
+    await pace(key);
     try {
       const r = await axios.request({
         method, url: `${BASE}${p}`, data: body, params, timeout: 90_000,
@@ -151,7 +155,7 @@ export async function listBoards(accountId: string): Promise<{ id: string; name:
 }
 
 export async function createBoard(accountId: string, name: string, description: string): Promise<{ id: string; name: string }> {
-  const { data } = await z<any>('POST', `/accounts/${accountId}/pinterest-boards`, { name, description: description.slice(0, 500), privacy: 'PUBLIC' }, undefined, `bellebliss-board-${accountId}-${name}`);
+  const { data } = await z<any>('POST', `/accounts/${accountId}/pinterest-boards`, { name, description: description.slice(0, 500), privacy: 'PUBLIC' }, undefined, `${ws().tag}-board-${accountId}-${name}`);
   return data.board || data;
 }
 
@@ -220,12 +224,12 @@ export async function createPinPost(p: ZPinInput): Promise<ZPostState> {
     mediaItems: [{ type: p.kind, url: mediaUrl, ...(p.kind === 'image' ? { altText: p.altText.slice(0, 500) } : {}) }],
     platforms: [{ platform: 'pinterest', accountId: conf.accountId, platformSpecificData: psd }],
     timezone: p.timezone,
-    tags: ['bellebliss'],
+    tags: [ws().tag],
   };
   if (p.scheduledFor && new Date(p.scheduledFor).getTime() > Date.now() + 2 * 60_000) body.scheduledFor = p.scheduledFor;
   else body.publishNow = true;
   try {
-    const { data, status } = await z<any>('POST', '/posts', body, undefined, `bellebliss-${p.queueId}-a${p.attempt}`);
+    const { data, status } = await z<any>('POST', '/posts', body, undefined, `${ws().tag}-${p.queueId}-a${p.attempt}`);
     const st = stateOf(data.post || data);
     // 207 = created, but Pinterest rejected it right away (publishNow). Surface as a failure with its category.
     if (status === 207 || st.status === 'failed' || st.platformStatus === 'failed') {
@@ -303,7 +307,7 @@ export async function listYoutubePlaylists(accountId: string): Promise<{ id: str
 }
 
 export async function createYoutubePlaylist(accountId: string, title: string, description: string): Promise<{ id: string; title: string }> {
-  const { data } = await z<any>('POST', `/accounts/${accountId}/youtube-playlists`, { title: title.slice(0, 150), description: description.slice(0, 5000), privacy: 'public' }, undefined, `bellebliss-yt-pl-${accountId}-${title}`);
+  const { data } = await z<any>('POST', `/accounts/${accountId}/youtube-playlists`, { title: title.slice(0, 150), description: description.slice(0, 5000), privacy: 'public' }, undefined, `${ws().tag}-yt-pl-${accountId}-${title}`);
   const p = data.playlist || data;
   return { id: p.id || p.playlistId || p._id, title: p.title || title };
 }
@@ -339,7 +343,7 @@ export async function createYoutubePost(p: ZYoutubeInput): Promise<ZPostState> {
   if (p.scheduledFor && new Date(p.scheduledFor).getTime() > Date.now() + 2 * 60_000) body.scheduledFor = p.scheduledFor;
   else body.publishNow = true;
   try {
-    const { data, status } = await z<any>('POST', '/posts', body, undefined, `bellebliss-yt-${p.queueId}-a${p.attempt}`);
+    const { data, status } = await z<any>('POST', '/posts', body, undefined, `${ws().tag}-yt-${p.queueId}-a${p.attempt}`);
     const st = stateOf(data.post || data, 'youtube');
     if (status === 207 || st.status === 'failed' || st.platformStatus === 'failed') {
       throw new ZernioError(`YouTube rejected the Short: ${st.error || data.error || 'publishing failed'}`, { category: st.errorCategory || 'unknown', postId: st.postId, status });

@@ -509,6 +509,9 @@ export function youtubeCategoryFor(videoType: 'review' | 'guide' | 'comparison' 
   return videoType === 'review' ? '28' : '26';
 }
 
+/** Products routed per channel in this browser session (spreads "All Channels" batches before upload counts refresh). */
+const routedThisSession = new Map<string, number>();
+
 // ─── ROUTING FUNCTION: Route product to eligible channels ─────────────────────
 export function routeProductToChannels(
   productTitle: string,
@@ -516,7 +519,7 @@ export function routeProductToChannels(
   availableChannels: { id: string; name: string; paused?: boolean }[],
   options: {
     explicitChannel?: boolean;
-    /** Channel filters; when given, routing follows them strictly (explicit picks are re-routed). */
+    /** Channel filters: guidance only (a picked channel always wins; ties/no match go to the least-used channel). */
     filters?: ChannelFilterMap;
     /** All channels (for re-routing an explicitly picked channel to the product's real channel). */
     allChannels?: { id: string; name: string; paused?: boolean }[];
@@ -526,26 +529,37 @@ export function routeProductToChannels(
 ): { eligibleChannels: { id: string; name: string; persona: ChannelPersona }[]; skippedSummary: { channelId: string; reason: string }[] } {
   const skippedSummary: { channelId: string; reason: string }[] = [];
 
-  // Channel filters (productFilter.ts): one product -> the one channel whose filter accepts it.
+  // Channel filters are GUIDANCE, not rules (user decision 2026-11-22):
+  //  - a channel the user picked always gets the video, whatever the product type (a mismatch is only noted);
+  //  - "All Channels": the filter suggests the channel; when several or none match, the product goes to the
+  //    least-used active channel, so products are spread out and never pile onto the first channel.
   if (options.filters) {
     const pool = (options.allChannels || availableChannels).filter(ch => !ch.paused && FOCUS_CHANNEL_IDS.includes(ch.id));
     const ids = FOCUS_CHANNEL_IDS.filter(id => pool.some(c => c.id === id));
     const r = designatedChannel({ title: productTitle, price: scrapeData?.price, breadcrumb: scrapeData?.breadcrumb }, options.filters, ids);
+    const asResult = (ch: { id: string; name: string }) => {
+      routedThisSession.set(ch.id, (routedThisSession.get(ch.id) || 0) + 1);
+      return { eligibleChannels: [{ id: ch.id, name: ch.name, persona: CHANNEL_PERSONAS[ch.id] || CHANNEL_PERSONAS['gadget-verse'] }], skippedSummary };
+    };
     const chosen = options.explicitChannel ? availableChannels[0] : undefined;
-    // Saving locally (no upload): keep the chosen channel's persona, only note a mismatch.
-    if (chosen && options.strict === false) {
-      if (r.channelId !== chosen.id) skippedSummary.push({ channelId: chosen.id, reason: `Note: filter says ${r.channelId || 'no channel'} (${r.reason}); kept ${chosen.name} because the video is only saved locally.` });
-      return { eligibleChannels: [{ id: chosen.id, name: chosen.name, persona: CHANNEL_PERSONAS[chosen.id] || CHANNEL_PERSONAS['gadget-verse'] }], skippedSummary };
+    if (chosen) {
+      if (r.channelId !== chosen.id) skippedSummary.push({ channelId: chosen.id, reason: `Note: the filters suggest ${r.channelId || (r.accepting.length > 1 ? r.accepting.join(' / ') : 'no channel')} for this product; uploading to ${chosen.name} because you picked it.` });
+      return asResult(chosen);
     }
-    if (!r.channelId) {
-      skippedSummary.push({ channelId: chosen?.id || '-', reason: `Not uploaded anywhere: ${r.reason}` });
+    const load = (id: string) => {
+      const c: any = pool.find(x => x.id === id) || {};
+      return (Number(c.uploadsLong24h) || 0) + (Number(c.uploadsShort24h) || 0) + (routedThisSession.get(id) || 0);
+    };
+    const leastUsed = (cands: string[]) => [...cands].sort((x, y) => load(x) - load(y) || ids.indexOf(x) - ids.indexOf(y))[0];
+    const candidates = r.accepting.length > 0 ? r.accepting.filter(id => ids.includes(id)) : ids;
+    const pick = leastUsed(candidates.length > 0 ? candidates : ids);
+    const target = pool.find(c => c.id === pick);
+    if (!target) {
+      skippedSummary.push({ channelId: '-', reason: 'Not uploaded: no active channel.' });
       return { eligibleChannels: [], skippedSummary };
     }
-    const target = pool.find(c => c.id === r.channelId)!;
-    if (chosen && chosen.id !== target.id) {
-      skippedSummary.push({ channelId: chosen.id, reason: `Moved from ${chosen.name} to ${target.name}: ${r.reason}` });
-    }
-    return { eligibleChannels: [{ id: target.id, name: target.name, persona: CHANNEL_PERSONAS[target.id] || CHANNEL_PERSONAS['gadget-verse'] }], skippedSummary };
+    if (r.accepting.length !== 1) skippedSummary.push({ channelId: target.id, reason: r.accepting.length > 1 ? `Several channels' filters fit (${r.accepting.join(', ')}); picked the least-used one: ${target.name}.` : `No filter matched (${r.reason}); picked the least-used channel: ${target.name}.` });
+    return asResult(target);
   }
 
   const price = parsePrice(scrapeData?.price);

@@ -442,11 +442,24 @@ export function captionZoneTop(W: number, H: number): number {
 
 const cleanCaptionWord = (w: string) => w.replace(/[“”"]/g, '').replace(/\s+/g, '');
 
+/**
+ * How far burned-in subtitles trail the voice, in seconds (long videos AND Shorts).
+ * Default 0.4 s (the 3.5 s delay tried on 2026-11-28 made sync worse and was removed).
+ * Tune without code via VITE_CAPTION_DELAY_SEC in .env (browser) or CAPTION_DELAY_SEC (Node).
+ */
+export const CAPTION_DELAY_SEC: number = (() => {
+  let raw: string | undefined;
+  try { raw = (import.meta as any).env?.VITE_CAPTION_DELAY_SEC; } catch { /* not in Vite */ }
+  if (raw === undefined && typeof process !== 'undefined') raw = process.env?.CAPTION_DELAY_SEC || process.env?.VITE_CAPTION_DELAY_SEC;
+  const n = Number(raw);
+  return Number.isFinite(n) && raw !== undefined && String(raw).trim() !== '' ? Math.max(0, Math.min(8, n)) : 0.4;
+})();
+
 export function drawLongformCaptions(ctx: CanvasRenderingContext2D, W: number, H: number, tl: LongformTimeline, tVoice: number, accent: string, holdBefore?: number): void {
   if (!tl.captions) return;
-  // Captions lead the voice by 0.1 s: measured alignment lands ~0.15 s late on average, and text
-  // appearing a hair before the word is heard reads as "in sync" (after it reads as lagging).
-  const t = tVoice + 0.1;
+  // Captions trail the voice by CAPTION_DELAY_SEC (2026-11-22: they ran ahead of the audio, so the
+  // text now waits for the voice instead of leading it).
+  const t = tVoice - CAPTION_DELAY_SEC;
   const si = sentenceAt(tl, t);
   if (si < 0) return;
   const sent = tl.sentences[si];

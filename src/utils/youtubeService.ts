@@ -135,6 +135,17 @@ export async function saveChannelCredentials(channelId: string, payload: { clien
   return Boolean(data.success);
 }
 
+/** Would uploading this product to this channel repeat an earlier upload (20-day rule)? Checked before rendering. */
+export async function checkProductRepeat(channelId: string, asinOrUrl: string, kind: 'long' | 'short' = 'long'): Promise<{ repeat: boolean; message?: string; channelName?: string; freeOn?: string }> {
+  try {
+    const isAsin = /^[A-Z0-9]{10}$/i.test(asinOrUrl.trim());
+    const qs = new URLSearchParams({ channelId, kind, ...(isAsin ? { asin: asinOrUrl.trim() } : { url: asinOrUrl }) });
+    const res = await fetch(`/api/youtube/product-repeat?${qs.toString()}`);
+    if (res.ok) return await res.json();
+  } catch (_) {}
+  return { repeat: false }; // server unreachable: the upload step still enforces the rule
+}
+
 /** Channel product filters (falls back to the built-in defaults if the server is unreachable). */
 export async function fetchChannelFilters(): Promise<ChannelFilterMap> {
   try {

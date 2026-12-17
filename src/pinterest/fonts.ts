@@ -18,11 +18,24 @@ let memo: string | null = null;
 
 export async function getFontCss(): Promise<string> {
   if (memo) return memo;
+  const css = await fetchFontCss(CACHE, CSS_URL);
+  if (css !== FALLBACK_CSS) memo = css; // retry the download next time if it failed
+  return css;
+}
+
+const memoBy = new Map<string, string>();
+/** Gadget Space type: Space Grotesk (display), Inter (text), JetBrains Mono (spec labels). All OFL. */
+export async function getTechFontCss(): Promise<string> {
+  const url = 'https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;700&display=block';
+  if (memoBy.has(url)) return memoBy.get(url)!;
+  const css = await fetchFontCss(path.join(PIN_ROOT, 'fonts_tech_v1.css'), url);
+  if (css !== FALLBACK_CSS) memoBy.set(url, css);
+  return css;
+}
+
+async function fetchFontCss(CACHE: string, CSS_URL: string): Promise<string> {
   try {
-    if (fs.existsSync(CACHE) && fs.statSync(CACHE).size > 10_000) {
-      memo = fs.readFileSync(CACHE, 'utf8');
-      return memo;
-    }
+    if (fs.existsSync(CACHE) && fs.statSync(CACHE).size > 10_000) return fs.readFileSync(CACHE, 'utf8');
   } catch { /* re-download */ }
   try {
     const css: string = (await axios.get(CSS_URL, { headers: { 'User-Agent': UA }, timeout: 15000 })).data;
@@ -37,7 +50,6 @@ export async function getFontCss(): Promise<string> {
     }
     if (out.length > 10_000) {
       fs.writeFileSync(CACHE, out);
-      memo = out;
       return out;
     }
   } catch (e: any) {

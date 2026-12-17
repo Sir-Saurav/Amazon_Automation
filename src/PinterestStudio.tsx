@@ -27,10 +27,16 @@ interface Status {
 }
 interface Job { id: string; status: 'running' | 'done' | 'error'; step: string; pct: number; log: string[]; packId?: string; error?: string }
 
-const fileUrl = (rel?: string | null, download = false) => (rel ? `/api/pinterest/file?p=${encodeURIComponent(rel)}${download ? '&download=1' : ''}` : '');
+// Two Pinterest accounts share this studio: BelleBliss (fashion, /api/pinterest) and Gadget Space (tech, /api/gadget-pins).
+type BrandKey = 'bellebliss' | 'gadgetspace';
+let BRAND: BrandKey = 'bellebliss';
+const isGadget = () => BRAND === 'gadgetspace';
+const apiBase = () => (isGadget() ? '/api/gadget-pins' : '/api/pinterest');
+const fileUrl = (rel?: string | null, download = false) => (rel ? `${apiBase()}/file?p=${encodeURIComponent(rel)}${download ? '&download=1' : ''}` : '');
 
 async function api<T = any>(url: string, opts: RequestInit & { json?: unknown } = {}): Promise<T> {
   const { json, ...rest } = opts;
+  if (url.startsWith('/api/pinterest/')) url = apiBase() + url.slice('/api/pinterest'.length);
   const r = await fetch(url, { ...rest, headers: { 'Content-Type': 'application/json', ...(rest.headers || {}) }, body: json !== undefined ? JSON.stringify(json) : rest.body });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data?.error || `HTTP ${r.status}`);
@@ -52,7 +58,30 @@ function fmtWhen(iso: string) {
   return `${local} (${et} ET)`;
 }
 
+const BRANDS: { key: BrandKey; label: string; sub: string }[] = [
+  { key: 'bellebliss', label: 'BelleBliss Fashions', sub: "Women's fashion" },
+  { key: 'gadgetspace', label: 'Gadget Space', sub: 'Tech & gadgets' },
+];
+
 export default function PinterestStudio() {
+  const [brand, setBrand] = useState<BrandKey>(() => (typeof localStorage !== 'undefined' && localStorage.getItem('pinterestBrand') === 'gadgetspace' ? 'gadgetspace' : 'bellebliss'));
+  BRAND = brand;
+  const pick = (b: BrandKey) => { BRAND = b; localStorage.setItem('pinterestBrand', b); setBrand(b); };
+  return (
+    <div>
+      <div className="max-w-6xl mx-auto px-4 pt-6 flex gap-2">
+        {BRANDS.map((b) => (
+          <button key={b.key} onClick={() => pick(b.key)} className={`px-4 py-2 rounded-xl border text-sm text-left ${brand === b.key ? (b.key === 'gadgetspace' ? 'border-cyan-400/60 bg-cyan-500/10 text-cyan-100' : 'border-rose-400/60 bg-rose-500/10 text-rose-100') : 'border-white/10 text-zinc-400 hover:text-white'}`}>
+            <div className="font-medium">{b.label}</div><div className="text-[11px] opacity-70">{b.sub}</div>
+          </button>
+        ))}
+      </div>
+      <StudioInner key={brand} />
+    </div>
+  );
+}
+
+function StudioInner() {
   const [tab, setTab] = useState<Tab>('create');
   const [status, setStatus] = useState<Status | null>(null);
   const [packs, setPacks] = useState<Pack[]>([]);
@@ -92,7 +121,7 @@ export default function PinterestStudio() {
     { key: 'create', label: 'Create', icon: <Wand2 size={15} /> },
     { key: 'library', label: 'Library', icon: <ImageIcon size={15} />, badge: packs.length },
     { key: 'queue', label: 'Schedule', icon: <Calendar size={15} />, badge: status?.queue.scheduled },
-    { key: 'youtube', label: 'YouTube Shorts', icon: <Youtube size={15} /> },
+    ...(isGadget() ? [] : [{ key: 'youtube' as Tab, label: 'YouTube Shorts', icon: <Youtube size={15} /> }]),
     { key: 'discover', label: 'Find products', icon: <Search size={15} /> },
     { key: 'brand', label: 'Connect & brand', icon: <Palette size={15} /> },
     { key: 'insights', label: 'Insights', icon: <BarChart3 size={15} /> },
@@ -103,8 +132,11 @@ export default function PinterestStudio() {
       <div className="flex flex-wrap items-end justify-between gap-4 mb-6">
         <div>
           <div className="text-[11px] tracking-[0.35em] uppercase text-rose-300/80 font-medium">Pinterest studio</div>
-          <h2 className="text-3xl font-semibold tracking-tight" style={{ fontFamily: 'Georgia, serif' }}>BelleBliss <span className="italic text-rose-300">Fashions</span></h2>
-          <p className="text-sm text-zinc-400 mt-1">Editorial video &amp; image pins for women's fashion, written from the real listing, scheduled at the best times.</p>
+          {isGadget()
+            ? <><h2 className="text-3xl font-semibold tracking-tight">Gadget <span className="text-cyan-300">Space</span></h2>
+              <p className="text-sm text-zinc-400 mt-1">Studio-cut tech pins (video + image) with real specs from the listing, SEO titles per board, scheduled at the best times.</p></>
+            : <><h2 className="text-3xl font-semibold tracking-tight" style={{ fontFamily: 'Georgia, serif' }}>BelleBliss <span className="italic text-rose-300">Fashions</span></h2>
+              <p className="text-sm text-zinc-400 mt-1">Editorial video &amp; image pins for women's fashion, written from the real listing, scheduled at the best times.</p></>}
         </div>
         {status && (
           <div className="flex items-center gap-2 text-xs">
@@ -177,7 +209,7 @@ function CreateTab({ status, onCreate }: { status: Status; onCreate: (url: strin
     <div className="grid lg:grid-cols-[1.4fr_1fr] gap-6">
       <div className={`${card} p-6 space-y-5`}>
         <div>
-          <label className="text-sm font-medium">Amazon fashion links</label>
+          <label className="text-sm font-medium">{isGadget() ? 'Amazon tech product links' : 'Amazon fashion links'}</label>
           <p className="text-xs text-zinc-500 mb-2">One per line. Each product becomes several fresh pins (different design, title and board each).</p>
           <textarea className={`${input} h-28 font-mono`} placeholder="https://www.amazon.com/dp/B0..." value={urls} onChange={(e) => setUrls(e.target.value)} />
         </div>
@@ -413,8 +445,8 @@ function PackEditor({ status, pack, refresh, setError, setNotice, setJobs }: { s
       <div className={`${card} p-5 text-sm`}>
         <div className="grid md:grid-cols-3 gap-4">
           <div><div className="text-xs text-zinc-500 mb-1">Hooks</div>{pack.hooks.map((h, i) => <div key={i} className="italic" style={{ fontFamily: 'Georgia, serif' }}>“{h}”</div>)}</div>
-          <div><div className="text-xs text-zinc-500 mb-1">Detail overlays</div>{pack.details.map((d, i) => <div key={i}><b>{d.headline}</b> — <span className="text-zinc-400">{d.sub}</span> <span className="text-[10px] text-zinc-600">{d.factIds.join(',')}</span></div>)}</div>
-          <div><div className="text-xs text-zinc-500 mb-1">Styling</div>{pack.styling.map((s, i) => <div key={i}><b>{s.occasion}</b>: <span className="text-zinc-400">{s.line}</span></div>)}</div>
+          <div><div className="text-xs text-zinc-500 mb-1">{isGadget() ? 'Feature cards' : 'Detail overlays'}</div>{pack.details.map((d, i) => <div key={i}><b>{d.headline}</b> — <span className="text-zinc-400">{d.sub}</span> <span className="text-[10px] text-zinc-600">{d.factIds.join(',')}</span></div>)}</div>
+          <div><div className="text-xs text-zinc-500 mb-1">{isGadget() ? 'Who it suits' : 'Styling'}</div>{(pack.styling || []).map((s, i) => <div key={i}><b>{s.occasion}</b>: <span className="text-zinc-400">{s.line}</span></div>)}</div>
         </div>
         <button className="text-xs text-rose-300 mt-3" onClick={() => setShowFacts(!showFacts)}>{showFacts ? 'Hide' : 'Show'} verified fact list ({pack.facts.length})</button>
         {showFacts && <ul className="mt-2 text-xs text-zinc-400 space-y-1">{pack.facts.map((f) => <li key={f.id}><span className="text-zinc-600">{f.id} [{f.kind}]</span> {f.text}</li>)}</ul>}
@@ -730,7 +762,7 @@ function DiscoverTab({ status, onCreate, setError, setNotice }: { status: Status
     <div className="space-y-5">
       <div className={`${card} p-5 space-y-3`}>
         <div className="flex gap-2">
-          <input className={input} placeholder="e.g. women satin midi dress" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && run(q)} />
+          <input className={input} placeholder={isGadget() ? 'e.g. magnetic wireless charger' : 'e.g. women satin midi dress'} value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && run(q)} />
           <button className={btnRose} onClick={() => run(q || undefined)} disabled={loading}>{loading ? <Loader2 size={15} className="animate-spin" /> : <Search size={15} />} Search</button>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -804,7 +836,7 @@ function BrandTab({ status, refresh, setError, setNotice }: { status: Status; re
             <a className={`${btnGhost} text-xs`} href="https://zernio.com" target="_blank" rel="noreferrer"><ExternalLink size={13} /> Open zernio.com</a>
           </div>
           <div className="space-y-2">
-            <div className="text-xs text-zinc-500">2. In Zernio → API keys, create a key and paste it here.</div>
+            <div className="text-xs text-zinc-500">2. In Zernio → API keys, create a key and paste it here.{isGadget() && <> Use the Zernio login that owns <b>Gadget Space</b> (a different workspace from BelleBliss); saved as <code>{(z as any).keyEnv}</code>.</>}</div>
             {z.hasKey && <div className="text-xs text-emerald-300">Key saved ✓</div>}
             <div className="flex gap-2">
               <input className={input} type="password" placeholder={z.hasKey ? 'Replace key…' : 'Zernio API key'} value={zKey} onChange={(e) => setZKey(e.target.value)} />
@@ -813,7 +845,7 @@ function BrandTab({ status, refresh, setError, setNotice }: { status: Status; re
           </div>
           <div className="space-y-2">
             <div className="text-xs text-zinc-500">3. Pick the Pinterest account, then create the brand boards.</div>
-            {z.accountId ? <div className="text-xs text-emerald-300">Posting as @{z.username || z.displayName || z.accountId} ✓</div> : null}
+            {z.accountId ? <div className="text-xs text-emerald-300">{z.hasKey ? 'Posting as' : 'Will post as'} @{z.username || z.displayName || z.accountId} ✓</div> : null}
             <div className="flex flex-wrap gap-2">
               <button className={btnGhost} disabled={busy || !z.hasKey} onClick={loadZAccounts}>Find my Pinterest account</button>
               {zAccounts.length > 1 && (
@@ -822,15 +854,15 @@ function BrandTab({ status, refresh, setError, setNotice }: { status: Status; re
                   {zAccounts.map((a) => <option key={a._id} value={a._id}>@{a.username || a.displayName || a._id}</option>)}
                 </select>
               )}
-              <button className={btnRose} disabled={busy || status.publisher !== 'zernio' || !z.accountId} onClick={() => run(() => api('/api/pinterest/boards/setup', { method: 'POST', json: {} }), 'All BelleBliss boards are ready on Pinterest.')}>Create all brand boards</button>
+              <button className={btnRose} disabled={busy || status.publisher !== 'zernio' || !z.accountId} onClick={() => run(() => api('/api/pinterest/boards/setup', { method: 'POST', json: {} }), `All ${isGadget() ? 'Gadget Space' : 'BelleBliss'} boards are ready on Pinterest.`)}>Create all brand boards</button>
             </div>
           </div>
         </div>
         <p className="text-[11px] text-zinc-500">Zernio has no "save pin to another board" call, so the extra board saves are skipped with Zernio. Each design still goes to its own board.</p>
       </div>
 
-      <div className="lg:col-span-2"><button className="text-xs text-zinc-500 hover:text-zinc-300" onClick={() => setShowDirect(!showDirect)}>{showDirect ? '▾' : '▸'} Advanced: direct Pinterest API (needs Pinterest developer approval)</button></div>
-      {showDirect && <div className={`${card} p-5 space-y-4`}>
+      {!isGadget() && <div className="lg:col-span-2"><button className="text-xs text-zinc-500 hover:text-zinc-300" onClick={() => setShowDirect(!showDirect)}>{showDirect ? '▾' : '▸'} Advanced: direct Pinterest API (needs Pinterest developer approval)</button></div>}
+      {showDirect && !isGadget() && <div className={`${card} p-5 space-y-4`}>
         <div className="text-sm font-medium flex items-center gap-2"><Link2 size={15} /> Direct Pinterest API
           {status.publisher === 'pinterest' ? <span className="ml-auto text-xs text-emerald-300">Active publisher</span>
             : <button className={`${btnGhost} ml-auto !py-1 text-xs`} disabled={!status.connected} onClick={() => run(() => api('/api/pinterest/settings', { method: 'POST', json: { publisher: 'pinterest' } }), 'Direct Pinterest API is now the publisher.')}>Use direct API</button>}
@@ -840,7 +872,7 @@ function BrandTab({ status, refresh, setError, setNotice }: { status: Status; re
             <div className="text-emerald-300">Connected{status.user?.username ? ` as @${status.user.username}` : ''} ({status.user?.account_type || 'account'})</div>
             <label className="flex items-center gap-2"><input type="checkbox" checked={status.sandbox} onChange={(e) => run(() => api('/api/pinterest/sandbox', { method: 'POST', json: { sandbox: e.target.checked } }), e.target.checked ? 'Sandbox mode on.' : 'Live mode on: pins will be public.')} /> Sandbox mode (required while your app has Trial access)</label>
             <div className="flex gap-2">
-              <button className={btnRose} disabled={busy} onClick={() => run(() => api('/api/pinterest/boards/setup', { method: 'POST', json: {} }), 'All BelleBliss boards are ready on Pinterest.')}>Create all brand boards</button>
+              <button className={btnRose} disabled={busy} onClick={() => run(() => api('/api/pinterest/boards/setup', { method: 'POST', json: {} }), `All ${isGadget() ? 'Gadget Space' : 'BelleBliss'} boards are ready on Pinterest.`)}>Create all brand boards</button>
               <button className={btnGhost} disabled={busy} onClick={() => run(() => api('/api/pinterest/disconnect', { method: 'POST' }), 'Disconnected.')}>Disconnect</button>
             </div>
             <div className="text-xs text-zinc-500">{Object.keys(status.boardMap).length} of {status.boards.length} boards linked.</div>

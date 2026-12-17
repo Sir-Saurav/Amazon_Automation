@@ -13,14 +13,16 @@
  */
 
 import { parseLaptopSpecs } from './laptopSpecs';
+import { productKind } from './categoryPlaybook';
+import { titleHead } from './productFilter';
 
 // ─── Prompt rules ───────────────────────────────────────────────────────────
 
 export const AUDIENCE_RULES = `WHO IT'S FOR: BE SPECIFIC
 - Name 3 or 4 specific people. Each one is: a concrete person + the exact task or moment in their day + the listed spec (with its number) that makes this product fit that task.
-  Good: "a computer-science student compiling code and running a couple of virtual machines, which is exactly what 16GB of RAM is for"
-  Good: "a commuter who needs the battery to last a full workday plus the train home, and the listing rates it at 12 hours"
-  Good: "a runner who sweats through every workout, so the IPX5 rating matters more than the bass"
+  Good (shape only, the [brackets] are filled with THIS product's own data): "a commuter who needs the battery to last a full workday plus the train home, and the listing rates it at [battery hours]"
+  Good: "a runner who sweats through every workout, so the [water rating] matters more than the bass"
+  Good: "a home-office worker on video calls all day, which is where the [camera or mic feature] earns its place"
   Bad: "students, professionals, and gamers". Bad: "anyone who needs a laptop". Bad: "everyday users". Bad: "students and workers, etc."
 - Never write a bare group word (students, professionals, workers, gamers, creators, families, travelers, commuters, beginners, enthusiasts, everyone, anyone) without the specific task and the spec right after it.
 - Never end a list of people with "etc.", "and more" or "and so on".
@@ -46,7 +48,12 @@ export function buildPersonaAnchors(title: string, bullets: string[] = [], specs
   const weightLb = first(/\b(\d(?:\.\d{1,2})?)\s*(?:lbs?|pounds)\b/i, all);
   const ip = first(/\b(IP[X\d]\d)\b/i, all);
 
-  const isLaptop = /\b(laptop|notebook|chromebook|macbook|ultrabook|2-in-1 laptop)\b/i.test(title);
+  // Product type from the shared classifier (head noun), so "Keyboard for Laptop, TV" gets keyboard
+  // personas, never laptop or TV ones. Unclassified titles fall back to keywords in the title head only.
+  const { typeId } = productKind(title);
+  const head = titleHead(title);
+  const is = (ids: string[], re: RegExp) => (typeId ? ids.includes(typeId) : re.test(head));
+  const isLaptop = is(['laptop', 'chromebook'], /\b(laptop|notebook|chromebook|macbook|ultrabook)\b/i);
   if (isLaptop) {
     const ls = parseLaptopSpecs(title, [...bullets, ...specs]);
     const ram = ls.ramGB;
@@ -62,6 +69,7 @@ export function buildPersonaAnchors(title: string, bullets: string[] = [], specs
     if (ls.types.includes('chromebook')) add('a middle- or high-schooler whose school runs on Google Classroom and Docs (ChromeOS)');
     if ((ls.cpuFamily === 'intel_entry' || ls.cpuFamily === 'mediatek' || (ram !== undefined && ram <= 8)) && !dedicated) {
       add(`a high-schooler doing Google Docs, research and Zoom classes${ram ? ` (${ram}GB RAM is enough for that, not for heavy editing)` : ''}`);
+      add(`a first-year computer-science student writing Python and Java assignments in VS Code${ram ? ` (${ram}GB RAM handles that)` : ''}`);
       add('a retiree who wants email, video calls with the grandkids and streaming on a bigger screen than a phone');
     }
     if (ls.types.includes('2in1') || /\btouch ?screen\b/i.test(all)) add('a note-taker who flips it into tablet mode to handwrite or sketch on the touchscreen');
@@ -74,7 +82,7 @@ export function buildPersonaAnchors(title: string, bullets: string[] = [], specs
   }
 
   // Audio
-  if (/\b(earbuds?|headphones?|headset|speaker|soundbar)\b/i.test(title)) {
+  if (is(['earbuds', 'headphones', 'speaker', 'soundbar'], /\b(earbuds?|headphones?|headset|speaker|soundbar)\b/i)) {
     if (has(/\b(anc|active noise cancell?ing|noise cancell?ing)\b/i, all)) add('a commuter on a loud train or bus who wants the noise cancelling to mute the engine rumble');
     if (batteryHours) add(`a long-haul flyer who needs ${batteryHours} hours of listening without a recharge`);
     if (ip) add(`a runner or gym-goer who sweats through workouts (${ip.toUpperCase()} rated)`);
@@ -85,7 +93,7 @@ export function buildPersonaAnchors(title: string, bullets: string[] = [], specs
     if (has(/\b(kids?)\b/i, title)) add('a parent handing headphones to a child on a road trip, with volume limiting');
   }
   // Power
-  if (/\b(power bank|portable charger|charger|power station|charging station)\b/i.test(title)) {
+  if (is(['power'], /\b(power bank|portable charger|charger|power station|charging station)\b/i)) {
     const mah = first(/\b(\d{4,6})\s*mah\b/i, all);
     const watts = first(/\b(\d{2,4})\s*w\b/i, all);
     if (mah) add(`a festival-goer or weekend traveler who needs a ${mah}mAh backup for their phone`);
@@ -94,7 +102,7 @@ export function buildPersonaAnchors(title: string, bullets: string[] = [], specs
     if (has(/\b(\d+)\s*(?:ports?|devices)\b/i, all)) add('a family charging several phones and a tablet from one plug in a hotel room');
   }
   // Displays
-  if (/\b(monitor|tv|television|projector|display)\b/i.test(title)) {
+  if (is(['monitor', 'portable_monitor', 'tv', 'projector'], /\b(monitor|tv|television|projector|display)\b/i)) {
     const hz = first(/\b(\d{2,3})\s*hz\b/i, all);
     if (hz && Number(hz) >= 120) add(`a competitive gamer who wants ${hz}Hz motion in fast shooters`);
     if (has(/\b(4k|uhd|2160p)\b/i, all)) add('a photo editor or movie fan who wants 4K detail on a large screen');
@@ -102,7 +110,7 @@ export function buildPersonaAnchors(title: string, bullets: string[] = [], specs
     if (/projector/i.test(title)) add('a family planning backyard movie nights on a wall or sheet');
   }
   // Wearables
-  if (/\b(smart ?watch|fitness tracker|smart ring|watch)\b/i.test(title)) {
+  if (is(['wearable'], /\b(smart ?watch|fitness tracker|smart ring|watch)\b/i)) {
     if (has(/\bgps\b/i, all)) add('a runner mapping routes and pace with built-in GPS, phone left at home');
     const days = first(/\b(\d{1,2})[- ]?days?\b/i, all);
     if (days) add(`someone who hates nightly charging, with a ${days}-day battery`);
@@ -110,7 +118,7 @@ export function buildPersonaAnchors(title: string, bullets: string[] = [], specs
     if (has(/\b(heart rate|spo2|blood oxygen)\b/i, all)) add('a gym-goer watching heart-rate zones during cardio');
   }
   // Cameras
-  if (/\b(camera|webcam|dash ?cam|drone|gimbal|microphone|mic)\b/i.test(title)) {
+  if (is(['camera', 'webcam', 'drone', 'gimbal', 'microphone', 'security'], /\b(camera|webcam|dash ?cam|drone|gimbal|microphone|mic)\b/i)) {
     if (has(/\b4k\b/i, all)) add('a vlogger filming 4K clips for YouTube or TikTok');
     if (has(/\bwaterproof|ip6[78]\b/i, all)) add('a snorkeler or kayaker filming on the water');
     if (has(/\bnight vision\b/i, all)) add('a homeowner who wants clear night footage of the driveway');
@@ -118,17 +126,17 @@ export function buildPersonaAnchors(title: string, bullets: string[] = [], specs
     if (/webcam/i.test(title)) add('a remote worker who wants to look sharp on daily video calls');
   }
   // Home & kitchen
-  if (/\b(vacuum|robot vacuum|mop)\b/i.test(title)) {
+  if (is(['smart_home'], /\b(vacuum|robot vacuum|mop)\b/i) && /\b(vacuum|mop)\b/i.test(head)) {
     const pa = first(/\b(\d{3,5})\s*pa\b/i, all);
     if (pa) add(`a pet owner fighting dog or cat hair with ${pa}Pa of suction`);
     if (has(/\bself[- ]empty|auto[- ]empty\b/i, all)) add('a busy parent who wants weeks between emptying the bin');
   }
-  if (/\b(air fryer|coffee|espresso|blender|kettle|cooker|oven)\b/i.test(title)) {
+  if (!typeId && /\b(air fryer|coffee|espresso|blender|kettle|cooker|oven)\b/i.test(head)) {
     const qt = first(/\b(\d{1,2}(?:\.\d)?)\s*(?:qt|quarts?)\b/i, all);
     if (qt) add(`someone batch-cooking weeknight dinners in a ${qt}-quart basket`);
     add('a one-person apartment cook short on counter space and time in the morning');
   }
-  if (/\b(smart plug|bulb|light|lock|doorbell|thermostat|sensor)\b/i.test(title)) {
+  if (is(['smart_home', 'security'], /\b(smart plug|bulb|light|lock|doorbell|thermostat|sensor)\b/i)) {
     if (has(/\b(alexa|google home|matter|homekit)\b/i, all)) add('a renter automating lights by voice without rewiring anything');
     if (has(/\bmotion\b/i, all)) add('a parent who wants the hallway lit automatically for night-time bathroom trips');
   }
