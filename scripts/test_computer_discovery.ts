@@ -5,7 +5,7 @@
 
 import { COMPUTER_CATEGORIES, COMPUTER_MENU, getComputerCategory, computerSearchSeeds, matchesSubtypes } from '../src/utils/computerCategories';
 import { computeVideoOpportunity } from '../src/utils/videoOpportunity';
-import { HANDPICKED_FAMILIES, HANDPICKED_GROUPS, handpickedSeeds, handpickedFamilyOf, isProvenSeller, spreadFamilies, capPerFamily, handpickedProductKey } from '../src/utils/handpickedElectronics';
+import { HANDPICKED_FAMILIES, HANDPICKED_GROUPS, handpickedSeeds, handpickedFamilyOf, isProvenSeller, spreadFamilies, capPerFamily, handpickedProductKey, handpickedPageJobs, handpickedPlaces, capPerBrandFamily } from '../src/utils/handpickedElectronics';
 import { alternativeNames, extractBrandModel } from '../src/utils/youtubeDemand';
 
 let passed = 0;
@@ -66,6 +66,25 @@ const demo = [...Array(5).fill('mouse').map((f, i) => ({ f, s: 90 - i })), { f: 
 check('the top of the page mixes product types', new Set(spreadFamilies(demo, x => x.f, x => x.s).slice(0, 3).map(x => x.f)).size === 3);
 check('"pick top 10" takes at most 2 of a type', capPerFamily(demo, x => x.f, 2, 10).filter(x => x.f === 'mouse').length === 2);
 check('sizes of one product count once', handpickedProductKey({ asin: 'A', brand: 'INSIGNIA', family: 'tv', websiteSalesRank: 14 }) === handpickedProductKey({ asin: 'B', brand: 'Insignia', family: 'tv', websiteSalesRank: 14 }));
+
+console.log('\n🧪 Handpicked: laptops and every category best sellers');
+const p1 = handpickedPageJobs(1).jobs;
+check('page 1 reads two pages of Amazon\'s laptop best-seller list', p1.filter(j => j.list === 'laptop').map(j => j.itemPage).join() === '1,2');
+check('page 3 continues the laptop list at places 41-60', handpickedPageJobs(3).jobs.filter(j => j.list === 'laptop').map(j => j.itemPage).join() === '5,6');
+check('best-seller lists for TVs, watches, tablets, monitors, consoles', ['tv', 'smartwatch', 'tablet', 'monitor', 'console', 'headphones'].every(k => p1.some(j => j.list === k && j.sort === 'Featured')));
+check('the Computers chip keeps the laptop list', handpickedPageJobs(1, ['computers']).jobs.some(j => j.list === 'laptop') && !handpickedPageJobs(1, ['computers']).jobs.some(j => j.list === 'tv'));
+check('laptop keyword searches use the Laptops node without popularity sort', handpickedSeeds(['computers']).filter(s => s.family === 'laptop').every(s => s.node === '565108' && !s.sort));
+check('families without a list are searched on the first pages', p1.filter(j => !j.list).every(j => !['laptop', 'tv', 'smartwatch', 'tablet'].includes(j.family)));
+const firstPages = new Set([1, 2, 3, 4].flatMap(n => handpickedPageJobs(n).jobs.filter(j => !j.list).map(j => j.family)));
+check('every unlisted family is searched within 4 pages', HANDPICKED_FAMILIES.filter(f => !['laptop', 'tv', 'earbuds', 'headphones', 'smartwatch', 'tablet', 'ereader', 'monitor', 'desktop', 'console', 'gaming_headset', 'security_camera', 'doorbell', 'smart_speaker', 'streaming', 'camera'].includes(f.key)).every(f => firstPages.has(f.key)));
+check('laptops get 8 places, TVs 5, routers 4, strays 1', handpickedPlaces('laptop', true, false) === 8 && handpickedPlaces('tv', true, false) === 5 && handpickedPlaces('mesh_router', true, false) === 4 && handpickedPlaces('laptop', false, false) === 1);
+for (const t of ['ASUS Zenbook 14 OLED UX3405 14" 3K Touch, Intel Core Ultra 7', 'Lenovo IdeaPad Slim 3i 15.6" FHD, Intel Core i5', 'Dell Chromebook 11 3100 11.6" Chromebook', 'HP OmniBook 3 16 inch Next Gen AI PC']) {
+  check(`laptop by series name: ${t.slice(0, 30)}`, handpickedFamilyOf(t, 'laptop')?.key === 'laptop');
+}
+check('Legion Go is a console, not a laptop', handpickedFamilyOf('Lenovo Legion Go S Gaming Handheld, 8" display', 'laptop')?.key === 'console');
+const apple = ['laptop', 'laptop', 'laptop', 'laptop', 'earbuds', 'tablet'].map((family, i) => ({ brand: 'Apple', title: 'Apple x', family, i }));
+const capped = capPerBrandFamily(apple, 3);
+check('Apple can show MacBooks AND AirPods AND an iPad (cap is per type)', capped.length === 5 && capped.filter(x => x.family === 'laptop').length === 3);
 
 console.log('\n🧪 YouTube names for non-PC products');
 const names = (t: string, b?: string) => [extractBrandModel(t, b)?.name, ...alternativeNames(t, b).map(a => a.name)].filter(Boolean);

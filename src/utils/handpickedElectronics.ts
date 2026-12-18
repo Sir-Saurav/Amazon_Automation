@@ -30,6 +30,10 @@ export interface HandpickedFamily {
   maxSweet: number;
   /** Estimated US Associates rate for this family (check your own account). */
   rate: number;
+  /** Places per page (default 4): the most bought families get more. */
+  places?: number;
+  /** Amazon browse node for this family's keyword searches (keyword relevance, no popularity sort). */
+  node?: string;
 }
 
 export const HANDPICKED_GROUPS: Array<{ key: HandpickedGroup; label: string }> = [
@@ -50,16 +54,16 @@ export const HANDPICKED_GROUPS: Array<{ key: HandpickedGroup; label: string }> =
 /** Priority order: the first 12 families fill page 1, the next 12 page 2, and so on. */
 export const HANDPICKED_FAMILIES: HandpickedFamily[] = [
   // Page 1: the biggest buyers' categories
-  { key: 'earbuds', label: 'Earbuds', group: 'audio', queries: ['wireless earbuds', 'noise cancelling earbuds', 'open ear earbuds'], match: /\b(earbuds?|ear buds?|airpods(?! max)|galaxy buds|in-ear)\b/i, minPrice: 25, maxSweet: 350, rate: 0.03 },
-  { key: 'tv', label: 'TVs', group: 'tv', queries: ['smart tv', 'oled tv', '65 inch 4k tv', 'qled tv'], match: /\b(smart tv|fire tv|roku tv|google tv|oled tv|qled|\d{2,3}["”]?[- ]?(?:inch)?[- ]?(?:class)?\b.*\btv)\b/i, reject: /\b(stick|cube|soundbar|mount|antenna|remote|projector|monitor|echo|streaming (?:device|player))\b/i, minPrice: 100, maxSweet: 2000, rate: 0.02 },
-  { key: 'smartwatch', label: 'Smartwatches', group: 'wearables', queries: ['smartwatch', 'gps running watch', 'galaxy watch'], match: /\b(smart ?watch|apple watch|galaxy watch|pixel watch|garmin|amazfit)\b/i, minPrice: 50, maxSweet: 800, rate: 0.04 },
-  { key: 'console', label: 'Game consoles', group: 'gaming', queries: ['gaming console', 'handheld gaming console', 'nintendo switch 2'], index: 'VideoGames', match: /\b(playstation ?®? ?5|ps5|xbox series|nintendo switch|switch 2|steam deck|rog (?:xbox )?ally|legion go|nex playground|gaming handheld|handheld gaming)\b/i, reject: /\b(controller|headset|charging|game card|remote player|gift card|joy-?con|wheel|for (?:ps5|xbox|nintendo|playstation))\b/i, minPrice: 150, maxSweet: 1000, rate: 0.01 },
+  { key: 'earbuds', places: 5, label: 'Earbuds', group: 'audio', queries: ['wireless earbuds', 'noise cancelling earbuds', 'open ear earbuds'], match: /\b(earbuds?|ear buds?|airpods(?! max)|galaxy buds|in-ear)\b/i, minPrice: 25, maxSweet: 350, rate: 0.03 },
+  { key: 'tv', places: 5, label: 'TVs', group: 'tv', queries: ['smart tv', 'oled tv', '65 inch 4k tv', 'qled tv'], match: /\b(smart tv|fire tv|roku tv|google tv|oled tv|qled|\d{2,3}["”]?[- ]?(?:inch)?[- ]?(?:class)?\b.*\btv)\b/i, reject: /\b(stick|cube|soundbar|mount|antenna|remote|projector|monitor|echo|streaming (?:device|player))\b/i, minPrice: 100, maxSweet: 2000, rate: 0.02 },
+  { key: 'smartwatch', places: 5, label: 'Smartwatches', group: 'wearables', queries: ['smartwatch', 'gps running watch', 'galaxy watch'], match: /\b(smart ?watch|apple watch|galaxy watch|pixel watch|garmin|amazfit)\b/i, minPrice: 50, maxSweet: 800, rate: 0.04 },
+  { key: 'console', places: 5, label: 'Game consoles', group: 'gaming', queries: ['gaming console', 'handheld gaming console', 'nintendo switch 2'], index: 'VideoGames', match: /\b(playstation ?®? ?5|ps5|xbox series|nintendo switch|switch 2|steam deck|rog (?:xbox )?ally|legion go|nex playground|gaming handheld|handheld gaming)\b/i, reject: /\b(controller|headset|charging|game card|remote player|gift card|joy-?con|wheel|for (?:ps5|xbox|nintendo|playstation))\b/i, minPrice: 150, maxSweet: 1000, rate: 0.01 },
   { key: 'security_camera', label: 'Security cameras', group: 'home', queries: ['security camera', 'outdoor security camera system', 'indoor security camera'], match: /\b(security cam(?:era)?s?|outdoor cam|indoor cam|floodlight cam|spotlight cam|stick up cam|blink (?:outdoor|mini|indoor)|eufycam|wyze cam|surveillance)\b/i, reject: /\bdoorbell\b/i, minPrice: 30, maxSweet: 500, rate: 0.04 },
-  { key: 'tablet', label: 'Tablets', group: 'mobile', queries: ['tablet', 'ipad', 'samsung galaxy tab'], match: /\b(ipad|galaxy tab|fire hd|fire max|tablet)\b/i, reject: /\b(drawing|graphics|pen display|apple pencil|keyboard folio)\b/i, minPrice: 70, maxSweet: 1300, rate: 0.03 },
-  { key: 'laptop', label: 'Laptops', group: 'computers', queries: ['laptop', 'macbook', 'gaming laptop'], match: /\b(laptop|macbook|chromebook|notebook computer)\b/i, reject: /\b(power bank|dock|docking|stand|screen extender|backpack|charg(?:er|ing)|gan|hub|adapter|cooling|sleeve|for (?:macbook|laptops?))\b/i, minPrice: 180, maxSweet: 2500, rate: 0.025 },
+  { key: 'tablet', places: 5, label: 'Tablets', group: 'mobile', queries: ['tablet', 'ipad', 'samsung galaxy tab'], match: /\b(ipad|galaxy tab|fire hd|fire max|tablet)\b/i, reject: /\b(drawing|graphics|pen display|apple pencil|keyboard folio)\b/i, minPrice: 70, maxSweet: 1300, rate: 0.03 },
+  { key: 'laptop', places: 8, label: 'Laptops', group: 'computers', node: '565108', queries: ['gaming laptop', '2 in 1 laptop', 'business laptop', 'macbook pro', 'thin and light laptop', 'chromebook'], match: /\b(laptop|macbook|chromebook|notebook computer|vivobook|zenbook|ideapad|thinkpad|inspiron|omnibook|surface laptop|galaxy book\d*|predator helios|legion (?:pro|slim|\d)|rog (?:strix|zephyrus|flow)|tuf gaming [af]\d|xps \d|spectre x360|envy x360|aspire (?:go|\d)|swift (?:go|\d))\b/i, reject: /\b(power bank|dock|docking|stand|screen extender|backpack|charg(?:er|ing)|gan|hub|adapter|cooling|sleeve|for (?:macbook|laptops?))\b/i, minPrice: 150, maxSweet: 2500, rate: 0.025 },
   { key: 'doorbell', label: 'Video doorbells', group: 'home', queries: ['video doorbell'], match: /\bdoorbell\b/i, reject: /\b(chime only|mount|transformer)\b/i, minPrice: 35, maxSweet: 350, rate: 0.04 },
-  { key: 'headphones', label: 'Headphones', group: 'audio', queries: ['over ear headphones noise cancelling', 'bone conduction headphones'], match: /\b(headphones?|airpods max)\b/i, reject: /\b(gaming|headset|earbuds?)\b/i, minPrice: 35, maxSweet: 600, rate: 0.03 },
-  { key: 'phone', label: 'Phones', group: 'mobile', queries: ['unlocked smartphone', 'samsung galaxy phone unlocked', 'google pixel phone'], match: /\b(smart ?phone|cell ?phone|galaxy [saz]\d{2}|galaxy z|pixel \d+|iphone \d+|moto g|motorola (?:edge|razr)|oneplus \d+)\b/i, reject: /\b(gimbal|printer|projector|binoculars|lens|tripod|grip|prepaid minutes|buds|watch)\b/i, minPrice: 100, maxSweet: 1500, rate: 0.04 },
+  { key: 'headphones', places: 5, label: 'Headphones', group: 'audio', queries: ['over ear headphones noise cancelling', 'bone conduction headphones'], match: /\b(headphones?|airpods max)\b/i, reject: /\b(gaming|headset|earbuds?)\b/i, minPrice: 35, maxSweet: 600, rate: 0.03 },
+  { key: 'phone', places: 5, label: 'Phones', group: 'mobile', queries: ['unlocked smartphone', 'samsung galaxy phone unlocked', 'google pixel phone'], match: /\b(smart ?phone|cell ?phone|galaxy [saz]\d{2}|galaxy z|pixel \d+|iphone \d+|moto g|motorola (?:edge|razr)|oneplus \d+)\b/i, reject: /\b(gimbal|printer|projector|binoculars|lens|tripod|grip|prepaid minutes|buds|watch)\b/i, minPrice: 100, maxSweet: 1500, rate: 0.04 },
   { key: 'robot_vacuum', label: 'Robot vacuums', group: 'appliances', queries: ['robot vacuum', 'robot vacuum and mop self emptying'], index: 'All', match: /\b(robot(?:ic)? (?:vacuum|mop)|roomba|roborock)\b/i, minPrice: 120, maxSweet: 1500, rate: 0.03 },
   { key: 'bluetooth_speaker', label: 'Bluetooth speakers', group: 'audio', queries: ['bluetooth speaker', 'party speaker', 'jbl speaker'], match: /\b(bluetooth speaker|portable speaker|party ?box|jbl (?:charge|flip|clip|go|xtreme|boombox)|soundlink|speaker)\b/i, reject: /\b(soundbar|echo|bookshelf|monitor|car|alexa|stand|tv)\b/i, minPrice: 25, maxSweet: 600, rate: 0.04 },
 
@@ -68,7 +72,7 @@ export const HANDPICKED_FAMILIES: HandpickedFamily[] = [
   { key: 'soundbar', label: 'Soundbars', group: 'audio', queries: ['soundbar for tv', 'dolby atmos soundbar'], match: /\bsound ?bar\b/i, minPrice: 50, maxSweet: 1200, rate: 0.04 },
   { key: 'smart_speaker', label: 'Smart speakers & displays', group: 'home', queries: ['smart speaker', 'smart display'], match: /\b(echo (?:dot|show|pop|studio|spot|hub)|smart speaker|smart display|nest (?:hub|mini|audio)|homepod|digital (?:photo|picture) frame|all-new echo|amazon echo)\b/i, reject: /\b(charger|charging|power|monitor)\b/i, minPrice: 30, maxSweet: 400, rate: 0.04 },
   { key: 'vr', label: 'VR & smart glasses', group: 'gaming', queries: ['vr headset', 'smart glasses'], index: 'All', match: /\b(meta quest|vr headset|smart glasses|ray-ban meta|ar glasses|xreal|playstation vr)\b/i, reject: /\b(strap|lens|controller grip|facial interface)\b/i, minPrice: 80, maxSweet: 900, rate: 0.03 },
-  { key: 'monitor', label: 'Monitors', group: 'computers', queries: ['computer monitor', 'gaming monitor', 'portable monitor'], match: /\bmonitor\b/i, reject: /\b(baby|arm|mount|stand|light bar|blood|heart|studio monitor|speaker|headphones?|watch|pet|air quality)\b/i, minPrice: 80, maxSweet: 1200, rate: 0.025 },
+  { key: 'monitor', places: 5, label: 'Monitors', group: 'computers', queries: ['computer monitor', 'gaming monitor', 'portable monitor'], match: /\bmonitor\b/i, reject: /\b(baby|arm|mount|stand|light bar|blood|heart|studio monitor|speaker|headphones?|watch|pet|air quality)\b/i, minPrice: 80, maxSweet: 1200, rate: 0.025 },
   { key: 'action_camera', label: 'Action & 360 cameras', group: 'camera', queries: ['action camera', '360 camera'], match: /\b(action cam(?:era)?|gopro|osmo (?:action|pocket|360|nano)|insta360|360 camera)\b/i, reject: /\b(gimbal|selfie stick|battery|mount|accessor|flow)\b/i, minPrice: 60, maxSweet: 900, rate: 0.04 },
   { key: 'ereader', label: 'E-readers', group: 'mobile', queries: ['e reader'], match: /\b(kindle|kobo|e-?reader|ebook reader|boox)\b/i, minPrice: 80, maxSweet: 500, rate: 0.04 },
   { key: 'power_bank', label: 'Power banks', group: 'power', queries: ['power bank', 'laptop power bank'], match: /\b(power bank|portable charger)\b/i, reject: /\bpower station\b/i, minPrice: 20, maxSweet: 250, rate: 0.04 },
@@ -120,7 +124,7 @@ export function handpickedFamilyOf(title: string, preferredKey?: string): Handpi
 
 export interface HandpickedSeed {
   q: string;
-  node: '';                 // '' = no browse node: search all of Electronics
+  node: string;             // '' = no browse node: search all of Electronics
   index: string;
   sort?: 'Featured';
   minPrice: number;
@@ -138,10 +142,97 @@ export function handpickedSeeds(groups: string[] = []): HandpickedSeed[] {
   for (let i = 0; i < depth; i++) {
     for (const f of fams) {
       if (!f.queries[i]) continue;
-      out.push({ q: f.queries[i], node: '', index: f.index || 'Electronics', sort: f.popular === false ? undefined : 'Featured', minPrice: f.minPrice, family: f.key });
+      // With a node, Featured makes Amazon ignore the keywords, so node searches use relevance.
+      const sort = f.node || f.popular === false ? undefined : 'Featured';
+      out.push({ q: f.queries[i], node: f.node || '', index: f.index || 'Electronics', sort, minPrice: f.minPrice, family: f.key });
     }
   }
   return out;
+}
+
+/**
+ * Amazon's own best-seller lists (verified live 2026-12-18): a browse node + sortBy "Featured" returns
+ * that category's best sellers in order, 10 per itemPage, 10 pages deep (laptops: MacBook Air #5,
+ * MacBook Neo #3, Dell Chromebook #13...). Page N of Handpicked shows places N of every list, so the
+ * top products of every big category are never missed. Mixed lists (cameras also hold doorbells and
+ * Echo Shows) are fine: every item is filed by its title. Phones and speakers have no clean list
+ * (renewed phones, phone parts), so they rely on their keyword searches.
+ */
+export const HANDPICKED_BESTSELLER_LISTS: Array<{ key: string; node: string; groups: HandpickedGroup[]; family?: string; perPage?: number }> = [
+  { key: 'laptop', node: '565108', groups: ['computers'], family: 'laptop', perPage: 2 },
+  { key: 'tv', node: '172659', groups: ['tv'], family: 'tv' },
+  { key: 'headphones', node: '172541', groups: ['audio'] },
+  { key: 'smartwatch', node: '7939901011', groups: ['wearables'], family: 'smartwatch' },
+  { key: 'tablet', node: '1232597011', groups: ['mobile'] },
+  { key: 'monitor', node: '1292115011', groups: ['computers'], family: 'monitor' },
+  { key: 'desktop', node: '565098', groups: ['computers'], family: 'desktop' },
+  { key: 'console', node: '20972781011', groups: ['gaming'] },
+  { key: 'camera', node: '502394', groups: ['camera', 'home'] },
+  { key: 'security', node: '524136', groups: ['home'] },
+  { key: 'streaming', node: '13447451', groups: ['tv', 'home'] },
+];
+
+export const MAX_ITEM_PAGE = 10;
+
+export interface HandpickedJob extends HandpickedSeed { itemPage: number; list?: string }
+
+/**
+ * The searches one Handpicked page runs: the next places of every best-seller list (laptops get two
+ * list pages, so 20 laptops per page), then the next slice of every family's keyword searches.
+ */
+export function handpickedPageJobs(page: number, groups: string[] = [], rotationPerPage = 10): { jobs: HandpickedJob[]; hasMore: boolean } {
+  const jobs: HandpickedJob[] = [];
+  const lists = HANDPICKED_BESTSELLER_LISTS.filter((l) => !groups.length || l.groups.some((g) => groups.includes(g)));
+  let listsLeft = false;
+  for (const l of lists) {
+    const per = l.perPage || 1;
+    for (let j = 0; j < per; j++) {
+      const itemPage = (page - 1) * per + j + 1;
+      if (itemPage <= MAX_ITEM_PAGE) jobs.push({ q: l.key, node: l.node, index: 'Electronics', sort: 'Featured', minPrice: 0, family: l.family || '', itemPage, list: l.key });
+    }
+    if (page * per < MAX_ITEM_PAGE) listsLeft = true;
+  }
+  // Families a best-seller list already covers wait their turn: the others are searched first.
+  const listed = new Set(['laptop', 'tv', 'earbuds', 'headphones', 'smartwatch', 'tablet', 'ereader', 'monitor', 'desktop', 'console', 'gaming_headset', 'security_camera', 'doorbell', 'smart_speaker', 'streaming', 'camera']);
+  const passOf = new Map<string, number>();
+  const seeds = handpickedSeeds(groups)
+    .map((s, i) => { const pass = passOf.get(s.family) || 0; passOf.set(s.family, pass + 1); return { s, i, rank: pass * 2 + (listed.has(s.family) ? 1 : 0) }; })
+    .sort((a, b) => a.rank - b.rank || a.i - b.i)
+    .map((x) => x.s);
+  const n = groups.length ? Math.max(rotationPerPage, 12 - jobs.length) : rotationPerPage;
+  let rotationLeft = false;
+  if (seeds.length) {
+    for (let i = 0; i < n; i++) {
+      const idx = (page - 1) * n + i;
+      const itemPage = Math.floor(idx / seeds.length) + 1;
+      if (itemPage > MAX_ITEM_PAGE) break;
+      jobs.push({ ...seeds[idx % seeds.length], itemPage });
+    }
+    rotationLeft = Math.floor((page * n) / seeds.length) + 1 <= MAX_ITEM_PAGE;
+  }
+  return { jobs, hasMore: listsLeft || rotationLeft };
+}
+
+/** Places per page for a family: its own share when searched or listed, else one. */
+export function handpickedPlaces(familyKey: string | undefined, searched: boolean, typeSelected: boolean): number {
+  const f = HANDPICKED_FAMILIES.find((x) => x.key === familyKey);
+  const base = f?.places || 4;
+  if (typeSelected) return base * 2 + 2;
+  return searched ? base : 1;
+}
+
+/** Brand cap inside each family (Apple can show a MacBook, AirPods and an iPad on one page). */
+export function capPerBrandFamily<T extends { brand?: string; title: string; family?: string }>(items: T[], perBrand = 3): T[] {
+  const used = new Map<string, number>();
+  return items.filter((p) => {
+    const raw = (p.brand || '').trim().toLowerCase();
+    const brand = raw && raw !== 'unknown' ? raw : p.title.trim().split(/\s+/)[0].toLowerCase();
+    const k = `${brand}|${p.family || ''}`;
+    const c = used.get(k) || 0;
+    if (c >= perBrand) return false;
+    used.set(k, c + 1);
+    return true;
+  });
 }
 
 /** "Top selling" floor: a real Amazon rank is required, so slow or unproven listings never appear. */
@@ -154,7 +245,8 @@ export function isProvenSeller(websiteSalesRank?: number, categoryRank?: number)
  * Keep the best products first but spread the families out: each extra product of a family already
  * shown costs it points, so the top of the page is a real mix instead of one hot category.
  */
-export function spreadFamilies<T>(sorted: T[], familyOf: (x: T) => string | undefined, scoreOf: (x: T) => number, penalty = 6): T[] {
+export function spreadFamilies<T>(sorted: T[], familyOf: (x: T) => string | undefined, scoreOf: (x: T) => number, penalty: number | ((family: string) => number) = 6): T[] {
+  const penaltyOf = (f: string) => (typeof penalty === 'number' ? penalty : penalty(f));
   const pool = [...sorted];
   const used = new Map<string, number>();
   const out: T[] = [];
@@ -162,7 +254,7 @@ export function spreadFamilies<T>(sorted: T[], familyOf: (x: T) => string | unde
     let best = 0;
     let bestScore = -Infinity;
     pool.forEach((x, i) => {
-      const s = scoreOf(x) - penalty * (used.get(familyOf(x) || '') || 0);
+      const s = scoreOf(x) - penaltyOf(familyOf(x) || '') * (used.get(familyOf(x) || '') || 0);
       if (s > bestScore) { bestScore = s; best = i; }
     });
     const [x] = pool.splice(best, 1);

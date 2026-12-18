@@ -5,7 +5,7 @@ import dotenv from 'dotenv';
 import { cleanAmazonImageUrl } from './imageUtils';
 import { parseLaptopSpecs, matchesLaptopFilters, laptopSearchTerms, hasLaptopFilters, type LaptopSpecs, type LaptopFilters } from './laptopSpecs';
 import { COMPUTER_CATEGORIES, getComputerCategory, computerSearchSeeds, matchesSubtypes, type SeedSpec } from './computerCategories';
-import { handpickedProductKey, handpickedFamilyOf, isProvenSeller, spreadFamilies, capPerFamily } from './handpickedElectronics';
+import { handpickedProductKey, handpickedFamilyOf, isProvenSeller, spreadFamilies, handpickedPageJobs, handpickedPlaces, capPerBrandFamily } from './handpickedElectronics';
 import { computeVideoOpportunity, type VideoOpportunity, type OpportunityInput } from './videoOpportunity';
 import { scoreDemandBatch, competitionCheckEnabled, competitionTopN, checkYouTubeCompetition, describeCompetition, type YouTubeDemand } from './youtubeDemand';
 
@@ -1124,9 +1124,15 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
 
   // Which searches this page runs
   const isHandpicked = categoryKey === 'handpicked_electronics' && !query;
-  const jobs: Array<{ kw: string; itemPage: number; node?: string; index?: string; sort?: string; minPrice?: number; family?: string }> = [];
+  const jobs: Array<{ kw: string; itemPage: number; node?: string; index?: string; sort?: string; minPrice?: number; family?: string; list?: string }> = [];
+  let handpickedHasMore = false;
   if (query) {
     for (const p of [page * 2 - 1, page * 2]) if (p <= MAX_AMAZON_PAGE) jobs.push({ kw: query, itemPage: p });
+  } else if (isHandpicked) {
+    // Amazon's best-seller lists (laptops, TVs, headphones, watches...) + every family's searches.
+    const plan = handpickedPageJobs(page, subtypes);
+    for (const j of plan.jobs) jobs.push({ kw: j.q, itemPage: j.itemPage, node: j.node, index: j.index, sort: j.sort, minPrice: j.minPrice, family: j.family || undefined, list: j.list });
+    handpickedHasMore = plan.hasMore;
   } else {
     const seeds = seedsFor(categoryKey, trendSource, laptopFilters, subtypes);
     const start = (page - 1) * seedsPerPage;
@@ -1138,9 +1144,9 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
       jobs.push({ kw: seed.q, itemPage, node: seed.node, index: seed.index, sort: seed.sort, minPrice: seed.minPrice, family: seed.family });
     }
   }
-  const hasMore = query ? page * 2 < MAX_AMAZON_PAGE : jobs.length === seedsPerPage;
+  const hasMore = query ? page * 2 < MAX_AMAZON_PAGE : isHandpicked ? handpickedHasMore : jobs.length === seedsPerPage;
 
-  const cacheKey = JSON.stringify([todayKey, categoryKey, trendSource, query, minPrice, maxPrice, filters.minRating, filters.sortBy, minSavingPercent, page, laptopFilters || null, filters.maxSalesRank || 0, subtypes]);
+  const cacheKey = JSON.stringify([todayKey, 'v2', categoryKey, trendSource, query, minPrice, maxPrice, filters.minRating, filters.sortBy, minSavingPercent, page, laptopFilters || null, filters.maxSalesRank || 0, subtypes]);
   if (!filters.forceFresh) {
     const cached = searchCache.get(cacheKey);
     if (cached && Date.now() - cached.cachedAt < CACHE_TTL_MS) return cached.data as any;
@@ -1182,7 +1188,7 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
     return payload;
   };
 
-  const rawItems: Array<{ item: any; kw: string; family?: string }> = [];
+  const rawItems: Array<{ item: any; kw: string; family?: string; list?: string }> = [];
   let totalResultCount = 0;
   const errors: string[] = [];
   for (const job of jobs) {
@@ -1192,7 +1198,7 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
       );
       const items = res.data?.searchResult?.items || [];
       totalResultCount += Number(res.data?.searchResult?.totalResultCount) || 0;
-      for (const item of items) rawItems.push({ item, kw: job.kw, family: job.family });
+      for (const item of items) rawItems.push({ item, kw: job.kw, family: job.family, list: job.list });
     } catch (e: any) {
       const msg = e.response?.data?.message || e.response?.data?.errors?.[0]?.message || e.message;
       errors.push(`${job.kw}: ${msg}`);
@@ -1207,7 +1213,9 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
   const seen = new Set<string>();
   let notLaptopCount = 0;
   let products: AmazonDiscoveredProduct[] = [];
-  for (const { item, kw, family } of rawItems) {
+  // Families that came in through one of Amazon's best-seller lists on this page.
+  const listedFamilies = new Set<string>();
+  for (const { item, kw, family, list } of rawItems) {
     if (!item.asin || seen.has(item.asin)) continue;
     seen.add(item.asin);
     const p = normalizeAmazonItem(item, categoryKey, creds.associateTag, trendSource);
@@ -1227,6 +1235,7 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
       if (!isProvenSeller(p.websiteSalesRank, p.salesRank?.rank)) continue;
       p.family = fam.key;
       p.familyLabel = fam.label;
+      if (list) listedFamilies.add(fam.key);
       p.category = fam.label;
       const input = opportunityInputs.get(p);
       if (input) {
@@ -1297,18 +1306,24 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
   if (minSavingPercent) products = products.filter(p => (p.discountPercent || 0) >= minSavingPercent! || Boolean(p.dealBadge));
 
   // Brand cap keeps one seller from flooding a page; skipped when the user picked brands.
-  if (!query && !(laptopFilters?.brands && laptopFilters.brands.length)) products = enforceBrandDiversity(products, catDef.maxPerBrand || 3);
+  // Handpicked caps brands inside each family instead, so Apple can show a MacBook AND AirPods.
+  if (isHandpicked) products = capPerBrandFamily([...products].sort((a, b) => (b.opportunity?.score || 0) - (a.opportunity?.score || 0)), 3);
+  else if (!query && !(laptopFilters?.brands && laptopFilters.brands.length)) products = enforceBrandDiversity(products, catDef.maxPerBrand || 3);
 
   // Handpicked: an equal share for every product family, best sellers first.
   if (isHandpicked) {
     const byScore = [...products].sort((a, b) => (b.opportunity?.score || 0) - (a.opportunity?.score || 0));
-    // Families searched on this page get 4 places; strays from other searches only 1, so they
-    // cannot pile up page after page.
-    const searched = new Set(jobs.map(j => j.family));
-    products = [
-      ...capPerFamily(byScore.filter(p => searched.has(p.family)), p => p.family, subtypes.length ? 10 : 4),
-      ...(subtypes.length ? [] : capPerFamily(byScore.filter(p => !searched.has(p.family)), p => p.family, 1)),
-    ];
+    // Families searched or listed on this page get their share (laptops 8, TVs/phones/earbuds... 5,
+    // the rest 4); strays from other searches only 1, so they cannot pile up page after page.
+    const searched = new Set<string>([...jobs.map(j => j.family || ''), ...listedFamilies]);
+    const used = new Map<string, number>();
+    products = byScore.filter(p => {
+      const f = p.family || '';
+      const c = used.get(f) || 0;
+      if (c >= handpickedPlaces(f, searched.has(f), subtypes.length > 0)) return false;
+      used.set(f, c + 1);
+      return true;
+    });
   }
 
   // YouTube search demand: the modal (sortBy set) gets it; internal callers (Pinterest) skip it.
@@ -1338,7 +1353,7 @@ export async function searchAmazonProducts(filters: AmazonDiscoveryFilters = {})
 
   // Default view: mix the families so the top of the page is never one product type.
   if (isHandpicked && (filters.sortBy === 'Opportunity' || !filters.sortBy)) {
-    products = spreadFamilies(products, p => p.family, p => (p.opportunity?.score || 0) - (p.opportunity?.skip ? 100 : 0));
+    products = spreadFamilies(products, p => p.family, p => (p.opportunity?.score || 0) - (p.opportunity?.skip ? 100 : 0), (f) => 24 / handpickedPlaces(f, true, false));
   }
 
   recordDiscoveryItems(products.map(p => ({ asin: p.asin, title: p.title })), 'shown');
